@@ -150,8 +150,11 @@ if that's set. `rclip-mac bench` times searches.
 | Command-R | Shows the photo in Finder |
 | Command-[ and Command-] | Turn the photo left and right |
 
-Right-clicking a photo offers Selects, copying the path, and Finder. Right-clicking a gallery in the sidebar deletes it,
-after asking.
+Right-clicking a photo offers Selects, copying the path, and Finder. Right-clicking a gallery in the sidebar offers
+more like it, exporting it, and deleting it, after asking.
+
+The menu bar lists the keys, and so do tooltips in the viewer, so the window has no hints about them. The status bar
+shows what's going on only while something is. A finished export stays there for 10 seconds and opens in Finder.
 
 Shift-click selects a range and Command-click one more photo. Dragging with Shift, or from beside the photos, selects
 what the rectangle touches; with Command as well, it adds to what was selected. Keys, the menu and dragging then work on

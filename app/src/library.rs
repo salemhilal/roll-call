@@ -21,6 +21,8 @@ use crate::indexer::Message;
 use crate::thumbs::{self, Images};
 use crate::{export, store};
 
+/// How long to say that an export is done.
+const EXPORTED: Duration = Duration::from_secs(10);
 const UP_TO_DATE: &str = "index up to date";
 /// The most photos a search can be set to find.
 const MOST_RESULTS: usize = 20_000;
@@ -76,6 +78,16 @@ pub struct Request {
   hide_duplicates: bool,
 }
 
+/// How an export is going, or went.
+#[derive(Clone, Default, PartialEq)]
+pub struct ExportStatus {
+  pub text: String,
+  /// Everything was copied.
+  pub is_done: bool,
+  /// Where to, once it's over.
+  pub folder: Option<String>,
+}
+
 /// What the search thread and the indexer process report.
 pub enum Update {
   Ready,
@@ -87,7 +99,7 @@ pub enum Update {
   Scores(u64, HashMap<String, f32>),
   /// Width and height, for photos measured since the last ones.
   Sizes(Vec<(String, (u32, u32))>),
-  Exporting(String),
+  Exporting(ExportStatus),
   Index(Message),
   /// The indexer process ended.
   IndexerExited,
@@ -113,7 +125,7 @@ pub struct Library {
   folders_file: PathBuf,
   settings: Settings,
   settings_file: PathBuf,
-  pub export_status: String,
+  pub export_status: Option<ExportStatus>,
   scores: HashMap<String, f32>,
   sizes: HashMap<String, (u32, u32)>,
   /// Quarter turns clockwise that photos are shown at. The files stay as they are.
@@ -275,7 +287,14 @@ impl Library {
       queue: VecDeque::new(),
       indexing: None,
       index_status: UP_TO_DATE.into(),
-      engine_status: Some("Getting ready… (the first time, this downloads about 1 GB)".into()),
+      engine_status: Some(
+        if engine::has_models(datadir) {
+          "loading model"
+        } else {
+          "downloading model, about 1 GB"
+        }
+        .into(),
+      ),
       query: Query::default(),
       search_number: 0,
       results: Vec::new(),
@@ -285,7 +304,7 @@ impl Library {
       folders_file,
       settings,
       settings_file,
-      export_status: String::new(),
+      export_status: None,
       scores: HashMap::new(),
       sizes: HashMap::new(),
       measuring: HashSet::new(),
@@ -460,31 +479,46 @@ impl Library {
   /// Copies the gallery's photos to a new folder, in the background.
   pub fn export(&mut self, gallery: Gallery, folder: PathBuf, cx: &mut Context<Self>) {
     let (photos, updates) = (gallery.photos, self.updates.clone());
-    self.export_status = "Exporting…".into();
+    self.export_status = Some(ExportStatus {
+      text: format!("exporting 0/{}", photos.len()),
+      ..Default::default()
+    });
     std::thread::spawn(move || {
       let report = |status| {
         let _ = updates.unbounded_send(Update::Exporting(status));
       };
       let exported = export::export(&photos, &folder, |done| {
-        report(format!("Exporting {} of {}…", done + 1, photos.len()));
+        report(ExportStatus {
+          text: format!("exporting {}/{}", done + 1, photos.len()),
+          ..Default::default()
+        });
       });
       report(match exported {
         Ok(exported) => {
           for failure in &exported.failed {
             eprintln!("couldn't export {failure}");
           }
-          let folder = exported.folder.display();
-          match exported.failed.as_slice() {
-            [] => format!("Exported {} to {folder}.", exported.copied),
+          let folder = exported.folder.to_string_lossy().into_owned();
+          let name = folder.rsplit('/').next().unwrap_or_default();
+          let text = match exported.failed.as_slice() {
+            [] => format!("exported {} → {name}", exported.copied),
             failed => format!(
-              "Export incomplete: couldn't copy {} of {}, such as {}. The rest are in {folder}.",
+              "couldn't copy {} of {} to {name}, such as {}",
               failed.len(),
               photos.len(),
               failed[0]
             ),
+          };
+          ExportStatus {
+            text,
+            is_done: exported.failed.is_empty(),
+            folder: Some(folder),
           }
         }
-        Err(error) => format!("Couldn't export: {error:#}"),
+        Err(error) => ExportStatus {
+          text: format!("couldn't export: {error:#}"),
+          ..Default::default()
+        },
       });
     });
     cx.notify();
@@ -499,7 +533,22 @@ impl Library {
       }
       Update::Failed(error) => self.engine_status = Some(error),
       Update::Sizes(sizes) => self.sizes.extend(sizes),
-      Update::Exporting(status) => self.export_status = status,
+      Update::Exporting(status) => {
+        if status.is_done {
+          let status = Some(status.clone());
+          cx.spawn(async move |this, cx| {
+            cx.background_executor().timer(EXPORTED).await;
+            let _ = this.update(cx, |this, cx| {
+              if this.export_status == status {
+                this.export_status = None;
+                cx.notify();
+              }
+            });
+          })
+          .detach();
+        }
+        self.export_status = Some(status);
+      }
       Update::Catalog(path, catalog) => match catalog {
         Ok(catalog) => {
           if let Some(source) = self.sources.iter_mut().find(|source| source.path() == path) {
@@ -537,7 +586,7 @@ impl Library {
         };
       }
       Update::Index(Message::Facts { done, total }) => {
-        self.index_status = format!("checking for black photos and duplicates {done}/{total}");
+        self.index_status = format!("analyzing {done}/{total}");
       }
       Update::Index(Message::Warning { message }) => eprintln!("{message}"),
       Update::Index(Message::Done) => self.index_status = UP_TO_DATE.into(),
@@ -629,7 +678,7 @@ impl Library {
     let Some(folder) = self.queue.pop_front() else { return };
     match self.spawn_indexer(&folder) {
       Ok(child) => {
-        self.index_status = "checking for changes…".into();
+        self.index_status = "checking for changes".into();
         self.indexing = Some((folder, child));
       }
       Err(error) => self.index_status = format!("Couldn't index {folder}: {error:#}"),

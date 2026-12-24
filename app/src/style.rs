@@ -13,6 +13,8 @@ pub const HOVER: u32 = 0x171a1e;
 pub const LINE: u32 = 0x22262b;
 /// Around what can be clicked.
 pub const EDGE: u32 = 0x363c44;
+/// Around an empty checkbox, which has to be seen on its own.
+const BOX: u32 = 0x626b76;
 pub const INK: u32 = 0xd3d7dc;
 pub const DIM: u32 = 0x868e98;
 pub const BLUE: u32 = 0x4d8dff;
@@ -48,7 +50,7 @@ pub fn check(checked: bool) -> Div {
     .flex_none()
     .size(px(11.0))
     .border_1()
-    .border_color(rgb(if checked { BLUE } else { EDGE }))
+    .border_color(rgb(if checked { BLUE } else { BOX }))
     .when(checked, |check| check.bg(rgb(BLUE)).child(tick(px(9.0))))
 }
 
@@ -85,19 +87,13 @@ pub fn button(id: &'static str, label: impl Into<SharedString>) -> Stateful<Div>
     .child(label.into())
 }
 
-/// A key, and what it does.
-pub fn key(key: &'static str, does: &'static str) -> Div {
+/// A key to press.
+pub fn key(key: &'static str) -> Div {
   div()
     .flex_none()
-    .flex()
-    .gap(px(6.0))
-    .child(
-      div()
-        .px(px(4.0))
-        .border_1()
-        .border_color(rgb(EDGE))
-        .text_color(rgb(INK))
-        .child(key),
-    )
-    .child(does)
+    .px(px(4.0))
+    .border_1()
+    .border_color(rgb(EDGE))
+    .text_color(rgb(INK))
+    .child(key)
 }

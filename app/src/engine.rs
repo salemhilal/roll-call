@@ -1,7 +1,7 @@
 //! What the app and the indexer share: where the data is, and opening the index and the models.
 
 use std::collections::HashSet;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result, bail};
 use rclip::db::{Db, VectorCacheReset};
@@ -22,6 +22,12 @@ pub fn datadir() -> Result<PathBuf> {
   };
   std::fs::create_dir_all(&datadir).with_context(|| format!("cannot create {}", datadir.display()))?;
   Ok(datadir)
+}
+
+/// Whether the models have been downloaded.
+pub fn has_models(datadir: &Path) -> bool {
+  let files = ModelFiles::new(datadir);
+  files.textual().is_file() && (files.visual_coreml().is_dir() || files.visual().is_file())
 }
 
 pub fn facts_file() -> Result<PathBuf> {

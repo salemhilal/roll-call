@@ -529,7 +529,7 @@ impl SearchWindow {
           .border_color(rgb(BLUE))
           .bg(rgba(BLUE << 8 | 0x26))
       });
-    let empty = self.grid.shown.is_empty().then(|| self.empty_text(cx));
+    let empty = self.grid.shown.is_empty().then(|| self.empty(cx));
     let grid = div()
       .id("grid")
       .track_focus(&self.photos_focus)
@@ -561,7 +561,7 @@ impl SearchWindow {
           .h(px(self.grid.layout.total()))
           .children(tiles)
           .children(marquee)
-          .children(empty.map(|text| div().absolute().top(px(10.0)).left(px(12.0)).child(text))),
+          .children(empty.map(|empty| empty.absolute().top(px(10.0)).left(px(12.0)))),
       );
     Self::photo_actions(grid, cx)
   }

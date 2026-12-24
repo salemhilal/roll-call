@@ -7,7 +7,10 @@ use gpui_kit::*;
 use crate::library::Library;
 use crate::native::{MenuBarItem, MenuCommand};
 use crate::style;
-use crate::window::{self, CloseViewer, FocusGrid, SearchWindow, SelectRight, ToggleSelect, ToggleViewer};
+use crate::window::{
+  self, AddCatalog, AddFolder, CloseViewer, CopyPath, FocusGrid, SearchWindow, SelectAll, SelectRight, ShowInFinder,
+  ToggleSearch, ToggleSelect, ToggleViewer, TurnLeft, TurnRight,
+};
 
 actions!(rclip_mac, [Quit, CloseWindow]);
 
@@ -93,7 +96,31 @@ pub fn run() {
         });
       }
     });
-    cx.set_menus(vec![Menu::new("Photo search").items([MenuItem::action("Quit", Quit)])]);
+    // The only list of the keys. GPUI adds them, and turns off what can't be done at the moment.
+    cx.set_menus(vec![
+      Menu::new("Photo search").items([MenuItem::action("Quit", Quit)]),
+      Menu::new("File").items([
+        MenuItem::action("Add Folder…", AddFolder),
+        MenuItem::action("Add Lightroom Catalog…", AddCatalog),
+        MenuItem::separator(),
+        MenuItem::action("Close", CloseWindow),
+      ]),
+      Menu::new("Edit").items([
+        MenuItem::action("Copy Path", CopyPath),
+        MenuItem::action("Select All", SelectAll),
+        MenuItem::separator(),
+        MenuItem::action("Find", ToggleSearch),
+      ]),
+      Menu::new("Photo").items([
+        MenuItem::action("View", ToggleViewer),
+        MenuItem::action("Add to or Remove from Selects", ToggleSelect),
+        MenuItem::separator(),
+        MenuItem::action("Rotate Left", TurnLeft),
+        MenuItem::action("Rotate Right", TurnRight),
+        MenuItem::separator(),
+        MenuItem::action("Show in Finder", ShowInFinder),
+      ]),
+    ]);
 
     let library = match Library::open(cx) {
       Ok(library) => library,
