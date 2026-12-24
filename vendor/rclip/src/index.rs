@@ -29,6 +29,7 @@ use sha2::{Digest, Sha256};
 use crate::db::{Db, NewImage};
 use crate::imaging::{self, ImageError, preprocess};
 use crate::model::VECTOR_SIZE;
+use crate::search::Cancelled;
 use crate::walk::{self, FileEntry, PathFilter, WalkIssue};
 
 const COMMIT_EVERY: u64 = 50_000;
@@ -41,6 +42,28 @@ pub struct IndexOptions {
   pub batch_size: usize,
   pub max_pixels: Option<u64>,
   pub workers: usize,
+  pub hooks: Hooks,
+}
+
+/// What an app that embeds the indexer uses to follow and control it.
+pub struct Hooks {
+  /// Commits after this many newly indexed images, so that searches find them and an interruption loses little.
+  pub commit_every: u64,
+  /// Setting it stops the indexing with a [`Cancelled`] error. What was indexed so far is kept.
+  pub cancel: Option<Arc<AtomicBool>>,
+  pub on_event: Option<Box<dyn Fn(Event<'_>)>>,
+}
+
+impl Default for Hooks {
+  fn default() -> Self {
+    Hooks { commit_every: 256, cancel: None, on_event: None }
+  }
+}
+
+pub enum Event<'a> {
+  /// `total` is unknown until the images have been counted.
+  Progress { scanned: u64, indexed: u64, total: Option<u64> },
+  Warning(&'a str),
 }
 
 /// Computes the normalized embeddings of preprocessed images stored back to back.
@@ -87,6 +110,7 @@ pub fn ensure_index(
     unreadable_dirs: Vec::new(),
     reported_missing_codec: false,
     scanned: 0,
+    indexed: 0,
   };
   let result = indexer.run(encoder, filter, directory);
   progress.finish();
@@ -107,6 +131,8 @@ struct Indexer<'a> {
   /// Whether this run has reported why it skips HEIC images, which every platform reports with one reason.
   reported_missing_codec: bool,
   scanned: u64,
+  /// Images whose vectors were computed or reused in this run.
+  indexed: u64,
 }
 
 impl Indexer<'_> {
@@ -195,6 +221,9 @@ impl Indexer<'_> {
     let mut batch = Batch { images: Vec::new(), tensors: Vec::new() };
 
     loop {
+      if self.options.hooks.cancel.as_ref().is_some_and(|cancel| cancel.load(Ordering::Relaxed)) {
+        return Err(Cancelled.into());
+      }
       let busy = inference.as_ref().map_or(0, |inference| inference.busy);
       let ready = batch.images.len() >= batch_size || (!walking && in_flight == 0 && !batch.images.is_empty());
       // Keep one batch running and one queued.
@@ -265,6 +294,9 @@ impl Indexer<'_> {
       self.db.commit()?;
     }
     self.scanned += 1;
+    if self.scanned.is_multiple_of(100) {
+      self.emit_progress();
+    }
     if let Some(state) = self.db.image_state(&entry.path)?
       && state.modified_at == entry.modified_at
       && state.size == entry.size
@@ -272,6 +304,11 @@ impl Indexer<'_> {
       if state.deleted {
         self.db.restore_image(&entry.path)?;
       }
+      self.seen.insert(entry.path);
+      return Ok(());
+    }
+    if is_dataless(&entry.path) {
+      // Reading a file that iCloud keeps only online would download it. Its index entry, if any, is kept.
       self.seen.insert(entry.path);
       return Ok(());
     }
@@ -296,6 +333,11 @@ impl Indexer<'_> {
       hash,
     })?;
     self.seen.insert(entry.path.clone());
+    self.indexed += 1;
+    if self.indexed.is_multiple_of(self.options.hooks.commit_every.max(1)) {
+      self.db.commit()?;
+      self.emit_progress();
+    }
     Ok(())
   }
 
@@ -322,7 +364,18 @@ impl Indexer<'_> {
     }
   }
 
+  fn emit_progress(&self) {
+    if let Some(on_event) = &self.options.hooks.on_event {
+      let total = self.progress.length();
+      on_event(Event::Progress { scanned: self.scanned, indexed: self.indexed, total });
+    }
+  }
+
   fn warn(&self, message: String) {
+    if let Some(on_event) = &self.options.hooks.on_event {
+      on_event(Event::Warning(&message));
+      return;
+    }
     self.progress.suspend(|| eprintln!("{message}"));
   }
 
@@ -392,6 +445,20 @@ fn decode_image(path: &str, max_pixels: Option<u64>) -> Result<(String, Vec<f32>
   let hash = hash_head_and_tail(Cursor::new(&data))?;
   let image = imaging::decode(&data, &imaging::file_extension(path), max_pixels, Some(preprocess::IMAGE_SIZE))?;
   Ok((hash, preprocess::preprocess(&image)))
+}
+
+/// Whether the file's contents are only in the cloud, such as in iCloud Drive with "Optimize Mac Storage".
+#[cfg(target_os = "macos")]
+fn is_dataless(path: &str) -> bool {
+  use std::os::macos::fs::MetadataExt;
+  /// From <sys/stat.h>, which the libc crate doesn't cover.
+  const SF_DATALESS: u32 = 0x4000_0000;
+  std::fs::metadata(path).is_ok_and(|metadata| metadata.st_flags() & SF_DATALESS != 0)
+}
+
+#[cfg(not(target_os = "macos"))]
+fn is_dataless(_path: &str) -> bool {
+  false
 }
 
 fn file_hash(path: &str) -> std::io::Result<String> {
@@ -525,7 +592,7 @@ mod tests {
           Ok(embeddings)
         }))
       };
-      let options = IndexOptions { batch_size: 2, max_pixels, workers: 2 };
+      let options = IndexOptions { batch_size: 2, max_pixels, workers: 2, hooks: Hooks::default() };
       ensure_index(&self.db, encoder, filter, directory, &options).unwrap();
     }
 
@@ -900,11 +967,26 @@ mod tests {
       std::fs::set_permissions(directory.path(), std::fs::Permissions::from_mode(0o755)).unwrap();
       return;
     }
-    let options = IndexOptions { batch_size: 1, max_pixels: None, workers: 1 };
+    let options = IndexOptions { batch_size: 1, max_pixels: None, workers: 1, hooks: Hooks::default() };
     let filter = PathFilter::new(&[]).unwrap();
     let result = ensure_index(&db, || anyhow::bail!("no model"), &filter, directory.path().to_str().unwrap(), &options);
     std::fs::set_permissions(directory.path(), std::fs::Permissions::from_mode(0o755)).unwrap();
     result.unwrap();
     assert!(!db.image_state(image).unwrap().unwrap().deleted);
+  }
+
+  #[test]
+  fn cancelling_keeps_the_index_and_marks_nothing_as_deleted() {
+    let library = Library::new();
+    library.write("a.png", &png(4, 10));
+    library.index();
+    std::fs::remove_file(library.path("a.png")).unwrap();
+    library.write("b.png", &png(4, 20));
+    let hooks = Hooks { cancel: Some(Arc::new(AtomicBool::new(true))), ..Hooks::default() };
+    let options = IndexOptions { batch_size: 1, max_pixels: None, workers: 1, hooks };
+    let filter = PathFilter::new(&[]).unwrap();
+    let error = ensure_index(&library.db, || anyhow::bail!("no model"), &filter, &library.root(), &options).unwrap_err();
+    assert!(error.is::<Cancelled>());
+    assert_eq!(library.images(), ["a.png"]);
   }
 }

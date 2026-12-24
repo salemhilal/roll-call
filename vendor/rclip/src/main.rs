@@ -68,7 +68,12 @@ fn run(options: &Options) -> Result<ExitCode> {
       MaxImagePixels::Disabled => None,
       MaxImagePixels::Limit(limit) => Some(limit),
     };
-    let index_options = index::IndexOptions { batch_size: args.indexing_batch_size, max_pixels, workers };
+    let index_options = index::IndexOptions {
+      batch_size: args.indexing_batch_size,
+      max_pixels,
+      workers,
+      hooks: index::Hooks::default(),
+    };
     let encoder = || -> Result<index::Encoder> {
       let encoder = model.index_encoder()?;
       Ok(Box::new(move |batch| encoder.encode(batch)))

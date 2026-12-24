@@ -69,13 +69,14 @@ impl Db {
     // The page size applies to a new database right away, and to an existing one once it's rebuilt.
     connection.pragma_update(None, "page_size", PAGE_SIZE)?;
     connection.pragma_update(None, "mmap_size", MMAP_SIZE)?;
-    // Other tools may switch the index to WAL mode, which makes indexing slower and keeps SQLite from changing
-    // the page size. An index another process has open can't leave WAL mode, so it's left for a later run.
-    connection.pragma_update(None, "journal_mode", "DELETE").ok();
     let db = Db { connection, path: Some(path.to_path_buf()) };
     db.ensure_tables()?;
     db.ensure_version(reset, confirm_vector_rebuild)?;
     db.ensure_page_size(path, |directory| fs4::available_space(directory), confirm_rebuild)?;
+    // In WAL mode, searches keep reading the last committed index while another process writes to it. It's set last,
+    // because SQLite can't change the page size in this mode.
+    db.connection.pragma_update(None, "journal_mode", "WAL")?;
+    db.connection.pragma_update(None, "synchronous", "NORMAL")?;
     Ok(db)
   }
 
@@ -621,10 +622,9 @@ mod tests {
     let directory = tempfile::tempdir().unwrap();
     let path = directory.path().join("db.sqlite3");
     create_small_page_index(&path);
-    Connection::open(&path).unwrap().pragma_update(None, "journal_mode", "WAL").unwrap();
     let db = Db::open(&path, VectorCacheReset::Allow).unwrap();
     assert_eq!(pragma::<i64>(&db, "page_size"), PAGE_SIZE);
-    assert_eq!(pragma::<String>(&db, "journal_mode"), "delete");
+    assert_eq!(pragma::<String>(&db, "journal_mode"), "wal");
     assert_eq!(db.filepaths(r"Y:\photos").unwrap(), [r"Y:\photos\cat.jpg"]);
   }
 
