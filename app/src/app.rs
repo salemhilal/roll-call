@@ -12,7 +12,7 @@ use crate::window::{
   ShowInFinder, ToggleSearch, ToggleSelect, ToggleViewer, TurnLeft, TurnRight,
 };
 
-actions!(rclip_mac, [Quit, CloseWindow]);
+actions!(rclip_mac, [Quit, CloseWindow, ShowSettings, UpdateIndex]);
 
 fn open_window(library: &Entity<Library>, cx: &mut App) {
   if let Some(window) = cx.windows().first().copied() {
@@ -86,6 +86,7 @@ pub fn run() {
     cx.bind_keys([
       KeyBinding::new("cmd-q", Quit, None),
       KeyBinding::new("cmd-w", CloseWindow, None),
+      KeyBinding::new("cmd-,", ShowSettings, None),
     ]);
     cx.bind_keys(window::key_bindings());
     cx.on_action(|_: &Quit, cx| cx.quit());
@@ -98,7 +99,12 @@ pub fn run() {
     });
     // The only list of the keys. GPUI adds them, and turns off what can't be done at the moment.
     cx.set_menus(vec![
-      Menu::new("Photo search").items([MenuItem::action("Quit", Quit)]),
+      Menu::new("Photo search").items([
+        MenuItem::action("Settings…", ShowSettings),
+        MenuItem::action("Update Index Now", UpdateIndex),
+        MenuItem::separator(),
+        MenuItem::action("Quit", Quit),
+      ]),
       Menu::new("File").items([
         MenuItem::action("Add Folder…", AddFolder),
         MenuItem::action("Add Lightroom Catalog…", AddCatalog),
@@ -134,6 +140,23 @@ pub fn run() {
     if let Ok(query) = std::env::var("RCLIP_MAC_QUERY") {
       library.update(cx, |library, _| library.query.text = query);
     }
+    let shown = library.clone();
+    cx.on_action(move |_: &ShowSettings, cx| {
+      let library = shown.clone();
+      // The window is busy with this action until then.
+      cx.defer(move |cx| {
+        open_window(&library, cx);
+        if let Some(window) = cx
+          .windows()
+          .first()
+          .and_then(|window| window.downcast::<SearchWindow>())
+        {
+          let _ = window.update(cx, |this, window, cx| this.open_settings(window, cx));
+        }
+      });
+    });
+    let updated = library.clone();
+    cx.on_action(move |_: &UpdateIndex, cx| updated.update(cx, |library, cx| library.update_index(cx)));
     let menu_bar = MenuBarItem::new(commands);
     if let Err(error) = &menu_bar {
       eprintln!("no menu bar item: {error:#}");
@@ -155,10 +178,7 @@ pub fn run() {
       while let Some(command) = received.next().await {
         cx.update(|cx| match command {
           MenuCommand::Search => open_window(&library, cx),
-          MenuCommand::Reindex => library.update(cx, |library, cx| {
-            library.reindex();
-            cx.notify();
-          }),
+          MenuCommand::Reindex => library.update(cx, |library, cx| library.update_index(cx)),
           MenuCommand::Quit => cx.quit(),
         });
       }

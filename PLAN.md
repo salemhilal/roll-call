@@ -64,7 +64,7 @@ images, a progress callback, and cancellation.
 | Export | Copies a gallery or Selects to a new folder, as the original files or as JPEGs with the same longest side (2048 pixels unless changed; smaller photos aren't enlarged). The JPEGs are in sRGB and have no metadata, so no locations. It never writes over anything: names already taken get a number | Low |
 | Folder picker | GPUI | Low |
 | Reveal in Finder, launch at login | `NSWorkspace`, `SMAppService` | Low |
-| Folder watching | FSEvents | Low |
+| Folder watching | FSEvents, through `notify` | Low: works |
 | Menu bar item | `NSStatusItem` with a native menu | Low: GPUI apps keep running with no windows |
 | Full-size viewer | GPUI. It replaced Quick Look, which renders RAW files its own way, briefly shows the previous photo, and keeps its own selection | Low: works |
 | Dragging files out | GPUI's `external_drag_payload` | Low: GPUI does it, but not yet tried by hand |
@@ -72,9 +72,11 @@ images, a progress callback, and cancellation.
 
 ### Background indexing
 
-- Watch folders with FSEvents and re-index after a short quiet period, with a full check at
-  launch and daily for missed changes.
-- One folder at a time. Pause on Low Power Mode or heat, and optionally on battery.
+- Folders are watched with FSEvents, and checked again 10 seconds after their photos stop changing (a minute for a
+  Lightroom catalog itself), at most 5 minutes after they began to, and at most once a minute. A drive that's plugged in
+  is noticed within 30 seconds. All folders are checked at launch and every 6 hours, for changes that were missed.
+  Settings (Command-,) turn watching off and set the hours.
+- One folder at a time. Still to do: pause on Low Power Mode or heat, and optionally on battery.
 - Skip unplugged drives and keep their results.
 - Skip iCloud files that aren't downloaded. rclip has no handling for them, so indexing
   would probably download them.
@@ -84,7 +86,7 @@ images, a progress callback, and cancellation.
 1. **Spike.** Prove searching during indexing, warm search speed, the menu bar item, Quick
    Look, and dragging out. Measure memory.
 2. **Usable app.** Folders, indexing progress, search, grid, preview.
-3. **Background.** Folder watching, scheduling, pause rules, launch at login.
+3. **Background.** Folder watching and scheduling (done), pause rules, launch at login.
 4. **Polish.** Find similar, combined queries ("beach + sunset - people"), exclusions, a
    global hotkey.
 5. **Release.** Signing, notarization, updates, license notices.

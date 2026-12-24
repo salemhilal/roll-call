@@ -15,6 +15,7 @@ mod native;
 mod store;
 mod style;
 mod thumbs;
+mod watch;
 mod window;
 
 use std::process::ExitCode;

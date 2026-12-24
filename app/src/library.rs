@@ -5,7 +5,7 @@ use std::io::BufRead;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::sync::{Arc, mpsc};
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime};
 
 use futures::StreamExt;
 use futures::channel::mpsc::{UnboundedReceiver, UnboundedSender, unbounded};
@@ -20,11 +20,12 @@ use crate::folders::{self, Source};
 use crate::indexer::Message;
 use crate::native;
 use crate::thumbs::{self, Images};
+use crate::watch::Watch;
 use crate::{export, store};
 
 /// How long to say that an export is done.
 const EXPORTED: Duration = Duration::from_secs(10);
-const UP_TO_DATE: &str = "index up to date";
+pub const UP_TO_DATE: &str = "index up to date";
 /// The most photos a search can be set to find.
 const MOST_RESULTS: usize = 20_000;
 /// About how many photos a window shows at first. Their shapes are read before showing any results.
@@ -54,6 +55,10 @@ pub struct Settings {
   pub hide_black: bool,
   pub hide_duplicates: bool,
   pub export: export::Options,
+  /// Check a folder again when its photos change.
+  pub watch: bool,
+  /// The hours between checks of all folders, or none but the one at the start.
+  pub check_hours: Option<u32>,
 }
 
 impl Default for Settings {
@@ -65,6 +70,8 @@ impl Default for Settings {
       hide_black: false,
       hide_duplicates: false,
       export: export::Options::default(),
+      watch: true,
+      check_hours: Some(6),
     }
   }
 }
@@ -118,6 +125,9 @@ pub enum Update {
   Sizes(Vec<(String, (u32, u32))>),
   Exporting(ExportStatus),
   Copied(Copied),
+  /// Photos in this folder or catalog did.
+  Changed(String),
+  CannotWatch(String),
   Index(Message),
   /// The indexer process ended.
   IndexerExited,
@@ -131,6 +141,9 @@ pub struct Library {
   pub sources: Vec<Source>,
   queue: VecDeque<String>,
   indexing: Option<(String, Child)>,
+  watcher: Option<Watch>,
+  /// When all folders were last checked, or began to be.
+  pub checked: Option<SystemTime>,
   pub index_status: String,
   pub engine_status: Option<String>,
   pub query: Query,
@@ -274,10 +287,13 @@ impl Library {
     let (updates, received) = unbounded();
     let (searches, searches_rx) = mpsc::channel();
     let _ = std::fs::remove_dir_all(engine::scratch()?);
-    let library = Self::load(&engine::datadir()?, searches, updates.clone())?;
+    let mut library = Self::load(&engine::datadir()?, searches, updates.clone())?;
+    library.watcher = Some(Watch::start(engine::datadir()?, updates.clone()));
+    library.watch();
     std::thread::spawn(move || search_thread(searches_rx, updates));
     Ok(cx.new(|cx| {
       Self::listen(received, cx);
+      Self::check_regularly(cx);
       library
     }))
   }
@@ -308,6 +324,8 @@ impl Library {
       turns_file,
       queue: VecDeque::new(),
       indexing: None,
+      watcher: None,
+      checked: None,
       index_status: UP_TO_DATE.into(),
       engine_status: Some(
         if engine::has_models(datadir) {
@@ -670,6 +688,7 @@ impl Library {
         Ok(catalog) => {
           if let Some(source) = self.sources.iter_mut().find(|source| source.path() == path) {
             *source = Source::Catalog(catalog);
+            self.watch();
             self.search(self.query.clone(), cx);
           }
         }
@@ -696,6 +715,8 @@ impl Library {
           }
         }
       }
+      Update::Changed(source) => self.recheck(source),
+      Update::CannotWatch(error) => self.index_status = format!("couldn't watch folders: {error}"),
       Update::Index(Message::Progress { scanned, total, .. }) => {
         self.index_status = match total {
           Some(total) => format!("indexing {scanned}/{total}"),
@@ -764,24 +785,107 @@ impl Library {
       self.index_status = format!("Couldn't save the folders: {error:#}");
     }
     self.read_catalogs();
+    self.watch();
     self.index_next();
     cx.notify();
   }
 
   /// Reads which photos the catalogs hold now, in the background.
   fn read_catalogs(&self) {
-    for path in self.folders.iter().filter(|path| is_catalog(path)).cloned() {
-      let updates = self.updates.clone();
-      std::thread::spawn(move || {
-        let catalog = engine::scratch()
-          .and_then(|scratch| Catalog::load(&path, &scratch))
-          .map(Arc::new);
-        let _ = updates.unbounded_send(Update::Catalog(path, catalog));
+    for path in self.folders.iter().filter(|path| is_catalog(path)) {
+      self.read_catalog(path.clone());
+    }
+  }
+
+  fn read_catalog(&self, path: String) {
+    let updates = self.updates.clone();
+    std::thread::spawn(move || {
+      let catalog = engine::scratch()
+        .and_then(|scratch| Catalog::load(&path, &scratch))
+        .map(Arc::new);
+      let _ = updates.unbounded_send(Update::Catalog(path, catalog));
+    });
+  }
+
+  /// Has the watcher watch what the settings say.
+  fn watch(&self) {
+    if let Some(watcher) = &self.watcher {
+      watcher.set(if self.settings.watch {
+        self.sources.clone()
+      } else {
+        Vec::new()
       });
     }
   }
 
-  pub fn reindex(&mut self) {
+  pub fn set_watch(&mut self, watch: bool, cx: &mut Context<Self>) {
+    if self.settings.watch != watch {
+      self.settings.watch = watch;
+      self.save_settings();
+      self.watch();
+      if watch {
+        // For what changed in the meantime.
+        self.reindex();
+      }
+      cx.notify();
+    }
+  }
+
+  pub fn set_check_hours(&mut self, hours: Option<u32>, cx: &mut Context<Self>) {
+    self.settings.check_hours = hours;
+    self.save_settings();
+    cx.notify();
+  }
+
+  fn check_regularly(cx: &mut Context<Self>) {
+    cx.spawn(async move |this, cx| {
+      loop {
+        // By the clock rather than one long timer, which would stop while the Mac sleeps.
+        cx.background_executor().timer(Duration::from_secs(60)).await;
+        let checked = this.update(cx, |this, cx| {
+          if this.is_check_due(SystemTime::now()) {
+            this.update_index(cx);
+          }
+        });
+        if checked.is_err() {
+          return;
+        }
+      }
+    })
+    .detach();
+  }
+
+  fn is_check_due(&self, now: SystemTime) -> bool {
+    let (Some(hours), Some(checked)) = (self.settings.check_hours, self.checked) else {
+      return false;
+    };
+    let is_idle = self.indexing.is_none() && self.queue.is_empty();
+    let every = Duration::from_secs(3600) * hours.max(1);
+    is_idle && now.duration_since(checked).is_ok_and(|time| time >= every)
+  }
+
+  /// Checks one folder or catalog again, after any others that are waiting.
+  fn recheck(&mut self, source: String) {
+    if !self.folders.contains(&source) {
+      return;
+    }
+    if is_catalog(&source) {
+      self.read_catalog(source.clone());
+    }
+    if !self.queue.contains(&source) {
+      self.queue.push_back(source);
+    }
+    self.index_next();
+  }
+
+  /// Checks all folders for changes now.
+  pub fn update_index(&mut self, cx: &mut Context<Self>) {
+    self.reindex();
+    cx.notify();
+  }
+
+  fn reindex(&mut self) {
+    self.checked = Some(SystemTime::now());
     self.read_catalogs();
     self.queue = self.folders.iter().cloned().collect();
     self.index_next();

@@ -1,12 +1,15 @@
 //! The window: a sidebar of folders and collections, the grid of photos, and the viewer over it.
 
+mod dialog;
 mod export;
 mod grid;
+mod settings;
 
 use std::cell::Cell;
 use std::collections::HashSet;
 use std::path::PathBuf;
 use std::rc::Rc;
+use std::time::Duration;
 
 use gpui_kit::component::Sizable;
 use gpui_kit::component::input::{Input, InputEvent, InputState};
@@ -132,7 +135,8 @@ pub struct SearchWindow {
   naming: Option<Entity<InputState>>,
   /// What the export dialog is about, while it's open.
   exporting: Option<Gallery>,
-  export_focus: FocusHandle,
+  settings_open: bool,
+  dialog_focus: FocusHandle,
   photos_focus: FocusHandle,
   viewer: FocusHandle,
   viewing: bool,
@@ -182,7 +186,8 @@ impl SearchWindow {
       input,
       naming: None,
       exporting: None,
-      export_focus: cx.focus_handle(),
+      settings_open: false,
+      dialog_focus: cx.focus_handle(),
       photos_focus: cx.focus_handle(),
       viewer: cx.focus_handle(),
       viewing: false,
@@ -1370,6 +1375,7 @@ impl Render for SearchWindow {
       .on_action(cx.listener(|this, _: &ToggleSearch, window, cx| {
         this.viewing = false;
         this.exporting = None;
+        this.settings_open = false;
         if this.view == View::Search && this.input.focus_handle(cx).is_focused(window) {
           window.focus(&this.photos_focus, cx);
         } else {
@@ -1429,6 +1435,7 @@ impl Render for SearchWindow {
       )
       .children(viewer)
       .children(self.export_dialog(cx))
+      .children(self.settings_dialog(cx))
   }
 }
 
@@ -2248,5 +2255,35 @@ mod tests {
       .collect();
     assert_eq!(names, ["1.jpg", "2.jpg"]);
     assert!(items.iter().all(|item| file(item).is_file() && picture(item).is_none()));
+  }
+
+  #[::gpui::test]
+  fn the_settings_dialog_sets_the_schedule(cx: &mut ::gpui::TestAppContext) {
+    let (window, directory, cx) = open(cx);
+    window.update_in(cx, |this, window, cx| this.open_settings(window, cx));
+    cx.run_until_parked();
+    // The dialog is 380 wide, in the middle. Its first two choices are "update" and "hourly".
+    let middle = cx.update(|window, _| window.viewport_size() / 2.0);
+    for y in [-25.0, 9.0] {
+      cx.simulate_click(
+        point(middle.width - px(60.0), middle.height + px(y)),
+        Default::default(),
+      );
+    }
+    window.read_with(cx, |this, cx| {
+      assert!(this.settings_open);
+      let settings = this.library.read(cx).settings();
+      assert_eq!((settings.watch, settings.check_hours), (true, Some(1)));
+    });
+    assert!(
+      std::fs::read_to_string(directory.path().join("settings.json"))
+        .unwrap()
+        .contains("check_hours")
+    );
+    cx.simulate_keystrokes("escape b");
+    window.read_with(cx, |this, cx| {
+      assert!(!this.settings_open);
+      assert_eq!(this.library.read(cx).collections.selects.len(), 1);
+    });
   }
 }
