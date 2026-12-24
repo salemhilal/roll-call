@@ -200,7 +200,13 @@ impl SearchWindow {
 
   /// Two results at each end of the range, which say more than a percentage.
   fn examples(&self, index: usize, cx: &mut Context<Self>) -> impl IntoElement + use<> {
-    let examples = self.library.read(cx).examples.get(index).cloned().flatten();
+    let examples = self
+      .library
+      .read(cx)
+      .examples(self.view == View::Search)
+      .get(index)
+      .cloned()
+      .flatten();
     let mut pairs = Vec::new();
     for (percent, a, b) in examples.into_iter().flatten() {
       let images = [a, b].map(|photo| {
@@ -322,12 +328,12 @@ impl SearchWindow {
   }
 
   pub(super) fn grouping_panel(&self, window: &Window, cx: &mut Context<Self>) -> Option<impl IntoElement + use<>> {
-    if !self.grouping.is_open || self.view != View::Search || self.viewing {
+    if !self.grouping.is_open || self.viewing {
       return None;
     }
     let library = self.library.read(cx);
     let layers = library.settings().layers.clone();
-    let counts = library.count_groups().map(|(stacks, groups)| {
+    let counts = library.count_groups(self.view == View::Search).map(|(stacks, groups)| {
       let counts = [(stacks, "stack"), (groups, "group")];
       counts.map(|(count, name)| format!("{count} {name}{}", if count == 1 { "" } else { "s" }))
     });

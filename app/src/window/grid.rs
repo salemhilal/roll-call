@@ -167,6 +167,20 @@ impl TileInfo {
 pub struct Dragged(pub Rc<[String]>);
 
 impl SearchWindow {
+  /// The view's photos, in the order they were found or added.
+  fn collection<'a>(&self, cx: &'a App) -> &'a [String] {
+    let library = self.library.read(cx);
+    match self.view {
+      View::Search => &library.results,
+      View::Selects => &library.collections.selects,
+      View::Gallery(index) => library
+        .collections
+        .galleries
+        .get(index)
+        .map_or(&[], |gallery| &gallery.photos),
+    }
+  }
+
   /// The photos that the view shows, with only the top one of each closed stack.
   pub(super) fn tiles<'a>(&self, cx: &'a App) -> Vec<Tile<'a>> {
     let library = self.library.read(cx);
@@ -175,25 +189,18 @@ impl SearchWindow {
       under: Vec::new(),
       info: TileInfo::default(),
     };
-    let photos: &[String] = match self.view {
-      View::Search => &library.results,
-      View::Selects => &library.collections.selects,
-      View::Gallery(index) => library
-        .collections
-        .galleries
-        .get(index)
-        .map_or(&[], |gallery| &gallery.photos),
+    let photos = self.collection(cx);
+    let grouped = match self.view {
+      View::Search => library.places().map(|places| (photos, places)),
+      _ => library.grouped(photos),
     };
-    if self.view != View::Search {
-      return photos.iter().map(plain).collect();
-    }
-    let folder = self.shown_folder(cx);
+    let folder = self.shown_folder(cx).filter(|_| self.view == View::Search);
     let is_in = |photo: &String| {
       folder
         .as_ref()
         .is_none_or(|folder| folder.contains(&library.sources, photo))
     };
-    let Some(places) = library.places() else {
+    let Some((photos, places)) = grouped else {
       return photos.iter().filter(|photo| is_in(photo)).map(plain).collect();
     };
     let mut tiles = Vec::new();
@@ -233,11 +240,14 @@ impl SearchWindow {
       return;
     };
     let library = self.library.read(cx);
-    let places = library.places().unwrap_or_default();
+    let (photos, places) = match self.view {
+      View::Search => (&library.results[..], library.places().unwrap_or_default()),
+      _ => library.grouped(self.collection(cx)).unwrap_or_default(),
+    };
     let Some(first) = places.iter().position(|place| place.stack == info.stack) else {
       return;
     };
-    let first = library.results[first].clone();
+    let first = photos[first].clone();
     if !self.grid.open.remove(&first) {
       self.grid.open.insert(first);
     }
@@ -275,6 +285,10 @@ impl SearchWindow {
     let is_new = self.library.read(cx).results_query != self.grid.query;
     if self.view == View::Search && is_new {
       self.grid.open.clear();
+    }
+    if self.view != View::Search {
+      let photos = self.collection(cx).to_vec();
+      self.library.update(cx, |library, _| library.group(&photos));
     }
     let tiles = self.tiles(cx);
     let photos: Vec<String> = tiles.iter().map(|tile| tile.photo.clone()).collect();
@@ -318,14 +332,14 @@ impl SearchWindow {
       if let Some(index) = photos.iter().position(|photo| Some(photo) == selected) {
         self.selected = index;
         // In another order, it may be anywhere.
-        grid.reveal =
-          self.view == View::Search && (grid.order != library.results_order || grid.layers != library.results_layers);
+        let is_reordered = self.view == View::Search && grid.order != library.results_order;
+        grid.reveal = same_view && (is_reordered || grid.layers != library.layers(self.view == View::Search));
       }
     }
     if self.view == View::Search {
       grid.order = library.results_order;
-      grid.layers = library.results_layers.clone();
     }
+    grid.layers = library.layers(self.view == View::Search).to_vec();
     self.selected = self.selected.min(photos.len().saturating_sub(1));
     if !same_photos && !grid.group.is_empty() {
       grid.group = std::mem::take(&mut grid.group)

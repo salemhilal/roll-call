@@ -50,13 +50,33 @@ fn send(message: &Message) {
   }
 }
 
+/// What to skip in the folder: what rclip always does, and the ignored folders in it.
+fn without(folder: &str, ignored: &[String]) -> Result<PathFilter> {
+  let inside = ignored.iter().filter(|other| contains(folder, other));
+  let patterns = inside.map(|other| {
+    let mut pattern = String::new();
+    for character in other[folder.trim_end_matches('/').len()..].chars() {
+      match character {
+        '[' | ']' | '{' | '}' | '*' | '?' => pattern.extend(['\\', character]),
+        // rclip takes these for a mistake.
+        '\\' => pattern.push('?'),
+        _ => pattern.push(character),
+      }
+    }
+    pattern + "/"
+  });
+  PathFilter::new(&patterns.collect::<Vec<_>>())
+}
+
 /// Indexes a folder, or the photos of a Lightroom catalog. `options`: `--workers=N` sets the decoding threads, and
 /// `--facts` also works out what the filters need to know about each photo, so that searches don't have to.
+/// `--ignore=FOLDER`, any number of times, leaves out a folder inside. What was indexed there before stays in the index.
 pub fn run(source: &str, options: &[&str]) -> Result<()> {
-  let (mut workers, mut facts) = (4, false);
+  let (mut workers, mut facts, mut ignored) = (4, false, Vec::new());
   for option in options {
     match option.split_once('=') {
       Some(("--workers", count)) => workers = count.parse()?,
+      Some(("--ignore", folder)) => ignored.push(folder.to_string()),
       None if *option == "--facts" => facts = true,
       _ => bail!("unknown option {option}"),
     }
@@ -77,6 +97,14 @@ pub fn run(source: &str, options: &[&str]) -> Result<()> {
     Some(catalog) => catalog.folders_to_index(&filter),
     None => vec![source.to_string()],
   };
+  if catalog.is_some() {
+    // A folder that was added itself isn't ignored, whatever it's in.
+    folders.retain(|folder| !ignored.iter().any(|other| other == folder || contains(other, folder)));
+    if folders.is_empty() {
+      send(&Message::Done);
+      return Ok(());
+    }
+  }
   // An unplugged drive's folder is missing: its images stay in the index.
   let all = folders.clone();
   folders.retain(|folder| std::path::Path::new(folder).is_dir() && !is_missing(folder));
@@ -129,7 +157,7 @@ pub fn run(source: &str, options: &[&str]) -> Result<()> {
       let encoder = engine.model.index_encoder()?;
       Ok(Box::new(move |batch| encoder.encode(batch)))
     };
-    match index::ensure_index(&engine.db, encoder, &filter, folder, &options) {
+    match index::ensure_index(&engine.db, encoder, &without(folder, &ignored)?, folder, &options) {
       Ok(()) => {
         upkeep::drop_gone(&engine.db, &mut facts_db, folder, folder, &elsewhere)?;
       }
@@ -156,7 +184,10 @@ pub fn run(source: &str, options: &[&str]) -> Result<()> {
   if facts {
     let mut photos = Vec::new();
     for folder in &folders {
-      photos.extend(engine.db.filepaths(folder)?);
+      let ignored: Vec<_> = ignored.iter().filter(|other| contains(folder, other)).collect();
+      let mut inside = engine.db.filepaths(folder)?;
+      inside.retain(|photo| !ignored.iter().any(|folder| contains(folder, photo)));
+      photos.extend(inside);
     }
     photos.retain(|photo| catalog.as_ref().is_none_or(|catalog| catalog.contains(photo)));
     let mut done = 0;
@@ -178,4 +209,39 @@ pub fn run(source: &str, options: &[&str]) -> Result<()> {
   }
   send(&Message::Done);
   Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+  use super::*;
+
+  #[test]
+  fn skips_only_the_ignored_folders_whatever_their_names() {
+    let names = ["a", "[b] {c,d}", "what? *", "#1", "!no", "back\\slash", "end "];
+    let ignored: Vec<String> = names.iter().map(|name| format!("/pics/in/{name}")).collect();
+    for root in ["/pics", "/pics/in", "/"] {
+      let filter = without(root, &ignored).unwrap();
+      for name in names {
+        assert!(
+          filter.is_excluded(&format!("/pics/in/{name}/deep/x.jpg"), root),
+          "{name}"
+        );
+      }
+      for photo in [
+        "/pics/a/x.jpg",
+        "/pics/in/x.jpg",
+        "/pics/in/b/x.jpg",
+        "/pics/in/c/x.jpg",
+        "/pics/in/a 2/x.jpg",
+      ] {
+        assert!(!filter.is_excluded(photo, root), "{photo}");
+      }
+    }
+    // It was added although it's in an ignored folder.
+    assert!(
+      !without("/pics/in/a/b", &ignored)
+        .unwrap()
+        .is_excluded("/pics/in/a/b/x.jpg", "/pics/in/a/b")
+    );
+  }
 }

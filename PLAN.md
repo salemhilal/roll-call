@@ -176,7 +176,12 @@ in the range, so nothing in it is more alike than that either. A closed stack co
 exporting, copying and dragging. Photos are compared by what the model sees, by their colors, or by their composition:
 where the eye goes and how much space the subjects take up, from two saliency maps of Apple's Vision framework, 17 by 17
 cells each (`saliency.rs`). The last two are scaled so that a percentage is about as rare as the model's (`group.rs`). Grouping takes
-0.03 s for 500 photos, 0.6 s for 2,500 and 6 s for 10,000, which show ungrouped until then.
+0.03 s for 500 photos, 0.6 s for 2,500 and 6 s for 10,000, which show ungrouped until then. Selects and galleries are grouped by the same layers, in the order their photos were
+added (a thread of its own does it, so that searches don't wait). They stay lists in that order.
+
+"Ignore" in a folder's menu leaves it out of indexing and searches; the settings list the ignored folders and have more
+added. What was indexed stays in the index, so that nothing has to be done again if they're no longer ignored. Selects
+and galleries keep their photos from them, and a folder added as a source inside an ignored one counts.
 
 "Hide blank" hides photos that are all black, and those of only a light table: evenly pale, but for dust and the edges.
 

@@ -238,6 +238,9 @@ pub struct Place {
   pub group: Option<u32>,
 }
 
+/// Two photos at each end of a layer's range, and how alike they are in percent.
+pub type Pairs = [(u8, String, String); 2];
+
 /// What a search found, in the order it's shown in.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Found {
@@ -245,7 +248,7 @@ pub struct Found {
   /// Where each photo is, or nothing if they aren't grouped. Stacks and groups are together.
   pub places: Vec<Place>,
   /// For each layer.
-  pub examples: Vec<Option<[(u8, String, String); 2]>>,
+  pub examples: Vec<Option<Pairs>>,
 }
 
 impl From<Vec<String>> for Found {

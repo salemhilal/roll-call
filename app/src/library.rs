@@ -10,6 +10,7 @@ use std::time::{Duration, Instant, SystemTime};
 use futures::StreamExt;
 use futures::channel::mpsc::{UnboundedReceiver, UnboundedSender, unbounded};
 use gpui_kit::*;
+use rclip::db::Db;
 use serde::{Deserialize, Serialize};
 
 use crate::catalog::{Catalog, is_catalog};
@@ -17,7 +18,7 @@ use crate::collections::Collections;
 use crate::engine::{self, Engine, Query};
 use crate::facts::{Enough, Facts, FactsDb, Picker};
 use crate::folders::{self, Source};
-use crate::group::{self, Example, Found, LAYERS, Layer, Likeness, Place};
+use crate::group::{self, Example, Found, LAYERS, Layer, Likeness, Pairs, Place};
 use crate::indexer::Message;
 use crate::missing;
 use crate::missing::Missing;
@@ -58,6 +59,8 @@ pub struct Settings {
   pub row_height: f32,
   /// The added folders and catalogs that searches skip.
   pub unchecked: Vec<String>,
+  /// Folders in the added ones that are neither indexed nor searched.
+  pub ignored: Vec<String>,
   /// How many photos a search finds, at most.
   pub results: usize,
   pub order: Order,
@@ -83,6 +86,7 @@ impl Default for Settings {
     Settings {
       row_height: 150.0,
       unchecked: Vec::new(),
+      ignored: Vec::new(),
       results: 500,
       order: Order::default(),
       condensed: false,
@@ -114,11 +118,61 @@ pub struct Request {
   unchecked: Vec<Source>,
   /// Folders that aren't there. Their photos are in the index, but can't be shown.
   missing: Vec<String>,
+  ignored: Vec<String>,
   limit: usize,
   order: Order,
   layers: Vec<Layer>,
   hide_blank: bool,
   hide_duplicates: bool,
+}
+
+/// Selects or a gallery, for the grouping thread to group.
+pub struct Collection {
+  /// Later ones have higher numbers.
+  number: u64,
+  photos: Vec<String>,
+  layers: Vec<Layer>,
+}
+
+/// Selects or a gallery, grouped like results. Its first photos count as the best matches.
+#[derive(Default)]
+struct Grouped {
+  number: u64,
+  photos: Vec<String>,
+  layers: Vec<Layer>,
+  /// What's known so far. It has the same photos, but may be grouped as before.
+  found: Found,
+  /// How that is grouped.
+  found_layers: Vec<Layer>,
+}
+
+impl Grouped {
+  /// Photos that are gone leave their places, and new ones are by themselves until all are grouped again.
+  fn change(&mut self, photos: &[String]) {
+    let there: HashSet<&String> = photos.iter().collect();
+    let old = std::mem::take(&mut self.found);
+    let is_grouped = old.places.len() == old.photos.len();
+    let (mut kept, mut places) = (Vec::new(), Vec::new());
+    for (photo, place) in old.photos.into_iter().zip(old.places).filter(|_| is_grouped) {
+      if there.contains(&photo) {
+        kept.push(photo);
+        places.push(place);
+      }
+    }
+    let known: HashSet<String> = kept.iter().cloned().collect();
+    let next = places.iter().map(|place| place.stack + 1).max().unwrap_or(0);
+    let new = photos.iter().filter(|photo| !known.contains(*photo));
+    for (stack, photo) in (next..).zip(new) {
+      kept.push(photo.clone());
+      places.push(Place { stack, group: None });
+    }
+    self.photos = photos.to_vec();
+    self.found = Found {
+      photos: kept,
+      places,
+      examples: Vec::new(),
+    };
+  }
 }
 
 /// How an export is going, or went.
@@ -151,6 +205,8 @@ pub enum Update {
   Failed(String),
   /// For the search with this number.
   Results(u64, Result<Found, String>),
+  /// For the collection with this number.
+  Grouped(u64, Result<Found, String>),
   Catalog(String, anyhow::Result<Arc<Catalog>>),
   /// How well the photos that this search may show match it.
   Scores(u64, HashMap<String, f32>),
@@ -205,10 +261,10 @@ pub struct Library {
   /// The order they're in.
   pub results_order: Order,
   /// How they're grouped.
-  pub results_layers: Vec<Layer>,
+  results_layers: Vec<Layer>,
   /// See `Found`.
   places: Vec<Place>,
-  pub examples: Vec<Option<[(u8, String, String); 2]>>,
+  examples: Vec<Option<Pairs>>,
   pub collections: Collections,
   collections_file: PathBuf,
   folders_file: PathBuf,
@@ -231,6 +287,11 @@ pub struct Library {
   pub large: Images,
   pub full: Images,
   searches: mpsc::Sender<Request>,
+  /// The collection last shown while there were layers.
+  grouped: Grouped,
+  collection_number: u64,
+  /// To the thread that groups those.
+  groups: Option<mpsc::Sender<Collection>>,
   pub updates: UnboundedSender<Update>,
 }
 
@@ -263,6 +324,35 @@ fn search_thread(searches: mpsc::Receiver<Request>, updates: UnboundedSender<Upd
   }
 }
 
+/// Groups the newest collection asked for. It's a thread of its own, so as not to hold up searches or wait for them.
+fn grouping_thread(collections: mpsc::Receiver<Collection>, updates: UnboundedSender<Update>) {
+  let mut opened = None;
+  let mut newer = None;
+  while let Some(mut collection) = newer.take().or_else(|| collections.recv().ok()) {
+    while let Ok(newer) = collections.try_recv() {
+      collection = newer;
+    }
+    let number = collection.number;
+    let grouped = (|| {
+      let (db, facts) = match &mut opened {
+        Some(opened) => opened,
+        None => opened.insert((engine::open_index()?, FactsDb::open(&engine::facts_file()?)?)),
+      };
+      let Collection { photos, layers, .. } = collection;
+      arrange(db, facts, photos, Order::Match, &layers, &collections, &mut |_| {})
+    })();
+    let grouped = match grouped {
+      Ok(Ok(found)) => Ok(found),
+      Ok(Err(interrupted)) => {
+        newer = Some(interrupted);
+        continue;
+      }
+      Err(error) => Err(format!("{error:#}")),
+    };
+    let _ = updates.unbounded_send(Update::Grouped(number, grouped));
+  }
+}
+
 /// Runs a search and reports the results: first those a window shows, then all of them. Returns a newer search if one
 /// was asked for in the meantime, and leaves this one unfinished.
 fn search(
@@ -278,16 +368,29 @@ fn search(
   // More, to have enough left once some are hidden.
   let ranked = if filtering { request.limit * 3 } else { request.limit };
   let is_missing = |photo: &str| request.missing.iter().any(|folder| folders::contains(folder, photo));
-  let wanted = |photo: &str| folders::is_wanted(photo, &request.checked, &request.unchecked) && !is_missing(photo);
+  let sources = [&request.checked[..], &request.unchecked[..]].concat();
+  let wanted = |photo: &str| {
+    folders::is_wanted(photo, &request.checked, &request.unchecked)
+      && !is_missing(photo)
+      && !folders::is_ignored(photo, &request.ignored, &sources)
+  };
   let scores = engine.search(&request.query, &wanted, ranked)?;
   let mut ranked: Vec<String> = scores.iter().map(|(photo, _)| photo.clone()).collect();
   updates.unbounded_send(Update::Scores(request.number, scores.into_iter().collect()))?;
   let report =
     |found: Found| -> anyhow::Result<()> { Ok(updates.unbounded_send(Update::Results(request.number, Ok(found)))?) };
+  // If grouping takes long, they're shown by how well they match in the meantime, with the shapes of the first ones
+  // known. If the app is gone, the search ends soon anyway.
+  let mut early = |photos: &[String]| {
+    let sizes = thumbs::sizes(&photos[..photos.len().min(FIRST_SHOWN)]);
+    let _ = updates.unbounded_send(Update::Sizes(sizes));
+    let _ = report(photos.to_vec().into());
+  };
+  let (order, layers) = (request.order, &request.layers);
   // Which photos are found is up to how well they match, whatever order they're in then.
   let mut found = Found::default();
   if !filtering {
-    found = match arrange(engine, facts, ranked, request, searches, updates, &report)? {
+    found = match arrange(&engine.db, facts, ranked, order, layers, searches, &mut early)? {
       Ok(found) => found,
       Err(newer) => return Ok(Some(newer)),
     };
@@ -337,7 +440,7 @@ fn search(
   }
   if filtering || ranked.is_empty() {
     picker.photos.truncate(request.limit);
-    match arrange(engine, facts, picker.photos, request, searches, updates, &report)? {
+    match arrange(&engine.db, facts, picker.photos, order, layers, searches, &mut early)? {
       Ok(found) => report(found)?,
       Err(newer) => return Ok(Some(newer)),
     }
@@ -345,45 +448,38 @@ fn search(
   Ok(None)
 }
 
-/// Groups the photos, best match first, and puts them in the order asked for. Returns a newer search if one was asked
-/// for in the meantime.
-fn arrange(
-  engine: &Engine,
+/// Groups the photos, best match first, and puts them in the order asked for. If that takes long, `early` gets them as
+/// they are, once. Returns a newer request if there was one in the meantime.
+fn arrange<T>(
+  db: &Db,
   facts: &mut FactsDb,
   photos: Vec<String>,
-  request: &Request,
-  searches: &mpsc::Receiver<Request>,
-  updates: &UnboundedSender<Update>,
-  report: &dyn Fn(Found) -> anyhow::Result<()>,
-) -> anyhow::Result<Result<Found, Request>> {
+  order: Order,
+  layers: &[Layer],
+  requests: &mpsc::Receiver<T>,
+  early: &mut dyn FnMut(&[String]),
+) -> anyhow::Result<Result<Found, T>> {
   let start = Instant::now();
-  // If it takes long, they're shown by how well they match in the meantime, with the shapes of the first ones known.
-  let report = |photos: Vec<String>| {
-    let sizes = thumbs::sizes(&photos[..photos.len().min(FIRST_SHOWN)]);
-    updates.unbounded_send(Update::Sizes(sizes))?;
-    report(photos.into())
-  };
   let mut shown = photos.is_empty();
-  if request.order == Order::Similar && photos.len() > order::MANY {
+  if order == Order::Similar && photos.len() > order::MANY {
     shown = true;
-    report(photos.clone())?;
+    early(&photos);
   }
-  let Some(first) = request.layers.first() else {
-    return Ok(put_in_order(engine, photos, request.order, searches)?.map(Found::from));
+  let Some(first) = layers.first() else {
+    return Ok(put_in_order(db, photos, order, requests)?.map(Found::from));
   };
 
   let mut newer = None;
   let mut stop = || {
     if !shown && start.elapsed() > SOON {
       shown = true;
-      // If the app is gone, this ends soon anyway.
-      let _ = report(photos.clone());
+      early(&photos);
     }
-    newer = searches.try_recv().ok();
+    newer = requests.try_recv().ok();
     newer.is_some()
   };
   let grouped = (|| -> anyhow::Result<Option<_>> {
-    let Some(features) = features(engine, facts, &photos, first.by, &mut stop)? else {
+    let Some(features) = features(db, facts, &photos, first.by, &mut stop)? else {
       return Ok(None);
     };
     let Some(stacks) = group::group(&features, *first, &mut stop) else {
@@ -396,8 +492,8 @@ fn arrange(
     // Of each stack, the best match counts.
     let tops: Vec<String> = stacks.iter().map(|stack| photos[stack[0]].clone()).collect();
     let mut groups = Vec::new();
-    if let Some(second) = request.layers.get(1) {
-      let Some(features) = self::features(engine, facts, &tops, second.by, &mut stop)? else {
+    if let Some(second) = layers.get(1) {
+      let Some(features) = self::features(db, facts, &tops, second.by, &mut stop)? else {
         return Ok(None);
       };
       let Some(found) = group::group(&features, *second, &mut stop) else {
@@ -414,7 +510,7 @@ fn arrange(
       None => Ok(photos.into()),
     });
   };
-  let ordered = match put_in_order(engine, tops.clone(), request.order, searches)? {
+  let ordered = match put_in_order(db, tops.clone(), order, requests)? {
     Ok(ordered) => ordered,
     Err(newer) => return Ok(Err(newer)),
   };
@@ -430,14 +526,14 @@ fn arrange(
 
 /// What the photos are compared by, or nothing once `stop` says so.
 fn features(
-  engine: &Engine,
+  db: &Db,
   facts: &mut FactsDb,
   photos: &[String],
   by: Likeness,
   stop: &mut dyn FnMut() -> bool,
 ) -> anyhow::Result<Option<group::Features>> {
   if by == Likeness::Anything {
-    return Ok(Some(engine.features(photos)?.into_iter().map(Some).collect()));
+    return Ok(Some(engine::features(db, photos)?.into_iter().map(Some).collect()));
   }
   let enough = match by {
     Likeness::Colors => Enough::Colors,
@@ -456,23 +552,23 @@ fn features(
   Ok(Some(features))
 }
 
-/// The photos, best match first, in another order, or a newer search if one was asked for in the meantime.
-fn put_in_order(
-  engine: &Engine,
+/// The photos, best match first, in another order, or a newer request if there was one in the meantime.
+fn put_in_order<T>(
+  db: &Db,
   photos: Vec<String>,
   order: Order,
-  searches: &mpsc::Receiver<Request>,
-) -> anyhow::Result<Result<Vec<String>, Request>> {
+  requests: &mpsc::Receiver<T>,
+) -> anyhow::Result<Result<Vec<String>, T>> {
   Ok(match order {
     Order::Match => Ok(photos),
     Order::Folder => Ok(order::by_folder(photos)),
     Order::Similar => {
       let mut newer = None;
       let stop = || {
-        newer = searches.try_recv().ok();
+        newer = requests.try_recv().ok();
         newer.is_some()
       };
-      let order = order::by_likeness(engine.features(&photos)?, stop);
+      let order = order::by_likeness(engine::features(db, &photos)?, stop);
       match (order, newer) {
         (Some(order), _) => Ok(order.into_iter().map(|index| photos[index].clone()).collect()),
         (None, Some(newer)) => Err(newer),
@@ -516,6 +612,10 @@ impl Library {
     native::on_low_power_change(move || {
       let _ = power.unbounded_send(Update::Power);
     });
+    let (groups, collections) = mpsc::channel();
+    library.groups = Some(groups);
+    let grouped = updates.clone();
+    std::thread::spawn(move || grouping_thread(collections, grouped));
     library.watcher = Some(Watch::start(engine::datadir()?, updates.clone()));
     library.watch();
     std::thread::spawn(move || search_thread(searches_rx, updates));
@@ -596,6 +696,9 @@ impl Library {
       // The photo on screen, its neighbors, and one more, at up to about 25 MB each.
       full: Images::new(FULL_PIXELS, 4),
       searches,
+      grouped: Grouped::default(),
+      collection_number: 0,
+      groups: None,
       updates,
     })
   }
@@ -668,10 +771,68 @@ impl Library {
     (!self.places.is_empty() && self.places.len() == self.results.len()).then_some(&self.places)
   }
 
-  /// How many stacks and groups have more than one photo, or stack.
-  /// Nothing until the results are grouped.
-  pub fn count_groups(&self) -> Option<(usize, usize)> {
-    let places = self.places()?;
+  /// Has Selects or a gallery grouped the way results are, unless it is already.
+  pub fn group(&mut self, photos: &[String]) {
+    let layers = &self.settings.layers;
+    let is_same = self.grouped.photos == photos;
+    if is_same && self.grouped.layers == *layers {
+      return;
+    }
+    if layers.is_empty() {
+      self.grouped = Grouped::default();
+      return;
+    }
+    if !is_same {
+      self.grouped.change(photos);
+    }
+    self.collection_number += 1;
+    self.grouped.number = self.collection_number;
+    self.grouped.layers = layers.clone();
+    let collection = Collection {
+      number: self.collection_number,
+      photos: photos.to_vec(),
+      layers: layers.clone(),
+    };
+    if let Some(groups) = &self.groups {
+      let _ = groups.send(collection);
+    }
+  }
+
+  /// These photos, Selects or a gallery, in the order of their groups, and the place of each. Nothing if they aren't
+  /// grouped.
+  pub fn grouped(&self, photos: &[String]) -> Option<(&[String], &[Place])> {
+    let grouped = &self.grouped;
+    let is_this = !photos.is_empty() && !self.settings.layers.is_empty() && grouped.photos == photos;
+    (is_this && grouped.found.places.len() == photos.len()).then_some((&grouped.found.photos, &grouped.found.places))
+  }
+
+  /// How the results are grouped now, or the collection last grouped.
+  pub fn layers(&self, of_results: bool) -> &[Layer] {
+    if of_results {
+      &self.results_layers
+    } else {
+      &self.grouped.found_layers
+    }
+  }
+
+  /// Two photos at each end of each layer's range, of the results or of the collection last grouped.
+  pub fn examples(&self, of_results: bool) -> &[Option<Pairs>] {
+    if of_results {
+      &self.examples
+    } else {
+      &self.grouped.found.examples
+    }
+  }
+
+  /// How many stacks and groups have more than one photo, or stack, in the results or in the collection last grouped.
+  /// Nothing until they're grouped.
+  pub fn count_groups(&self, of_results: bool) -> Option<(usize, usize)> {
+    let places = if of_results {
+      self.places()?
+    } else {
+      let found = &self.grouped.found;
+      (!found.examples.is_empty()).then_some(&found.places)?
+    };
     let stacks = places.chunk_by(|a, b| a.stack == b.stack);
     let groups: HashSet<u32> = places.iter().filter_map(|place| place.group).collect();
     Some((stacks.filter(|stack| stack.len() > 1).count(), groups.len()))
@@ -680,6 +841,11 @@ impl Library {
   #[cfg(test)]
   pub fn set_found(&mut self, found: Found) {
     (self.results, self.places) = (found.photos, found.places);
+  }
+
+  #[cfg(test)]
+  pub fn set_grouped(&mut self, found: Found, cx: &mut Context<Self>) {
+    self.apply(Update::Grouped(self.grouped.number, Ok(found)), cx);
   }
 
   /// Changes a layer and searches again, without saving it: dragging passes through many ranges.
@@ -997,6 +1163,17 @@ impl Library {
           }
         }
       }
+      Update::Grouped(number, grouped) => {
+        if number == self.grouped.number {
+          match grouped {
+            Ok(found) => {
+              self.grouped.found = found;
+              self.grouped.found_layers = self.grouped.layers.clone();
+            }
+            Err(error) => self.index_status = error,
+          }
+        }
+      }
       Update::Changed(source) => self.recheck(source),
       Update::Missing(missing) => self.set_missing(missing, cx),
       Update::Moved(from, to, moved) => {
@@ -1047,6 +1224,8 @@ impl Library {
           };
         }
         self.index_next();
+        // Photos may be known now that weren't.
+        self.grouped.layers.clear();
         self.search(self.query.clone(), cx);
       }
     }
@@ -1067,6 +1246,7 @@ impl Library {
       checked,
       unchecked,
       missing: missing.collect(),
+      ignored: self.settings.ignored.clone(),
       limit: self.settings.results,
       order: self.settings.order,
       layers: self.settings.layers.clone(),
@@ -1092,6 +1272,10 @@ impl Library {
     for folder in folders {
       let folder = folder.to_string_lossy().into_owned();
       if !self.folders.contains(&folder) {
+        if self.settings.ignored.contains(&folder) {
+          self.settings.ignored.retain(|other| *other != folder);
+          self.save_settings();
+        }
         self.folders.push(folder.clone());
         self.sources.push(source(&folder));
         self.queue.push_back(folder);
@@ -1126,7 +1310,7 @@ impl Library {
   /// Has the watcher watch what the settings say.
   fn watch(&self) {
     if let Some(watcher) = &self.watcher {
-      watcher.set(self.sources.clone(), self.settings.watch);
+      watcher.set(self.sources.clone(), self.settings.ignored.clone(), self.settings.watch);
     }
   }
 
@@ -1230,7 +1414,20 @@ impl Library {
   pub fn remove(&mut self, source: &str, cx: &mut Context<Self>) {
     self.interrupt();
     self.folders.retain(|folder| folder != source);
-    self.sources.retain(|other| other.path() != source);
+    let removed = self.sources.iter().position(|other| other.path() == source);
+    if let Some(removed) = removed.map(|index| self.sources.remove(index)) {
+      // What's in no other source, as far as is known.
+      let sources = &self.sources;
+      let is_elsewhere = |folder: &String| {
+        sources
+          .iter()
+          .any(|other| other.has_folder(folder) || other.indexed().is_none())
+      };
+      self
+        .settings
+        .ignored
+        .retain(|folder| !removed.has_folder(folder) || is_elsewhere(folder));
+    }
     self.settings.unchecked.retain(|other| other != source);
     self.queue.retain(|other| other != source);
     self.moves.retain(|(from, _)| from != source);
@@ -1242,6 +1439,46 @@ impl Library {
     self.index_next();
     if let Err(error) = saved {
       self.index_status = format!("Couldn't save the folders: {error:#}");
+    }
+    self.search(self.query.clone(), cx);
+  }
+
+  /// Leaves a folder out of its sources: it's neither indexed nor searched. What's known about its photos is kept.
+  pub fn ignore(&mut self, folder: String, cx: &mut Context<Self>) {
+    if self.folders.contains(&folder) || !self.sources.iter().any(|source| source.has_folder(&folder)) {
+      self.index_status = if self.folders.contains(&folder) {
+        format!("{folder} is a source itself: uncheck or remove it")
+      } else {
+        format!("{folder} isn't in any source")
+      };
+      cx.notify();
+      return;
+    }
+    if self.settings.ignored.contains(&folder) {
+      return;
+    }
+    // The indexer goes on without it.
+    let is_indexing = self.indexing.as_ref().is_some_and(|(path, _)| {
+      let source = self.sources.iter().find(|source| source.path() == path);
+      source.is_some_and(|source| source.has_folder(&folder))
+    });
+    self.settings.ignored.push(folder);
+    self.settings.ignored.sort();
+    self.save_settings();
+    if is_indexing {
+      self.interrupt();
+    }
+    self.watch();
+    self.search(self.query.clone(), cx);
+  }
+
+  pub fn stop_ignoring(&mut self, folder: &str, cx: &mut Context<Self>) {
+    self.settings.ignored.retain(|other| other != folder);
+    self.save_settings();
+    self.watch();
+    let around = self.sources.iter().filter(|source| source.has_folder(folder));
+    for source in around.map(|source| source.path().to_string()).collect::<Vec<_>>() {
+      self.recheck(source);
     }
     self.search(self.query.clone(), cx);
   }
@@ -1276,6 +1513,7 @@ impl Library {
       .map(|path| kept(path).unwrap_or_else(|| source(path)))
       .collect();
     upkeep::move_all(&mut self.settings.unchecked, from, to);
+    upkeep::move_all(&mut self.settings.ignored, from, to);
     self.collections.move_photos(from, to);
     self.turns = std::mem::take(&mut self.turns)
       .into_iter()
@@ -1432,6 +1670,13 @@ impl Library {
       .arg(std::env::current_exe()?)
       .args(["index", folder])
       .args(self.settings.needs_facts().then_some("--facts"))
+      .args(
+        self
+          .settings
+          .ignored
+          .iter()
+          .map(|ignored| format!("--ignore={ignored}")),
+      )
       // It stops once this closes, which happens when the app quits, however it quits.
       .stdin(Stdio::piped())
       .stdout(Stdio::piped())
@@ -1593,6 +1838,56 @@ mod tests {
     let saved = load();
     assert_eq!(saved.folders, ["/b", "/c.lrcat"]);
     assert_eq!(saved.settings.unchecked, ["/b"]);
+  }
+
+  #[::gpui::test]
+  fn ignored_folders_are_left_out(cx: &mut ::gpui::TestAppContext) {
+    let directory = tempfile::tempdir().unwrap();
+    std::fs::write(directory.path().join("folders.json"), r#"["/a", "/b", "/a/3/own"]"#).unwrap();
+    let load = || Library::load(directory.path(), mpsc::channel().0, unbounded().0).unwrap();
+    let library = cx.new(|_| load());
+    library.update(cx, |library, cx| {
+      // Neither is a folder in a source.
+      library.ignore("/a/3/own".into(), cx);
+      library.ignore("/c/1".into(), cx);
+      assert!(library.settings.ignored.is_empty());
+      for folder in ["/b/2", "/a/3", "/a/1", "/a/1"] {
+        library.ignore(folder.into(), cx);
+      }
+      assert_eq!(load().request().ignored, ["/a/1", "/a/3", "/b/2"]);
+      // The indexer stops if it's in the way, and goes on without the folder.
+      let indexer = Command::new("/bin/cat").stdin(Stdio::piped()).spawn().unwrap();
+      library.indexing = Some(("/a".into(), indexer));
+      library.ignore("/b/4".into(), cx);
+      assert!(library.queue.is_empty());
+      library.ignore("/a/5".into(), cx);
+      assert!(library.indexing.take().unwrap().1.wait().unwrap().success());
+      assert_eq!(library.queue, ["/a"]);
+      library.stop_ignoring("/b/4", cx);
+      assert_eq!(library.queue, ["/a", "/b"]);
+      // Adding one, or removing what it's in, is the end of that.
+      library.add_folders(vec!["/a/1".into()], cx);
+      library.remove("/b", cx);
+    });
+    assert_eq!(load().settings.ignored, ["/a/3", "/a/5"]);
+  }
+
+  #[test]
+  fn a_grouped_collection_keeps_its_groups_until_its_grouped_again() {
+    let strings = |photos: &[&str]| photos.iter().map(|photo| photo.to_string()).collect::<Vec<_>>();
+    let place = |stack, group| Place { stack, group };
+    let mut grouped = Grouped {
+      found: Found {
+        photos: strings(&["1", "4", "2", "3"]),
+        places: vec![place(0, Some(0)), place(0, Some(0)), place(1, Some(0)), place(2, None)],
+        examples: Vec::new(),
+      },
+      ..Grouped::default()
+    };
+    grouped.change(&strings(&["5", "2", "3", "4"]));
+    assert_eq!(grouped.found.photos, ["4", "2", "3", "5"]);
+    let places = [place(0, Some(0)), place(1, Some(0)), place(2, None), place(3, None)];
+    assert_eq!(grouped.found.places, places);
   }
 
   #[::gpui::test]

@@ -57,6 +57,22 @@ impl Query {
 }
 
 /// The index and models, kept loaded between searches.
+/// The index alone, which has to be there.
+pub fn open_index() -> Result<Db> {
+  Db::open(&datadir()?.join("db.sqlite3"), VectorCacheReset::Forbid)
+}
+
+/// What each photo looks like, as features of length 1, or zeros if it isn't in the index.
+pub fn features(db: &Db, photos: &[String]) -> Result<Vec<Vec<f32>>> {
+  let features = |photo: &String| -> Result<Vec<f32>> {
+    let vector = db.vector(photo)?;
+    Ok(vector.map_or(vec![0.0; VECTOR_SIZE], |vector| {
+      rclip::vector::decode(&vector).map(|feature| feature as f32).collect()
+    }))
+  };
+  photos.iter().map(features).collect()
+}
+
 pub struct Engine {
   pub db: Db,
   pub model: Model,
@@ -112,17 +128,6 @@ impl Engine {
         .map(|result| (result.filepath, result.score as f32))
         .collect(),
     )
-  }
-
-  /// What each photo looks like, as features of length 1, or zeros if it isn't in the index.
-  pub fn features(&self, photos: &[String]) -> Result<Vec<Vec<f32>>> {
-    let features = |photo: &String| -> Result<Vec<f32>> {
-      let vector = self.db.vector(photo)?;
-      Ok(vector.map_or(vec![0.0; VECTOR_SIZE], |vector| {
-        rclip::vector::decode(&vector).map(|feature| feature as f32).collect()
-      }))
-    };
-    photos.iter().map(features).collect()
   }
 
   /// What the photos have in common, as features of length 1.

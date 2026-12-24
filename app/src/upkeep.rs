@@ -6,7 +6,7 @@ use std::io::ErrorKind;
 use std::path::Path;
 
 use anyhow::Result;
-use rclip::db::{Db, VectorCacheReset};
+use rclip::db::Db;
 
 use crate::engine;
 use crate::facts::FactsDb;
@@ -63,7 +63,7 @@ pub fn drop_gone(db: &Db, facts: &mut FactsDb, folder: &str, anchor: &str, elsew
 /// mustn't be running.
 pub fn forget_others(folders: &HashSet<String>, keep: &HashSet<String>) -> Result<()> {
   let mut facts = FactsDb::open(&engine::facts_file()?)?;
-  forget(&open_index()?, &mut facts, folders, keep)
+  forget(&engine::open_index()?, &mut facts, folders, keep)
 }
 
 fn forget(db: &Db, facts: &mut FactsDb, folders: &HashSet<String>, keep: &HashSet<String>) -> Result<()> {
@@ -95,13 +95,9 @@ fn photo_drive(photo: &str) -> &str {
   &photo[..photo.len() - rest.len() + name]
 }
 
-fn open_index() -> Result<Db> {
-  Db::open(&engine::datadir()?.join("db.sqlite3"), VectorCacheReset::Forbid)
-}
-
 /// Whether `to` looks like the place that the folder `from` moved to: it has some of its photos, or none are known.
 pub fn is_same_folder(from: &str, to: &str) -> Result<bool> {
-  let db = open_index()?;
+  let db = engine::open_index()?;
   let mut photos = db.filepaths(from)?;
   photos.extend(db.deleted_filepaths(from)?);
   Ok(has_some(&photos, from, to))
@@ -115,7 +111,7 @@ fn has_some(photos: &[String], from: &str, to: &str) -> bool {
 
 /// Moves what's kept about the photos in `from` to the same photos in `to`. The indexer mustn't be running.
 pub fn move_folder(from: &str, to: &str) -> Result<()> {
-  let db = open_index()?;
+  let db = engine::open_index()?;
   db.move_images(from, to)?;
   FactsDb::open(&engine::facts_file()?)?.move_photos(from, to)
 }
@@ -142,7 +138,7 @@ pub fn move_all(paths: &mut Vec<String>, from: &str, to: &str) {
 
 #[cfg(test)]
 mod tests {
-  use rclip::db::NewImage;
+  use rclip::db::{NewImage, VectorCacheReset};
 
   use super::*;
   use crate::facts::tests::picture;

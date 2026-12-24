@@ -35,6 +35,17 @@ impl Source {
     }
   }
 
+  /// Whether this folder is somewhere inside it, as far as is known: a catalog may not have been read yet.
+  pub fn has_folder(&self, folder: &str) -> bool {
+    match self {
+      Source::Folder(path) => contains(path, folder),
+      Source::Catalog(catalog) => catalog
+        .roots
+        .iter()
+        .any(|root| root.path == folder || contains(&root.path, folder)),
+    }
+  }
+
   /// The photo's path from the folder it was found through, if it's in this.
   pub fn shorten<'a>(&self, photo: &'a str) -> Option<&'a str> {
     if !self.contains(photo) {
@@ -234,6 +245,17 @@ pub fn nearest_shown(place: &Place, sources: &[Source], results: &[String]) -> O
   Some(place)
 }
 
+/// Whether the photo is in an ignored folder. Folders added inside one of those aren't ignored.
+pub fn is_ignored(photo: &str, ignored: &[String], sources: &[Source]) -> bool {
+  let around = ignored.iter().filter(|folder| contains(folder, photo));
+  let Some(innermost) = around.map(String::len).max() else {
+    return false;
+  };
+  !sources
+    .iter()
+    .any(|source| matches!(source, Source::Folder(path) if path.len() > innermost && contains(path, photo)))
+}
+
 /// Whether searches should find the photo: if the innermost added folder around it is checked, or a checked catalog
 /// has it.
 pub fn is_wanted(photo: &str, checked: &[Source], unchecked: &[Source]) -> bool {
@@ -267,6 +289,15 @@ mod tests {
       source: source.into(),
       folder: folder.into(),
     }
+  }
+
+  #[test]
+  fn folders_added_inside_ignored_ones_count() {
+    let ignored = strings(&["/pics/a", "/pics/a/b/c"]);
+    let sources = [folder("/pics"), folder("/pics/a/b")];
+    let is_ignored = |photo| is_ignored(photo, &ignored, &sources);
+    assert!(is_ignored("/pics/a/x.jpg") && is_ignored("/pics/a/b/c/x.jpg"));
+    assert!(!is_ignored("/pics/x.jpg") && !is_ignored("/pics/a 2/x.jpg") && !is_ignored("/pics/a/b/x.jpg"));
   }
 
   #[test]

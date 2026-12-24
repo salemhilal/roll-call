@@ -27,8 +27,8 @@ const APART: Duration = Duration::from_secs(60);
 const LOOK: Duration = Duration::from_secs(30);
 
 enum Message {
-  /// What there is from now on, and whether to watch for changes in it.
-  Watch(Vec<Source>, bool),
+  /// What there is from now on, which folders are ignored, and whether to watch for changes in it.
+  Watch(Vec<Source>, Vec<String>, bool),
   /// Look which are there right away.
   Look,
   Event(notify::Result<Event>),
@@ -38,28 +38,29 @@ enum Message {
 pub struct Watch(mpsc::Sender<Message>);
 
 impl Watch {
-  /// `ignored` is the app's own folder: its files change with every check.
-  pub fn start(ignored: PathBuf, updates: UnboundedSender<Update>) -> Self {
+  /// `own` is the app's own folder: its files change with every check.
+  pub fn start(own: PathBuf, updates: UnboundedSender<Update>) -> Self {
     let (messages, received) = mpsc::channel();
     let events = messages.clone();
     let look = messages.clone();
     native::on_drives_change(move || {
       let _ = look.send(Message::Look);
     });
-    std::thread::spawn(move || run(&ignored, &received, &events, &updates));
+    std::thread::spawn(move || run(&own, &received, &events, &updates));
     Watch(messages)
   }
 
-  /// Reports which of these are missing from now on and, with `changes`, when photos in them change.
-  pub fn set(&self, sources: Vec<Source>, changes: bool) {
-    let _ = self.0.send(Message::Watch(sources, changes));
+  /// Reports which of these are missing from now on and, with `changes`, when photos in them change,
+  /// other than in the ignored folders.
+  pub fn set(&self, sources: Vec<Source>, ignored: Vec<String>, changes: bool) {
+    let _ = self.0.send(Message::Watch(sources, ignored, changes));
   }
 }
 
 impl Drop for Watch {
   fn drop(&mut self) {
     // The thread's own sender keeps the channel open.
-    self.set(Vec::new(), false);
+    self.set(Vec::new(), Vec::new(), false);
   }
 }
 
@@ -204,13 +205,15 @@ impl Pending {
 }
 
 fn run(
-  ignored: &Path,
+  own: &Path,
   messages: &mpsc::Receiver<Message>,
   events: &mpsc::Sender<Message>,
   updates: &UnboundedSender<Update>,
 ) {
   let Ok(filter) = PathFilter::new(&[]) else { return };
-  let ignored = std::fs::canonicalize(ignored).unwrap_or_else(|_| ignored.to_path_buf());
+  let real = |path: &Path| std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+  let own = real(own);
+  let mut ignored: Vec<PathBuf> = Vec::new();
   let (mut sources, mut changes, mut watched) = (Vec::new(), false, BTreeSet::new());
   let mut missed = None;
   // It works for as long as it's kept.
@@ -220,7 +223,8 @@ fn run(
   loop {
     let next = pending.next().map_or(look, |due| due.min(look));
     match messages.recv_timeout(next.saturating_duration_since(Instant::now())) {
-      Ok(Message::Watch(new, new_changes)) => {
+      Ok(Message::Watch(new, new_ignored, new_changes)) => {
+        ignored = new_ignored.iter().map(|folder| real(Path::new(folder))).collect();
         (sources, changes) = (new, new_changes);
         look = Instant::now();
       }
@@ -233,7 +237,14 @@ fn run(
             // Some events were lost.
             Some(QUIET)
           } else {
-            let paths = event.paths.iter().filter(|path| !path.starts_with(&ignored));
+            // Unless the place is in an ignored folder itself.
+            let is_ignored = |path: &Path| {
+              ignored
+                .iter()
+                .any(|other| path.starts_with(other) && !place.path.starts_with(other))
+            };
+            let paths = event.paths.iter();
+            let paths = paths.filter(|path| !path.starts_with(&own) && !is_ignored(path));
             paths
               .filter_map(|path| place.quiet_after(event.kind, path, &filter))
               .max()

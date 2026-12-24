@@ -70,7 +70,8 @@ actions!(
     RemoveFromGallery,
     Copy,
     CopyPath,
-    ShowInFinder
+    ShowInFinder,
+    ShowIgnored,
   ]
 );
 
@@ -103,6 +104,11 @@ struct RemoveSource(String);
 #[derive(Clone, PartialEq, Debug, Action)]
 #[action(namespace = photos, no_json)]
 struct OpenFolder(String);
+
+/// Neither indexes nor searches the folder with this path.
+#[derive(Clone, PartialEq, Debug, Action)]
+#[action(namespace = photos, no_json)]
+struct IgnoreFolder(String);
 
 #[derive(Clone, PartialEq, Debug, Action)]
 #[action(namespace = photos, no_json)]
@@ -486,12 +492,23 @@ impl SearchWindow {
       return;
     }
     let mut menu = NativeMenu::new();
+    let folder = place.folder.clone();
     if can_open {
       menu = if is_catalog(&place.folder) {
         menu.menu("Show in Finder", Box::new(OpenFolder(place.folder)))
       } else {
         menu.menu("Open in Finder", Box::new(OpenFolder(place.folder)))
       };
+    }
+    let library = self.library.read(cx);
+    // A source that's in another one is unchecked or removed instead.
+    if !is_source && !library.folders.contains(&folder) {
+      menu = menu.menu("Ignore", Box::new(IgnoreFolder(folder)));
+    }
+    let source = library.sources.iter().find(|source| source.path() == place.source);
+    let mut ignored = library.settings().ignored.iter();
+    if is_source && source.is_some_and(|source| ignored.any(|folder| source.has_folder(folder))) {
+      menu = menu.menu("Ignored Folders…", Box::new(ShowIgnored));
     }
     if can_locate {
       menu = menu.menu("Locate…", Box::new(LocateSource(place.source.clone())));
@@ -1184,6 +1201,7 @@ impl SearchWindow {
         let some = !self.library.read(cx).collections.selects.is_empty();
         header.child(title("selects".into())).when(some, |header| {
           header
+            .child(Self::control(self.grouping_button(window, cx)))
             .child(Self::control(button("export", "export…").on_click(cx.listener(
               |this, _, window, cx| {
                 let photos = this.library.read(cx).collections.selects.clone();
@@ -1204,6 +1222,7 @@ impl SearchWindow {
           .children(gallery.map(|gallery| title(gallery.name.clone())))
           .when(gallery.is_some_and(|gallery| !gallery.photos.is_empty()), |header| {
             header
+              .child(Self::control(self.grouping_button(window, cx)))
               .child(Self::control(button("like", "more like this").on_click(cx.listener(
                 move |this, _, window, cx| this.search_like_gallery(index, window, cx),
               ))))
@@ -1689,6 +1708,12 @@ impl Render for SearchWindow {
         this.locate_source(source.clone(), window, cx)
       }))
       .on_action(|OpenFolder(folder): &OpenFolder, _, _| native::open_folder(folder))
+      .on_action(cx.listener(|this, IgnoreFolder(folder): &IgnoreFolder, _, cx| {
+        this
+          .library
+          .update(cx, |library, cx| library.ignore(folder.clone(), cx));
+      }))
+      .on_action(cx.listener(|this, _: &ShowIgnored, window, cx| this.open_settings(window, cx)))
       .on_action(cx.listener(|this, RemoveSource(source): &RemoveSource, window, cx| {
         this.remove_source(source.clone(), window, cx)
       }))
@@ -2413,6 +2438,49 @@ mod tests {
   }
 
   #[::gpui::test]
+  fn galleries_are_grouped_like_results(cx: &mut ::gpui::TestAppContext) {
+    let (window, _directory, cx) = open(cx);
+    let photos = |names: &str| -> Vec<String> { names.chars().map(|name| format!("/photos/{name}.jpg")).collect() };
+    window.update(cx, |this, cx| {
+      this.library.update(cx, |library, cx| {
+        library.edit_collections(cx, |collections| collections.add(&photos("12345"), None));
+      });
+      this.show(View::Selects, cx);
+    });
+    // The button is there too, and turns it on.
+    assert_eq!(shown(&window, cx), "12345");
+    let button = window.read_with(cx, |this, _| this.grouping.button_place());
+    cx.simulate_click(button, Modifiers::default());
+    // As they are, until they're grouped.
+    assert_eq!(shown(&window, cx), "12345");
+    window.update(cx, |this, cx| {
+      let places = [0, 0, 0, 1, 2].map(|stack| crate::group::Place { stack, group: None });
+      let found = crate::group::Found {
+        photos: photos("15423"),
+        places: places.into(),
+        examples: vec![None],
+      };
+      this.library.update(cx, |library, cx| library.set_grouped(found, cx));
+    });
+    assert_eq!((shown(&window, cx), targets(&window, cx)), ("123".into(), "154".into()));
+    cx.simulate_keystrokes("escape s right");
+    assert_eq!((shown(&window, cx), targets(&window, cx)), ("15423".into(), "5".into()));
+    // Taking one out leaves the others where they are.
+    cx.simulate_keystrokes("b");
+    assert_eq!((shown(&window, cx), targets(&window, cx)), ("1423".into(), "4".into()));
+    // A closed stack is taken out as a whole.
+    cx.simulate_keystrokes("s b");
+    assert_eq!(shown(&window, cx), "23");
+    window.update(cx, |this, cx| {
+      this.library.update(cx, |library, cx| {
+        assert_eq!(library.collections.selects, photos("23"));
+        library.change_search(cx, |settings| settings.layers.clear());
+      });
+    });
+    assert_eq!(shown(&window, cx), "23");
+  }
+
+  #[::gpui::test]
   fn stacks_only_have_the_photos_in_the_chosen_folder(cx: &mut ::gpui::TestAppContext) {
     let (window, _directory, cx) = open(cx);
     stacks(&window, cx);
@@ -2819,7 +2887,7 @@ mod tests {
     cx.run_until_parked();
     // The dialog is 380 wide, in the middle. Its first two choices are "update" and "hourly".
     let middle = cx.update(|window, _| window.viewport_size() / 2.0);
-    for y in [-59.0, -25.0] {
+    for y in [-76.0, -42.0] {
       cx.simulate_click(
         point(middle.width - px(60.0), middle.height + px(y)),
         Default::default(),
