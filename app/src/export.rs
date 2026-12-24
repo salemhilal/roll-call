@@ -1,8 +1,30 @@
-//! Copying a gallery's photos to a new folder.
+//! Copying photos to a new folder, as they are or as smaller JPEGs.
 
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result, bail};
+use serde::{Deserialize, Serialize};
+
+use crate::thumbs;
+
+/// What the files in the folder are.
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Options {
+  /// JPEGs rather than copies of the files.
+  pub jpeg: bool,
+  /// The JPEGs' longest side, at most, in pixels. Nothing for the photos' own size.
+  pub longest: Option<usize>,
+}
+
+impl Default for Options {
+  fn default() -> Self {
+    Options {
+      jpeg: true,
+      longest: Some(2048),
+    }
+  }
+}
 
 pub struct Exported {
   pub folder: PathBuf,
@@ -12,17 +34,23 @@ pub struct Exported {
 }
 
 /// Copies the photos into a new folder at `folder`, or beside it as "name 2" if something is there already.
-/// Photos with the same name get numbers too. Nothing is ever replaced. `progress` hears how many are done.
-pub fn export(photos: &[String], folder: &Path, mut progress: impl FnMut(usize)) -> Result<Exported> {
+/// Photos with the same name get numbers too. Nothing is ever replaced. `progress` hears how many are done. The photos
+/// come with the quarter turns they're shown at, which only JPEGs get: copies are the files as they are.
+pub fn export(
+  photos: &[(String, u8)],
+  folder: &Path,
+  options: Options,
+  mut progress: impl FnMut(usize),
+) -> Result<Exported> {
   let folder = create(folder).with_context(|| format!("cannot create {}", folder.display()))?;
   let mut exported = Exported {
     folder,
     copied: 0,
     failed: Vec::new(),
   };
-  for (index, photo) in photos.iter().enumerate() {
+  for (index, (photo, turns)) in photos.iter().enumerate() {
     progress(index);
-    match copy(Path::new(photo), &exported.folder) {
+    match save(Path::new(photo), *turns, &exported.folder, options) {
       Ok(()) => exported.copied += 1,
       Err(error) => exported.failed.push(format!("{photo}: {error:#}")),
     }
@@ -44,17 +72,23 @@ fn create(folder: &Path) -> Result<PathBuf> {
   }
 }
 
-fn copy(photo: &Path, folder: &Path) -> Result<()> {
-  let name = photo.file_name().context("not a file")?;
+fn save(photo: &Path, turns: u8, folder: &Path, options: Options) -> Result<()> {
+  let mut name = PathBuf::from(photo.file_name().context("not a file")?);
+  if options.jpeg {
+    name.set_extension("jpg");
+  }
   // Under another name until it's whole, so that half a photo never looks like one.
   let partial = folder.join(".copying");
-  let copied = std::fs::copy(photo, &partial)
-    .map_err(anyhow::Error::from)
-    .and_then(|_| Ok(std::fs::rename(&partial, free(&folder.join(name))?)?));
-  if copied.is_err() {
+  let saved = if options.jpeg {
+    thumbs::save_jpeg(photo, options.longest, turns, &partial)
+  } else {
+    std::fs::copy(photo, &partial).map(|_| ()).map_err(Into::into)
+  };
+  let saved = saved.and_then(|()| Ok(std::fs::rename(&partial, free(&folder.join(name))?)?));
+  if saved.is_err() {
     let _ = std::fs::remove_file(&partial);
   }
-  copied
+  saved
 }
 
 /// The path, or the first of "name 2", "name 3", and so on that nothing is at.
@@ -94,8 +128,12 @@ mod tests {
     std::fs::write(path("b/1.JPG"), "b").unwrap();
     std::fs::write(path("Trip/1.jpg"), "mine").unwrap();
     let mut steps = Vec::new();
-    let photos = [photo("a/1.jpg"), photo("gone.jpg"), photo("b/1.JPG")];
-    let exported = export(&photos, &path("Trip"), |done| steps.push(done)).unwrap();
+    let photos = [photo("a/1.jpg"), photo("gone.jpg"), photo("b/1.JPG")].map(|photo| (photo, 1));
+    let originals = Options {
+      jpeg: false,
+      ..Default::default()
+    };
+    let exported = export(&photos, &path("Trip"), originals, |done| steps.push(done)).unwrap();
     assert_eq!(exported.folder, path("Trip 2"));
     assert_eq!((exported.copied, exported.failed.len()), (2, 1));
     assert!(exported.failed[0].contains("gone.jpg"));
@@ -104,5 +142,60 @@ mod tests {
     assert_eq!(std::fs::read_to_string(path("Trip 2/1.jpg")).unwrap(), "a");
     assert_eq!(std::fs::read_to_string(path("Trip/1.jpg")).unwrap(), "mine");
     assert_eq!(std::fs::read_to_string(path("a/1.jpg")).unwrap(), "a");
+  }
+
+  /// Writes a photo with a red left half and a blue right one, as a JPEG that ImageIO made from an uncompressed file.
+  fn picture(path: &Path, width: u32, height: u32) {
+    let mut bytes = Vec::new();
+    // A TGA file: 18 bytes of header, then blue, green and red from the top left.
+    bytes.extend([0, 0, 2, 0, 0, 0, 0, 0, 0, 0, 0, 0]);
+    bytes.extend((width as u16).to_le_bytes());
+    bytes.extend((height as u16).to_le_bytes());
+    bytes.extend([24, 0x20]);
+    for _ in 0..height {
+      for x in 0..width {
+        bytes.extend(if x < width / 2 { [0, 0, 255] } else { [255, 0, 0] });
+      }
+    }
+    let source = path.with_extension("tga");
+    std::fs::write(&source, bytes).unwrap();
+    thumbs::save_jpeg(&source, None, 0, path).unwrap();
+    std::fs::remove_file(source).unwrap();
+  }
+
+  #[test]
+  fn jpegs_are_alike_in_size_and_turned_as_shown() {
+    let directory = tempfile::tempdir().unwrap();
+    let path = |name: &str| directory.path().join(name);
+    let photo = |name: &str| path(name).to_string_lossy().into_owned();
+    picture(&path("wide.jpg"), 900, 600);
+    picture(&path("tall.jpg"), 600, 900);
+    picture(&path("small.jpg"), 90, 60);
+    std::fs::rename(path("small.jpg"), path("small.JPEG")).unwrap();
+    std::fs::write(path("broken.jpg"), "not a photo").unwrap();
+    let photos = [
+      (photo("wide.jpg"), 0),
+      (photo("tall.jpg"), 0),
+      (photo("wide.jpg"), 1),
+      (photo("small.JPEG"), 0),
+      (photo("broken.jpg"), 0),
+    ];
+    let options = Options {
+      jpeg: true,
+      longest: Some(300),
+    };
+    let exported = export(&photos, &path("Trip"), options, |_| ()).unwrap();
+    assert_eq!((exported.copied, exported.failed.len()), (4, 1));
+    let size = |name: &str| thumbs::size(&path("Trip").join(name)).unwrap();
+    assert_eq!(size("wide.jpg"), (300, 200));
+    assert_eq!(size("tall.jpg"), (200, 300));
+    assert_eq!(size("wide 2.jpg"), (200, 300));
+    assert_eq!(size("small.jpg"), (90, 60));
+    assert_eq!(std::fs::read_dir(path("Trip")).unwrap().count(), 4);
+    // Turned clockwise, what was on the left is at the top. Blue, green, red.
+    let turned = thumbs::pixels(&path("Trip/wide 2.jpg"), 300).unwrap();
+    let (top, bottom) = (turned.get_pixel(100, 20).0, turned.get_pixel(100, 280).0);
+    assert!(top[2] > 200 && top[0] < 50, "{top:?}");
+    assert!(bottom[0] > 200 && bottom[2] < 50, "{bottom:?}");
   }
 }

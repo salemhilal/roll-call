@@ -4,17 +4,19 @@ use std::collections::HashMap;
 use std::path::Path;
 use std::sync::Arc;
 
+use anyhow::{Context as _, Result, ensure};
 use gpui_kit::{Context, RenderImage};
 use objc2_core_foundation::{
   CFBoolean, CFDictionary, CFNumber, CFRetained, CFString, CFType, CFURL, CGPoint, CGRect, CGSize,
 };
 use objc2_core_graphics::{
-  CGBitmapContextCreate, CGColorSpace, CGContext, CGImage, CGImageAlphaInfo, CGImageByteOrderInfo, kCGColorSpaceSRGB,
+  CGBitmapContextCreate, CGBitmapContextCreateImage, CGColorSpace, CGContext, CGImage, CGImageAlphaInfo,
+  CGImageByteOrderInfo, kCGColorSpaceSRGB,
 };
 use objc2_image_io::{
-  CGImageSource, kCGImagePropertyOrientation, kCGImagePropertyPixelHeight, kCGImagePropertyPixelWidth,
-  kCGImageSourceCreateThumbnailFromImageAlways, kCGImageSourceCreateThumbnailWithTransform,
-  kCGImageSourceThumbnailMaxPixelSize,
+  CGImageDestination, CGImageSource, kCGImageDestinationLossyCompressionQuality, kCGImagePropertyOrientation,
+  kCGImagePropertyPixelHeight, kCGImagePropertyPixelWidth, kCGImageSourceCreateThumbnailFromImageAlways,
+  kCGImageSourceCreateThumbnailWithTransform, kCGImageSourceThumbnailMaxPixelSize,
 };
 
 /// Photos read at one size, keeping those used last.
@@ -154,6 +156,7 @@ const RAW: &[&str] = &[
 ];
 /// A camera's own preview is used from this size up, in pixels on its longest side.
 const PREVIEW_ENOUGH: usize = 1000;
+const JPEG_QUALITY: f64 = 0.85;
 
 /// A photo at most `max` pixels on its longest side.
 ///
@@ -165,6 +168,52 @@ pub fn load(path: &Path, max: usize) -> Option<Arc<RenderImage>> {
 
 /// The same, as pixels: blue, green, red, alpha in memory, as GPUI draws them.
 pub fn pixels(path: &Path, max: usize) -> Option<image::RgbaImage> {
+  read_pixels(path, max, max.min(PREVIEW_ENOUGH))
+}
+
+/// Saves the photo as a JPEG at most `max` pixels on its longest side, turned clockwise by quarter turns. A smaller
+/// photo stays its size. Nothing about the photo is in it but the picture: no place, camera or date.
+pub fn save_jpeg(path: &Path, max: Option<usize>, turns: u8, to: &Path) -> Result<()> {
+  let (width, height) = size(path).context("can't be read")?;
+  let longest = width.max(height) as usize;
+  let max = max.unwrap_or(longest).min(longest);
+  // A camera's preview only if it's as big as asked. One of the whole photo can be a little smaller than the RAW.
+  let mut pixels = read_pixels(path, max, max.min(longest * 9 / 10)).context("can't be read")?;
+  // JPEGs have no transparency: what was see-through becomes white.
+  for [blue, green, red, alpha] in pixels.as_chunks_mut::<4>().0 {
+    let white = 255 - *alpha;
+    for color in [blue, green, red] {
+      *color = color.saturating_add(white);
+    }
+    *alpha = 255;
+  }
+  let mut pixels = match turns % 4 {
+    1 => image::imageops::rotate90(&pixels),
+    2 => image::imageops::rotate180(&pixels),
+    3 => image::imageops::rotate270(&pixels),
+    _ => pixels,
+  };
+  let (width, height) = pixels.dimensions();
+  let context = bitmap(&mut pixels, width as usize, height as usize).context("no memory for it")?;
+  let image = CGBitmapContextCreateImage(Some(&context)).context("no memory for it")?;
+  let url = CFURL::from_file_path(to).context("not a path")?;
+  let quality = CFNumber::new_f64(JPEG_QUALITY);
+  // SAFETY: the type is a documented one, and the option's key takes a number.
+  let saved = unsafe {
+    let options =
+      CFDictionary::<CFString, CFType>::from_slices(&[kCGImageDestinationLossyCompressionQuality], &[quality.as_ref()]);
+    let options: CFRetained<CFDictionary> = CFRetained::cast_unchecked(options);
+    let file = CGImageDestination::with_url(&url, &CFString::from_static_str("public.jpeg"), 1, None)
+      .context("can't write there")?;
+    file.add_image(&image, Some(&options));
+    file.finalize()
+  };
+  ensure!(saved, "can't be saved as a JPEG");
+  Ok(())
+}
+
+/// A photo's pixels. A RAW file's preview will do if it has `enough` on its longest side.
+fn read_pixels(path: &Path, max: usize, enough: usize) -> Option<image::RgbaImage> {
   let url = CFURL::from_file_path(path)?;
   // SAFETY: no options.
   let source = unsafe { CGImageSource::with_url(&url, None) }?;
@@ -173,24 +222,30 @@ pub fn pixels(path: &Path, max: usize) -> Option<image::RgbaImage> {
     .is_some_and(|extension| RAW.iter().any(|raw| extension.eq_ignore_ascii_case(raw)));
   let preview = if raw { read(&source, max, false) } else { None };
   let image = preview
-    .filter(|image| CGImage::width(Some(image)).max(CGImage::height(Some(image))) >= max.min(PREVIEW_ENOUGH))
+    .filter(|image| CGImage::width(Some(image)).max(CGImage::height(Some(image))) >= enough)
     .or_else(|| read(&source, max, true))?;
   let (w, h) = (CGImage::width(Some(&image)), CGImage::height(Some(&image)));
   if w == 0 || h == 0 {
     return None;
   }
   let mut pixels = vec![0u8; w * h * 4];
-  // Alpha first in a little-endian word.
-  let info = CGImageAlphaInfo::PremultipliedFirst.0 | CGImageByteOrderInfo::Order32Little.0;
-  // SAFETY: the buffer holds w × h × 4 bytes and outlives the context, and the color space name is a documented one.
-  let context = unsafe {
-    let space = CGColorSpace::with_name(Some(kCGColorSpaceSRGB))?;
-    CGBitmapContextCreate(pixels.as_mut_ptr().cast(), w, h, 8, w * 4, Some(&space), info)
-  }?;
+  let context = bitmap(&mut pixels, w, h)?;
   let bounds = CGRect::new(CGPoint::new(0.0, 0.0), CGSize::new(w as f64, h as f64));
   CGContext::draw_image(Some(&context), bounds, Some(&image));
   drop(context);
   image::RgbaImage::from_raw(w as u32, h as u32, pixels)
+}
+
+/// For drawing into these pixels, which have to outlive it.
+fn bitmap(pixels: &mut [u8], w: usize, h: usize) -> Option<CFRetained<CGContext>> {
+  assert_eq!(pixels.len(), w * h * 4);
+  // Alpha first in a little-endian word.
+  let info = CGImageAlphaInfo::PremultipliedFirst.0 | CGImageByteOrderInfo::Order32Little.0;
+  // SAFETY: the buffer holds w × h × 4 bytes and the callers keep it, and the color space name is a documented one.
+  unsafe {
+    let space = CGColorSpace::with_name(Some(kCGColorSpaceSRGB))?;
+    CGBitmapContextCreate(pixels.as_mut_ptr().cast(), w, h, 8, w * 4, Some(&space), info)
+  }
 }
 
 /// Width and height, upright, from the file's header.

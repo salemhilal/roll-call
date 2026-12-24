@@ -60,8 +60,8 @@ images, a progress callback, and cancellation.
 | Lightroom catalogs | Added like a folder. SQLite reads a copy of the catalog, never the catalog itself. The folders that hold its photos are indexed, and only the catalog's photos are found. A RAW and the JPEG beside it count as one, as in Lightroom | Low, but Lightroom could change its format |
 | Hiding black photos and duplicates | A 32 by 32 miniature, the brightness and the size of each photo, kept in `facts.sqlite3`. The cutoffs were measured on 1,700 real photos: shots a moment apart stay, and of the same picture the one with the most pixels does | Low. Working it out takes a few minutes for 14,000 photos, once |
 | More like a gallery | The average of its photos' vectors, plus twice the words' if there are any | Low, but a gallery of very different photos has little in common to find |
-| Rotation | Only how the app shows a photo, in `turns.json`. Files and exports stay as they are | Low |
-| Export | Copies a gallery to a new folder. It never writes over anything: names already taken get a number | Low |
+| Rotation | Only how the app shows a photo, in `turns.json`. The files stay as they are. Exported JPEGs are turned, exported originals aren't | Low |
+| Export | Copies a gallery or Selects to a new folder, as the original files or as JPEGs with the same longest side (2048 pixels unless changed; smaller photos aren't enlarged). The JPEGs are in sRGB and have no metadata, so no locations. It never writes over anything: names already taken get a number | Low |
 | Folder picker | GPUI | Low |
 | Reveal in Finder, launch at login | `NSWorkspace`, `SMAppService` | Low |
 | Folder watching | FSEvents | Low |

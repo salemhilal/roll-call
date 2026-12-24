@@ -13,7 +13,7 @@ use gpui_kit::*;
 use serde::{Deserialize, Serialize};
 
 use crate::catalog::{Catalog, is_catalog};
-use crate::collections::{Collections, Gallery};
+use crate::collections::Collections;
 use crate::engine::{self, Engine, Query};
 use crate::facts::{FactsDb, Picker};
 use crate::folders::{self, Source};
@@ -52,6 +52,7 @@ pub struct Settings {
   pub results: usize,
   pub hide_black: bool,
   pub hide_duplicates: bool,
+  pub export: export::Options,
 }
 
 impl Default for Settings {
@@ -62,6 +63,7 @@ impl Default for Settings {
       results: 500,
       hide_black: false,
       hide_duplicates: false,
+      export: export::Options::default(),
     }
   }
 }
@@ -380,7 +382,14 @@ impl Library {
     self.search(self.query.clone(), cx);
   }
 
-  fn turns(&self, photo: &str) -> u8 {
+  pub fn set_export(&mut self, options: export::Options, cx: &mut Context<Self>) {
+    self.settings.export = options;
+    self.save_settings();
+    cx.notify();
+  }
+
+  /// Quarter turns clockwise that the photo is shown at.
+  pub fn turns(&self, photo: &str) -> u8 {
     self.turns.get(photo).copied().unwrap_or(0)
   }
 
@@ -477,8 +486,9 @@ impl Library {
   }
 
   /// Copies the gallery's photos to a new folder, in the background.
-  pub fn export(&mut self, gallery: Gallery, folder: PathBuf, cx: &mut Context<Self>) {
-    let (photos, updates) = (gallery.photos, self.updates.clone());
+  pub fn export(&mut self, photos: &[String], folder: PathBuf, cx: &mut Context<Self>) {
+    let photos: Vec<(String, u8)> = photos.iter().map(|photo| (photo.clone(), self.turns(photo))).collect();
+    let (options, updates) = (self.settings.export, self.updates.clone());
     self.export_status = Some(ExportStatus {
       text: format!("exporting 0/{}", photos.len()),
       ..Default::default()
@@ -487,7 +497,7 @@ impl Library {
       let report = |status| {
         let _ = updates.unbounded_send(Update::Exporting(status));
       };
-      let exported = export::export(&photos, &folder, |done| {
+      let exported = export::export(&photos, &folder, options, |done| {
         report(ExportStatus {
           text: format!("exporting {}/{}", done + 1, photos.len()),
           ..Default::default()

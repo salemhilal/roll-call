@@ -1,5 +1,6 @@
 //! The window: a sidebar of folders and collections, the grid of photos, and the viewer over it.
 
+mod export;
 mod grid;
 
 use std::cell::Cell;
@@ -126,6 +127,9 @@ pub struct SearchWindow {
   input: Entity<InputState>,
   /// The field for a gallery's name, while saving Selects.
   naming: Option<Entity<InputState>>,
+  /// What the export dialog is about, while it's open.
+  exporting: Option<Gallery>,
+  export_focus: FocusHandle,
   photos_focus: FocusHandle,
   viewer: FocusHandle,
   viewing: bool,
@@ -174,6 +178,8 @@ impl SearchWindow {
       library,
       input,
       naming: None,
+      exporting: None,
+      export_focus: cx.focus_handle(),
       photos_focus: cx.focus_handle(),
       viewer: cx.focus_handle(),
       viewing: false,
@@ -340,22 +346,6 @@ impl SearchWindow {
     // The menu's choice goes to whatever has the focus.
     window.focus(&self.photos_focus, cx);
     menu.show(position, window, cx);
-  }
-
-  /// Asks where to copy the gallery's photos to.
-  fn export_gallery(&mut self, index: usize, cx: &mut Context<Self>) {
-    let Some(gallery) = self.library.read(cx).collections.galleries.get(index) else {
-      return;
-    };
-    let name = gallery.name.replace(['/', ':'], "-");
-    let chosen = cx.prompt_for_new_path(&std::env::home_dir().unwrap_or_default(), Some(&name));
-    let (library, gallery) = (self.library.clone(), gallery.clone());
-    cx.spawn(async move |_, cx| {
-      if let Ok(Ok(Some(folder))) = chosen.await {
-        library.update(cx, |library, cx| library.export(gallery, folder, cx));
-      }
-    })
-    .detach();
   }
 
   /// Asks first: a gallery can't be brought back.
@@ -944,9 +934,19 @@ impl SearchWindow {
       (View::Selects, None) => {
         let some = !self.library.read(cx).collections.selects.is_empty();
         header.child(title("selects".into())).when(some, |header| {
-          header.child(Self::control(button("move", "move to gallery ▾").on_click(
-            cx.listener(|this, event: &ClickEvent, window, cx| this.show_galleries_menu(event.position(), window, cx)),
-          )))
+          header
+            .child(Self::control(button("export", "export…").on_click(cx.listener(
+              |this, _, window, cx| {
+                let photos = this.library.read(cx).collections.selects.clone();
+                let name = "selects".to_string();
+                this.open_export(Gallery { name, photos }, window, cx);
+              },
+            ))))
+            .child(Self::control(button("move", "move to gallery ▾").on_click(
+              cx.listener(|this, event: &ClickEvent, window, cx| {
+                this.show_galleries_menu(event.position(), window, cx)
+              }),
+            )))
         })
       }
       (View::Gallery(index), _) => {
@@ -958,9 +958,9 @@ impl SearchWindow {
               .child(Self::control(button("like", "more like this").on_click(cx.listener(
                 move |this, _, window, cx| this.search_like_gallery(index, window, cx),
               ))))
-              .child(Self::control(
-                button("export", "export…").on_click(cx.listener(move |this, _, _, cx| this.export_gallery(index, cx))),
-              ))
+              .child(Self::control(button("export", "export…").on_click(cx.listener(
+                move |this, _, window, cx| this.export_gallery(index, window, cx),
+              ))))
           })
       }
     };
@@ -1351,6 +1351,7 @@ impl Render for SearchWindow {
     div()
       .on_action(cx.listener(|this, _: &ToggleSearch, window, cx| {
         this.viewing = false;
+        this.exporting = None;
         if this.view == View::Search && this.input.focus_handle(cx).is_focused(window) {
           window.focus(&this.photos_focus, cx);
         } else {
@@ -1379,7 +1380,9 @@ impl Render for SearchWindow {
           this.search_like_gallery(index, window, cx)
         }),
       )
-      .on_action(cx.listener(|this, &ExportGallery(index): &ExportGallery, _, cx| this.export_gallery(index, cx)))
+      .on_action(
+        cx.listener(|this, &ExportGallery(index): &ExportGallery, window, cx| this.export_gallery(index, window, cx)),
+      )
       .on_action(
         cx.listener(|this, &DeleteGallery(index): &DeleteGallery, window, cx| this.delete_gallery(index, window, cx)),
       )
@@ -1407,6 +1410,7 @@ impl Render for SearchWindow {
           .child(self.status(cx)),
       )
       .children(viewer)
+      .children(self.export_dialog(cx))
   }
 }
 
@@ -2130,6 +2134,38 @@ mod tests {
       assert_eq!(collections.galleries[0].name, "Trip");
       assert!(collections.selects.is_empty());
       assert_eq!(this.view, View::Gallery(0));
+    });
+  }
+
+  #[::gpui::test]
+  fn the_export_dialog_remembers_what_was_chosen(cx: &mut ::gpui::TestAppContext) {
+    let (window, _directory, cx) = open(cx);
+    cx.simulate_keystrokes("b");
+    window.update_in(cx, |this, window, cx| {
+      let photos = this.library.read(cx).collections.selects.clone();
+      let name = "a/b".to_string();
+      this.open_export(Gallery { name, photos }, window, cx);
+    });
+    cx.run_until_parked();
+    // The dialog is 380 wide, in the middle: "originals" is in its first row of choices.
+    let middle = cx.update(|window, _| window.viewport_size() / 2.0);
+    cx.simulate_click(
+      point(middle.width - px(20.0), middle.height - px(23.0)),
+      Default::default(),
+    );
+    window.read_with(cx, |this, cx| {
+      assert!(this.exporting.is_some());
+      assert!(!this.library.read(cx).settings().export.jpeg);
+    });
+    // Keys for photos do nothing under it.
+    cx.simulate_keystrokes("b escape");
+    window.read_with(cx, |this, cx| {
+      assert!(this.exporting.is_none());
+      assert_eq!(this.library.read(cx).collections.selects.len(), 1);
+    });
+    cx.simulate_keystrokes("b");
+    window.read_with(cx, |this, cx| {
+      assert!(this.library.read(cx).collections.selects.is_empty())
     });
   }
 }
