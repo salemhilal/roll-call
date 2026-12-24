@@ -1,0 +1,23 @@
+# A Mac app for rclip. See PLAN.md. `vendor/rclip` is rclip 5.1.5 with a small patch.
+
+[workspace]
+resolver = "3"
+members = ["app", "vendor/rclip"]
+default-members = ["app"]
+
+[profile.release]
+lto = "thin"
+codegen-units = 1
+
+# Decoding and scoring images is far too slow unoptimized.
+[profile.dev.package."*"]
+opt-level = 2
+[profile.dev.package.rclip]
+opt-level = 2
+
+# For trying changes: optimized, but quick to rebuild.
+[profile.quick]
+inherits = "release"
+lto = "off"
+codegen-units = 16
+incremental = true
