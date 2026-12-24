@@ -63,7 +63,7 @@ images, a progress callback, and cancellation.
 | Rotation | Only how the app shows a photo, in `turns.json`. The files stay as they are. Exported JPEGs are turned, exported originals aren't | Low |
 | Export | Copies a gallery or Selects to a new folder, as the original files or as JPEGs with the same longest side (2048 pixels unless changed; smaller photos aren't enlarged). The JPEGs are in sRGB and have no metadata, so no locations. It never writes over anything: names already taken get a number | Low |
 | Folder picker | GPUI | Low |
-| Reveal in Finder, launch at login | `NSWorkspace`, `SMAppService` | Low |
+| Reveal in Finder, launch at login | `NSWorkspace`, a launch agent | Low: work |
 | Folder watching | FSEvents, through `notify` | Low: works |
 | Menu bar item | `NSStatusItem` with a native menu | Low: GPUI apps keep running with no windows |
 | Full-size viewer | GPUI. It replaced Quick Look, which renders RAW files its own way, briefly shows the previous photo, and keeps its own selection | Low: works |
@@ -76,7 +76,10 @@ images, a progress callback, and cancellation.
   Lightroom catalog itself), at most 5 minutes after they began to, and at most once a minute. A drive that's plugged in
   is noticed within 30 seconds. All folders are checked at launch and every 6 hours, for changes that were missed.
   Settings (Command-,) turn watching off and set the hours.
-- One folder at a time. Still to do: pause on Low Power Mode or heat, and optionally on battery.
+- One folder at a time. Low Power Mode pauses indexing, unless it's asked for or Settings say otherwise. Still to do:
+  pause on heat, and optionally on battery.
+- At login, if Settings say so, the app starts without its window. A launch agent does that. Once the app is a signed
+  bundle, `SMAppService` should.
 - Skip unplugged drives and keep their results.
 - Skip iCloud files that aren't downloaded. rclip has no handling for them, so indexing
   would probably download them.
@@ -86,7 +89,7 @@ images, a progress callback, and cancellation.
 1. **Spike.** Prove searching during indexing, warm search speed, the menu bar item, Quick
    Look, and dragging out. Measure memory.
 2. **Usable app.** Folders, indexing progress, search, grid, preview.
-3. **Background.** Folder watching and scheduling (done), pause rules, launch at login.
+3. **Background.** Folder watching, scheduling, pausing in Low Power Mode, and launch at login (done).
 4. **Polish.** Find similar, combined queries ("beach + sunset - people"), exclusions, a
    global hotkey.
 5. **Release.** Signing, notarization, updates, license notices.

@@ -1,8 +1,10 @@
 //! What GPUI doesn't cover, from AppKit: the menu bar item and showing files in Finder.
 
 use std::path::PathBuf;
+use std::ptr::NonNull;
 
 use anyhow::{Context, Result};
+use block2::RcBlock;
 use futures::channel::mpsc::UnboundedSender;
 use objc2::rc::Retained;
 use objc2::runtime::ProtocolObject;
@@ -12,7 +14,10 @@ use objc2_app_kit::{
   NSImage, NSMenu, NSMenuItem, NSPasteboard, NSPasteboardItem, NSPasteboardWriting, NSStatusBar, NSStatusItem,
   NSVariableStatusItemLength, NSWorkspace,
 };
-use objc2_foundation::{NSArray, NSData, NSString, NSURL};
+use objc2_foundation::{
+  NSArray, NSData, NSNotification, NSNotificationCenter, NSProcessInfo, NSProcessInfoPowerStateDidChangeNotification,
+  NSString, NSURL,
+};
 
 /// What the menu bar item asks for.
 #[derive(Clone, Copy, Debug)]
@@ -148,6 +153,26 @@ pub fn copy_jpegs(files: &[PathBuf], picture: Option<&[u8]>) -> bool {
   let clipboard = clipboard();
   clipboard.clearContents();
   clipboard.writeObjects(&NSArray::from_retained_slice(&items))
+}
+
+pub fn is_low_power() -> bool {
+  NSProcessInfo::processInfo().isLowPowerModeEnabled()
+}
+
+/// Calls this whenever Low Power Mode is turned on or off, on any thread, for as long as the app runs.
+pub fn on_low_power_change(changed: impl Fn() + Send + Sync + 'static) {
+  let block = RcBlock::new(move |_: NonNull<NSNotification>| changed());
+  // SAFETY: the block may be called on any thread, and the name is the system's.
+  let observer = unsafe {
+    NSNotificationCenter::defaultCenter().addObserverForName_object_queue_usingBlock(
+      Some(NSProcessInfoPowerStateDidChangeNotification),
+      None,
+      None,
+      &block,
+    )
+  };
+  // Dropping it would leave the notification center with it anyway: only removing it ends it.
+  drop(observer);
 }
 
 /// Whether the Mac is set to move things on screen less.

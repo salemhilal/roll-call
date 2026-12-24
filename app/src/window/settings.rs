@@ -1,8 +1,9 @@
-//! The settings dialog: when the folders are checked for changes.
+//! The settings dialog: when the folders are checked for changes, and opening at login.
 
 use super::dialog::{choice, last_row, row};
 use super::*;
 use crate::library::UP_TO_DATE;
+use crate::login::LoginItem;
 
 /// The times between full checks that are offered, in hours. Any other can be set in settings.json.
 const CHECKS: [(&str, Option<u32>); 4] = [
@@ -34,6 +35,7 @@ impl SearchWindow {
       return None;
     }
     let library = self.library.read(cx);
+    let pause = library.settings().pause_in_low_power;
     let (watch, check_hours) = (library.settings().watch, library.settings().check_hours);
     let note = if library.is_busy() {
       library.engine_status.as_ref().unwrap_or(&library.index_status).clone()
@@ -53,6 +55,24 @@ impl SearchWindow {
           .update(cx, |library, cx| library.set_check_hours(hours, cx));
       }))
     }));
+    let power = row("low power").children([("pause", true), ("continue", false)].map(|(label, on)| {
+      choice(label, label, pause == on).on_click(cx.listener(move |this, _, _, cx| {
+        this
+          .library
+          .update(cx, |library, cx| library.set_pause_in_low_power(on, cx));
+      }))
+    }));
+    let opens = LoginItem::new().is_ok_and(|item| item.is_on());
+    let login = row("at login").children([("open", true), ("don't open", false)].map(|(label, on)| {
+      choice(label, label, opens == on).on_click(cx.listener(move |this, _, _, cx| {
+        if let Err(error) = LoginItem::new().and_then(|item| item.set(on)) {
+          this.library.update(cx, |library, _| {
+            library.index_status = format!("couldn't set that: {error:#}")
+          });
+        }
+        cx.notify();
+      }))
+    }));
     let buttons = last_row(note)
       .child(
         button("update-now", "update now").on_click(cx.listener(|this, _, _, cx| {
@@ -65,9 +85,11 @@ impl SearchWindow {
           .on_click(cx.listener(|this, _, window, cx| this.close_dialog(window, cx))),
       );
     let lines = vec![
-      div().pb(px(4.0)).child("index").into_any_element(),
+      div().pb(px(4.0)).child("settings").into_any_element(),
       watching.into_any_element(),
       checks.into_any_element(),
+      power.into_any_element(),
+      login.into_any_element(),
       buttons.into_any_element(),
     ];
     Some(self.dialog(lines, Self::close_dialog, cx))

@@ -5,6 +5,7 @@ use futures::channel::mpsc::unbounded;
 use gpui_kit::*;
 
 use crate::library::Library;
+use crate::login::LoginItem;
 use crate::native::{MenuBarItem, MenuCommand};
 use crate::style;
 use crate::window::{
@@ -70,7 +71,8 @@ fn demo(cx: &mut App) {
   .detach();
 }
 
-pub fn run() {
+/// Runs the app, at login without its window.
+pub fn run(in_background: bool) {
   // The assets are the components' icons, such as a checkbox's tick.
   let app = application().with_assets(assets::Assets);
   let (commands, mut received) = unbounded();
@@ -157,11 +159,17 @@ pub fn run() {
     });
     let updated = library.clone();
     cx.on_action(move |_: &UpdateIndex, cx| updated.update(cx, |library, cx| library.update_index(cx)));
+    let followed = LoginItem::new().and_then(|item| item.follow(&std::env::current_exe()?));
+    if let Err(error) = followed {
+      eprintln!("couldn't update the login item: {error:#}");
+    }
     let menu_bar = MenuBarItem::new(commands);
     if let Err(error) = &menu_bar {
       eprintln!("no menu bar item: {error:#}");
     }
-    open_window(&library, cx);
+    if !in_background {
+      open_window(&library, cx);
+    }
     if std::env::var_os("RCLIP_MAC_DEMO").is_some() {
       demo(cx);
     }

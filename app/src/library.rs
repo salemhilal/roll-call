@@ -25,6 +25,7 @@ use crate::{export, store};
 
 /// How long to say that an export is done.
 const EXPORTED: Duration = Duration::from_secs(10);
+const PAUSED: &str = "paused in low power mode";
 pub const UP_TO_DATE: &str = "index up to date";
 /// The most photos a search can be set to find.
 const MOST_RESULTS: usize = 20_000;
@@ -59,6 +60,8 @@ pub struct Settings {
   pub watch: bool,
   /// The hours between checks of all folders, or none but the one at the start.
   pub check_hours: Option<u32>,
+  /// Index nothing in Low Power Mode, unless asked to.
+  pub pause_in_low_power: bool,
 }
 
 impl Default for Settings {
@@ -72,6 +75,7 @@ impl Default for Settings {
       export: export::Options::default(),
       watch: true,
       check_hours: Some(6),
+      pause_in_low_power: true,
     }
   }
 }
@@ -128,6 +132,8 @@ pub enum Update {
   /// Photos in this folder or catalog did.
   Changed(String),
   CannotWatch(String),
+  /// Low Power Mode was turned on or off.
+  Power,
   Index(Message),
   /// The indexer process ended.
   IndexerExited,
@@ -141,6 +147,9 @@ pub struct Library {
   pub sources: Vec<Source>,
   queue: VecDeque<String>,
   indexing: Option<(String, Child)>,
+  is_low_power: bool,
+  /// Someone asked for what's in the queue, so nothing pauses it.
+  is_asked_for: bool,
   watcher: Option<Watch>,
   /// When all folders were last checked, or began to be.
   pub checked: Option<SystemTime>,
@@ -288,6 +297,11 @@ impl Library {
     let (searches, searches_rx) = mpsc::channel();
     let _ = std::fs::remove_dir_all(engine::scratch()?);
     let mut library = Self::load(&engine::datadir()?, searches, updates.clone())?;
+    library.is_low_power = native::is_low_power();
+    let power = updates.clone();
+    native::on_low_power_change(move || {
+      let _ = power.unbounded_send(Update::Power);
+    });
     library.watcher = Some(Watch::start(engine::datadir()?, updates.clone()));
     library.watch();
     std::thread::spawn(move || search_thread(searches_rx, updates));
@@ -324,6 +338,8 @@ impl Library {
       turns_file,
       queue: VecDeque::new(),
       indexing: None,
+      is_low_power: false,
+      is_asked_for: false,
       watcher: None,
       checked: None,
       index_status: UP_TO_DATE.into(),
@@ -716,6 +732,10 @@ impl Library {
         }
       }
       Update::Changed(source) => self.recheck(source),
+      Update::Power => {
+        self.is_low_power = native::is_low_power();
+        self.pause_or_go_on();
+      }
       Update::CannotWatch(error) => self.index_status = format!("couldn't watch folders: {error}"),
       Update::Index(Message::Progress { scanned, total, .. }) => {
         self.index_status = match total {
@@ -844,7 +864,8 @@ impl Library {
         cx.background_executor().timer(Duration::from_secs(60)).await;
         let checked = this.update(cx, |this, cx| {
           if this.is_check_due(SystemTime::now()) {
-            this.update_index(cx);
+            this.reindex();
+            cx.notify();
           }
         });
         if checked.is_err() {
@@ -864,6 +885,30 @@ impl Library {
     is_idle && now.duration_since(checked).is_ok_and(|time| time >= every)
   }
 
+  fn is_paused(&self) -> bool {
+    self.is_low_power && self.settings.pause_in_low_power && !self.is_asked_for
+  }
+
+  /// Stops the indexer if it should pause now, and has it go on if it no longer should.
+  fn pause_or_go_on(&mut self) {
+    if self.is_paused()
+      && let Some((folder, child)) = &mut self.indexing
+      // It stops once this closes. What it has done so far is kept.
+      && child.stdin.take().is_some()
+      && !self.queue.contains(folder)
+    {
+      self.queue.push_front(folder.clone());
+    }
+    self.index_next();
+  }
+
+  pub fn set_pause_in_low_power(&mut self, pause: bool, cx: &mut Context<Self>) {
+    self.settings.pause_in_low_power = pause;
+    self.save_settings();
+    self.pause_or_go_on();
+    cx.notify();
+  }
+
   /// Checks one folder or catalog again, after any others that are waiting.
   fn recheck(&mut self, source: String) {
     if !self.folders.contains(&source) {
@@ -878,8 +923,9 @@ impl Library {
     self.index_next();
   }
 
-  /// Checks all folders for changes now.
+  /// Checks all folders for changes now, even in Low Power Mode.
   pub fn update_index(&mut self, cx: &mut Context<Self>) {
+    self.is_asked_for = true;
     self.reindex();
     cx.notify();
   }
@@ -894,6 +940,17 @@ impl Library {
   /// Starts the indexer on the next folder, unless it's running.
   fn index_next(&mut self) {
     if self.indexing.is_some() || self.engine_status.is_some() {
+      return;
+    }
+    if self.queue.is_empty() {
+      self.is_asked_for = false;
+      if self.index_status == PAUSED {
+        self.index_status = UP_TO_DATE.into();
+      }
+      return;
+    }
+    if self.is_paused() {
+      self.index_status = PAUSED.into();
       return;
     }
     let Some(folder) = self.queue.pop_front() else { return };
@@ -971,5 +1028,35 @@ mod tests {
     let library = Library::load(directory.path(), mpsc::channel().0, unbounded().0).unwrap();
     assert_eq!(library.settings, Settings::default());
     assert_eq!(std::fs::read(directory.path().join("settings.damaged")).unwrap(), b"{");
+  }
+
+  #[test]
+  fn low_power_mode_pauses_indexing_unless_it_was_asked_for() {
+    let directory = tempfile::tempdir().unwrap();
+    let mut library = Library::load(directory.path(), mpsc::channel().0, unbounded().0).unwrap();
+    library.engine_status = None;
+    // Stands in for the indexer: it ends when its stdin closes, as the indexer does.
+    let indexer = Command::new("/bin/cat").stdin(Stdio::piped()).spawn().unwrap();
+    library.indexing = Some(("/a".into(), indexer));
+    library.queue.push_back("/b".into());
+    library.is_low_power = true;
+    library.pause_or_go_on();
+    library.pause_or_go_on();
+    assert_eq!(library.queue, ["/a", "/b"]);
+    let (_, mut indexer) = library.indexing.take().unwrap();
+    assert!(indexer.wait().unwrap().success());
+    library.index_next();
+    assert!(library.indexing.is_none());
+    assert_eq!(library.index_status, PAUSED);
+
+    library.is_asked_for = true;
+    assert!(!library.is_paused());
+    library.is_asked_for = false;
+    library.settings.pause_in_low_power = false;
+    assert!(!library.is_paused());
+    // With nothing left to do, there's nothing to pause.
+    library.queue.clear();
+    library.index_next();
+    assert_eq!(library.index_status, UP_TO_DATE);
   }
 }

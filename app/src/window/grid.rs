@@ -691,12 +691,15 @@ impl SearchWindow {
           }
         }),
       )
-      .on_drag(dragged, |Dragged(photos), _, _, cx| {
+      .on_drag(dragged, |Dragged(photos), grabbed, _, cx| {
         let label = match &**photos {
           [photo] => file_name(photo),
           photos => format!("{} photos", photos.len()),
         };
-        cx.new(|_| DragLabel(label))
+        cx.new(|_| DragLabel {
+          label: label.into(),
+          grabbed,
+        })
       })
       // Past the window's edge, macOS takes over, and other apps can take the files.
       .external_drag_payload(|Dragged(photos): &Dragged, _, _| {
@@ -707,19 +710,82 @@ impl SearchWindow {
 }
 
 /// What follows the pointer while photos are dragged inside the window.
-struct DragLabel(String);
+struct DragLabel {
+  label: SharedString,
+  /// Where the pointer was on the photo. GPUI draws this as far from the pointer as the photo's corner was.
+  grabbed: Point<Pixels>,
+}
+
+const DRAG_LABEL_HEIGHT: Pixels = px(22.0);
+
+/// Where the label goes: below and to the right of the pointer, or where there's room for it.
+fn beside_pointer(pointer: Point<Pixels>, width: Pixels, window: Size<Pixels>) -> Point<Pixels> {
+  let margin = px(4.0);
+  let x = (pointer.x + px(12.0)).min(window.width - width - margin).max(margin);
+  let below = pointer.y + px(16.0);
+  let y = if below + DRAG_LABEL_HEIGHT + margin <= window.height {
+    below
+  } else {
+    pointer.y - DRAG_LABEL_HEIGHT - px(6.0)
+  };
+  point(x, y)
+}
 
 impl Render for DragLabel {
-  fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
-    div()
-      .px(px(6.0))
-      .py(px(2.0))
-      .border_1()
-      .border_color(rgb(BLUE))
-      .bg(rgb(BLUE_BACK))
-      .font_family(style::FONT)
-      .text_size(TEXT)
-      .text_color(rgb(INK))
-      .child(self.0.clone())
+  fn render(&mut self, window: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+    let run = TextRun {
+      len: self.label.len(),
+      font: font(style::FONT),
+      color: rgb(INK).into(),
+      background_color: None,
+      underline: None,
+      strikethrough: None,
+    };
+    let text = window.text_system().shape_line(self.label.clone(), TEXT, &[run], None);
+    // With its padding and border.
+    let width = (text.width() + px(15.0)).min(px(300.0));
+    let pointer = window.mouse_position();
+    let place = beside_pointer(pointer, width, window.viewport_size()) - (pointer - self.grabbed);
+    div().child(
+      div()
+        .absolute()
+        .left(place.x)
+        .top(place.y)
+        .w(width)
+        .h(DRAG_LABEL_HEIGHT)
+        .flex()
+        .items_center()
+        .px(px(6.0))
+        .border_1()
+        .border_color(rgb(BLUE))
+        .bg(rgb(BLUE_BACK))
+        .font_family(style::FONT)
+        .text_size(TEXT)
+        .line_height(px(16.0))
+        .text_color(rgb(INK))
+        .child(div().min_w_0().truncate().child(self.label.clone())),
+    )
+  }
+}
+
+#[cfg(test)]
+mod tests {
+  // GPUI's glob import would otherwise replace it.
+  use core::prelude::v1::test;
+
+  use super::*;
+
+  #[test]
+  fn the_drag_label_stays_in_the_window() {
+    let window = size(px(800.0), px(600.0));
+    let place = |x: f32, y: f32| {
+      let place = beside_pointer(point(px(x), px(y)), px(100.0), window);
+      (f32::from(place.x), f32::from(place.y))
+    };
+    assert_eq!(place(200.0, 200.0), (212.0, 216.0));
+    assert_eq!(place(0.0, 0.0), (12.0, 16.0));
+    assert_eq!(place(790.0, 200.0), (696.0, 216.0));
+    // Above the pointer rather than under it.
+    assert_eq!(place(200.0, 590.0), (212.0, 562.0));
   }
 }

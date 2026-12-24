@@ -556,7 +556,6 @@ impl SearchWindow {
   ) -> Stateful<Div> {
     div()
       .id(id)
-      .group("row")
       .relative()
       .h(px(22.0))
       .flex()
@@ -578,7 +577,6 @@ impl SearchWindow {
           .flex_none()
           .pl(px(8.0))
           .text_color(rgb(DIM))
-          .group_drag_over::<Dragged>("row", |count| count.text_color(rgb(BACK)))
           .child(count.to_string())
       }))
   }
@@ -608,7 +606,8 @@ impl SearchWindow {
         this.show(view, cx);
         window.focus(&this.photos_focus, cx);
       }))
-      .drag_over::<Dragged>(|row, _, _, _| row.bg(rgb(BLUE)).text_color(rgb(BACK)))
+      // Not the text's color: GPUI can't change that during a drag.
+      .drag_over::<Dragged>(|row, _, _, _| row.bg(rgb(BLUE_BACK)).border_1().border_color(rgb(BLUE)))
       .on_drop(cx.listener(move |this, Dragged(photos): &Dragged, _, cx| {
         this.library.update(cx, |library, cx| {
           library.edit_collections(cx, |collections| collections.add(photos, gallery));
@@ -2264,7 +2263,7 @@ mod tests {
     cx.run_until_parked();
     // The dialog is 380 wide, in the middle. Its first two choices are "update" and "hourly".
     let middle = cx.update(|window, _| window.viewport_size() / 2.0);
-    for y in [-25.0, 9.0] {
+    for y in [-59.0, -25.0] {
       cx.simulate_click(
         point(middle.width - px(60.0), middle.height + px(y)),
         Default::default(),
