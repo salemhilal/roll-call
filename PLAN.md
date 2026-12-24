@@ -132,7 +132,7 @@ if that's set. `rclip-mac bench` times searches.
 
 | Key | Does |
 | --- | --- |
-| Command-F | Goes to the search field; Return goes to the photos |
+| Command-F | Goes to the search field, and from there back to the photos, as Return does |
 | Arrows | Move the selection, in the grid and in the viewer |
 | Space, or double-click | Opens and closes the viewer; Escape closes it too |
 | B, or the circle on a photo | Adds the photo to Selects, or takes it out |

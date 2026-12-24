@@ -21,7 +21,7 @@ const LABEL: f32 = 22.0;
 actions!(
   photos,
   [
-    FocusSearch,
+    ToggleSearch,
     FocusGrid,
     SelectLeft,
     SelectRight,
@@ -40,7 +40,7 @@ actions!(
 pub fn key_bindings() -> Vec<KeyBinding> {
   let photos = Some("Photos");
   vec![
-    KeyBinding::new("cmd-f", FocusSearch, None),
+    KeyBinding::new("cmd-f", ToggleSearch, None),
     KeyBinding::new("left", SelectLeft, photos),
     KeyBinding::new("right", SelectRight, photos),
     KeyBinding::new("up", SelectUp, photos),
@@ -162,7 +162,9 @@ impl SearchWindow {
 
   /// After photos were taken out of the view: stays at the same place in it.
   fn photos_removed(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-    self.select(self.selected, cx);
+    // Without scrolling: the photo was in view when it was taken out.
+    self.selected = self.selected.min(self.photos(cx).len().saturating_sub(1));
+    cx.notify();
     if self.viewing && self.photos(cx).is_empty() {
       self.close_viewer(window, cx);
     }
@@ -468,7 +470,12 @@ impl SearchWindow {
       .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
       .on_click(cx.listener({
         let photo = photo.clone();
-        move |this, _, window, cx| this.toggle_select(&photo, window, cx)
+        move |this, _, window, cx| {
+          // The keyboard carries on from here.
+          this.selected = index;
+          window.focus(&this.grid, cx);
+          this.toggle_select(&photo, window, cx);
+        }
       }));
     let path = PathBuf::from(&photo);
     div()
@@ -647,9 +654,13 @@ impl Render for SearchWindow {
     let grid = Self::photo_actions(grid, cx);
     let viewer = if self.viewing { self.viewer(cx) } else { None };
     div()
-      .on_action(cx.listener(|this, _: &FocusSearch, window, cx| {
+      .on_action(cx.listener(|this, _: &ToggleSearch, window, cx| {
         this.viewing = false;
-        this.input.update(cx, |input, cx| input.focus(window, cx));
+        if this.input.focus_handle(cx).is_focused(window) {
+          window.focus(&this.grid, cx);
+        } else {
+          this.input.update(cx, |input, cx| input.focus(window, cx));
+        }
         cx.notify();
       }))
       .on_action(cx.listener(|this, _: &FocusGrid, window, cx| window.focus(&this.grid, cx)))
@@ -680,11 +691,15 @@ impl Render for SearchWindow {
           .child(grid)
           .child(
             div()
+              .flex()
+              .justify_between()
+              .gap_4()
               .px_3()
               .py_2()
               .text_xs()
               .text_color(cx.theme().muted_foreground)
-              .child(format!("{folders}. {status}")),
+              .child(div().min_w_0().truncate().child(format!("{folders}. {status}")))
+              .child(div().flex_none().child("⌘F search ↔ photos   B select   Space view")),
           ),
       )
       .children(viewer)
@@ -793,6 +808,59 @@ mod tests {
     window.read_with(cx, |window, cx| {
       assert_eq!(window.library.read(cx).query, "b b");
       assert!(window.library.read(cx).collections.selects.is_empty() && !window.viewing);
+    });
+  }
+
+  #[::gpui::test]
+  fn command_f_goes_to_the_search_field_and_back(cx: &mut ::gpui::TestAppContext) {
+    let (window, _directory, cx) = open(cx);
+    cx.simulate_keystrokes("cmd-f");
+    window.update_in(cx, |this, window, cx| {
+      assert!(this.input.focus_handle(cx).is_focused(window))
+    });
+    cx.simulate_keystrokes("cmd-f right b");
+    window.update_in(cx, |this, window, cx| {
+      assert!(this.grid.is_focused(window));
+      assert_eq!(this.library.read(cx).collections.selects, ["/photos/2.jpg"]);
+    });
+  }
+
+  #[::gpui::test]
+  fn clicking_a_circle_picks_the_photo_without_scrolling(cx: &mut ::gpui::TestAppContext) {
+    let (window, _directory, cx) = open(cx);
+    window.update(cx, |this, cx| {
+      this.library.update(cx, |library, _| {
+        library.results = (0..400).map(|n| format!("/photos/{n}.jpg")).collect()
+      });
+      cx.notify();
+    });
+    cx.run_until_parked();
+    // Scrolled away from the selected photo, the first.
+    let index = window.update(cx, |this, cx| {
+      this.scroll.scroll_to_item(20, ScrollStrategy::Top);
+      cx.notify();
+      20 * this.columns
+    });
+    cx.run_until_parked();
+    let offset = |window: &SearchWindow| window.scroll.0.borrow().base_handle.offset();
+    let before = window.read_with(cx, |window, _| offset(window));
+    assert!(before.y < px(-1000.0));
+    // In the top right corner of the first tile showing. It only appears under the pointer.
+    let circle = window.update_in(cx, |this, window, _| {
+      let width = f32::from(window.viewport_size().width) - SIDEBAR - GAP;
+      let origin = this.scroll.0.borrow().base_handle.bounds().origin;
+      origin + point(px(width / this.columns as f32 - 20.0), px(20.0))
+    });
+    cx.simulate_mouse_move(circle, None, Modifiers::default());
+    cx.simulate_click(circle, Modifiers::default());
+    cx.run_until_parked();
+    window.read_with(cx, |window, cx| {
+      assert_eq!(
+        window.library.read(cx).collections.selects,
+        [format!("/photos/{index}.jpg")]
+      );
+      assert_eq!(window.selected, index);
+      assert_eq!(offset(window), before);
     });
   }
 }
