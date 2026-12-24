@@ -143,7 +143,9 @@ if that's set. `rclip-mac bench` times searches.
 | Command-F | Goes to the search field, and from there back to the photos, as Return does |
 | Arrows | Move the selection, in the grid and in the viewer |
 | Space, or double-click | Opens and closes the viewer; Escape closes it too |
-| B, or the circle on a photo | Adds the photo to Selects, or takes it out |
+| Shift with an arrow | Selects more photos, or fewer |
+| Command-A | Selects all of them; Escape goes back to one |
+| B, or the box on a photo | Adds the selected photos to Selects or, if they're all there, takes them out |
 | Command-C | Copies the photo's path |
 | Command-R | Shows the photo in Finder |
 | Command-[ and Command-] | Turn the photo left and right |
@@ -151,9 +153,18 @@ if that's set. `rclip-mac bench` times searches.
 Right-clicking a photo offers Selects, copying the path, and Finder. Right-clicking a gallery in the sidebar deletes it,
 after asking.
 
+Shift-click selects a range and Command-click one more photo. Dragging with Shift, or from beside the photos, selects
+what the rectangle touches; with Command as well, it adds to what was selected. Keys, the menu and dragging then work on
+all of them, and the viewer moves among them.
+
+The window uses one size of Iosevka, a monospaced font that's in `app/fonts` without its ligatures and rarer letters.
+Blue is only for what's selected, checked or focused, and amber for work in progress and problems: `style.rs` has them
+all. Photos that change place glide there in 160 ms and new ones fade in, unless macOS is set to reduce motion.
+
 Photos can be dragged to Selects or a gallery in the sidebar. The checkbox beside an added folder
-sets whether searches look in it, even when it's inside another one that's checked. The slider sets how tall photos are; both are saved in
-`settings.json`. The "Best 500" button sets how many photos a search finds and what it hides. Any
+sets whether searches look in it, even when it's inside another one that's checked. The slider sets how tall photos are, and so does pinching,
+which keeps the photo under the pointer in place; both are saved in `settings.json`. The "top 500" button sets how
+many photos a search finds. Any
 other number can be set as `results` in that file.
 
 `cargo test --profile quick -p rclip-mac` runs the app's tests, with simulated windows and keys.

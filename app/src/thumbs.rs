@@ -221,15 +221,12 @@ pub fn size(path: &Path) -> Option<(u32, u32)> {
   Some((width as u32, height as u32))
 }
 
-/// The shape of each photo that can be read, on several threads: most of the time goes to waiting for the disk.
-pub fn aspects(photos: &[String]) -> Vec<(String, f32)> {
-  let measure = |photos: &[String]| -> Vec<(String, f32)> {
+/// The width and height of each photo that can be read, on several threads: most of the time goes to waiting for the disk.
+pub fn sizes(photos: &[String]) -> Vec<(String, (u32, u32))> {
+  let measure = |photos: &[String]| -> Vec<(String, (u32, u32))> {
     photos
       .iter()
-      .filter_map(|photo| {
-        let (width, height) = size(Path::new(photo))?;
-        Some((photo.clone(), width as f32 / height as f32))
-      })
+      .filter_map(|photo| Some((photo.clone(), size(Path::new(photo))?)))
       .collect()
   };
   std::thread::scope(|scope| {

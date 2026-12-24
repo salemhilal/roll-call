@@ -2,11 +2,11 @@
 
 use futures::StreamExt;
 use futures::channel::mpsc::unbounded;
-use gpui_kit::component::{Theme, ThemeMode};
 use gpui_kit::*;
 
 use crate::library::Library;
 use crate::native::{MenuBarItem, MenuCommand};
+use crate::style;
 use crate::window::{self, CloseViewer, FocusGrid, SearchWindow, SelectRight, ToggleSelect, ToggleViewer};
 
 actions!(rclip_mac, [Quit, CloseWindow]);
@@ -27,6 +27,7 @@ fn open_window(library: &Entity<Library>, cx: &mut App) {
         size(px(1100.0), px(760.0)),
         cx,
       ))),
+      window_min_size: Some(size(px(820.0), px(480.0))),
       ..Default::default()
     };
     let library = library.clone();
@@ -76,7 +77,7 @@ pub fn run() {
   });
   app.run(move |cx| {
     gpui_kit::init(cx);
-    Theme::change(ThemeMode::Dark, None, cx);
+    style::init(cx);
     // The title bar and menus too.
     cx.set_window_appearance(Some(WindowAppearance::Dark));
     cx.bind_keys([

@@ -71,8 +71,13 @@ impl Engine {
     })
   }
 
-  /// The best matches among the photos that `wanted` accepts, best first.
-  pub fn search(&self, query: &Query, wanted: &(dyn Fn(&str) -> bool + Sync), limit: usize) -> Result<Vec<String>> {
+  /// The best matches among the photos that `wanted` accepts, best first, and how well they match, up to 1.
+  pub fn search(
+    &self,
+    query: &Query,
+    wanted: &(dyn Fn(&str) -> bool + Sync),
+    limit: usize,
+  ) -> Result<Vec<(String, f32)>> {
     let mut features = vec![0.0; VECTOR_SIZE];
     if !query.text.trim().is_empty() {
       features = self.model.query_features(std::slice::from_ref(&query.text))?;
@@ -84,6 +89,8 @@ impl Engine {
         // Photos are far more like each other than like any words, so words need a head start to count at all.
         *feature = *feature * TEXT_WEIGHT + average;
       }
+      let length = features.iter().map(|feature| feature * feature).sum::<f64>().sqrt();
+      features.iter_mut().for_each(|feature| *feature /= length);
     }
     let search = Search {
       db: &self.db,
@@ -93,7 +100,12 @@ impl Engine {
     };
     let wanted = |photo: &str| !like.contains(photo) && wanted(photo);
     let results = search.rank_wanted(&features, &wanted, limit, None)?;
-    Ok(results.into_iter().map(|result| result.filepath).collect())
+    Ok(
+      results
+        .into_iter()
+        .map(|result| (result.filepath, result.score as f32))
+        .collect(),
+    )
   }
 
   /// What the photos have in common, as features of length 1.

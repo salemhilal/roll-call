@@ -2,25 +2,71 @@
 
 use std::ops::Range;
 
-/// Where the photos go: each row's photos, and each photo's left edge and width.
-#[derive(Default)]
+/// Around all the photos.
+const SIDE: f32 = 12.0;
+pub const TOP: f32 = 10.0;
+/// The line for a photo's name, under it.
+const LABEL: f32 = 20.0;
+
+/// In points, from the top left of everything laid out.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct Rect {
+  pub left: f32,
+  pub top: f32,
+  pub width: f32,
+  pub height: f32,
+}
+
+impl Rect {
+  /// The rectangle with these opposite corners.
+  pub fn between(a: (f32, f32), b: (f32, f32)) -> Self {
+    Rect {
+      left: a.0.min(b.0),
+      top: a.1.min(b.1),
+      width: (a.0 - b.0).abs(),
+      height: (a.1 - b.1).abs(),
+    }
+  }
+
+  fn meets(&self, other: &Rect) -> bool {
+    self.left <= other.left + other.width
+      && other.left <= self.left + self.width
+      && self.top <= other.top + other.height
+      && other.top <= self.top + self.height
+  }
+}
+
+/// Where the photos go.
+#[derive(Clone, Debug, Default, PartialEq)]
 pub struct Layout {
   pub rows: Vec<Range<usize>>,
+  /// Each photo's left edge and width.
   tiles: Vec<(f32, f32)>,
+  /// The photos' height, without their names.
+  pub height: f32,
+  gap: f32,
 }
 
 impl Layout {
-  /// Fills each row with as many tiles of these widths as fit. One too wide for a row is narrowed to it.
-  pub fn new(widths: impl Iterator<Item = f32>, available: f32, gap: f32) -> Self {
-    let mut layout = Layout::default();
+  /// Fills each row of a grid this wide with as many photos of these shapes, width over height, as fit. One too wide
+  /// for a row is narrowed to it.
+  pub fn new(aspects: impl Iterator<Item = f32>, width: f32, height: f32) -> Self {
+    let available = width - 2.0 * SIDE;
+    // Larger photos are further apart.
+    let gap = (height / 19.0).clamp(4.0, 16.0);
+    let mut layout = Layout {
+      height,
+      gap,
+      ..Default::default()
+    };
     let (mut start, mut left) = (0, 0.0);
-    for width in widths {
-      let (index, width) = (layout.tiles.len(), width.min(available));
+    for aspect in aspects {
+      let (index, width) = (layout.tiles.len(), (aspect * height).min(available));
       if index > start && left + width > available {
         layout.rows.push(start..index);
         (start, left) = (index, 0.0);
       }
-      layout.tiles.push((left, width));
+      layout.tiles.push((SIDE + left, width));
       left += width + gap;
     }
     if start < layout.tiles.len() {
@@ -29,12 +75,67 @@ impl Layout {
     layout
   }
 
-  pub fn width(&self, index: usize) -> f32 {
-    self.tiles[index].1
+  /// From the top of a row to the top of the next.
+  pub fn row_space(&self) -> f32 {
+    self.height + LABEL + self.gap
+  }
+
+  /// The height of everything.
+  pub fn total(&self) -> f32 {
+    TOP + self.rows.len() as f32 * self.row_space()
+  }
+
+  /// Where the photo is, without its name.
+  pub fn rect(&self, index: usize) -> Rect {
+    let (left, width) = self.tiles[index];
+    Rect {
+      left,
+      top: TOP + self.row_of(index) as f32 * self.row_space(),
+      width,
+      height: self.height,
+    }
   }
 
   pub fn row_of(&self, index: usize) -> usize {
     self.rows.partition_point(|row| row.end <= index)
+  }
+
+  /// The row at this height, or the nearest.
+  fn row_at(&self, y: f32) -> usize {
+    (((y - TOP) / self.row_space()).max(0.0) as usize).min(self.rows.len().saturating_sub(1))
+  }
+
+  /// The photos in the rows between two heights.
+  pub fn between(&self, top: f32, bottom: f32) -> Range<usize> {
+    match (self.rows.get(self.row_at(top)), self.rows.get(self.row_at(bottom))) {
+      (Some(first), Some(last)) => first.start..last.end,
+      _ => 0..0,
+    }
+  }
+
+  /// The photo here, or whose name is.
+  pub fn at(&self, x: f32, y: f32) -> Option<usize> {
+    self.between(y, y).find(|&index| {
+      let rect = self.rect(index);
+      let named = Rect {
+        height: rect.height + LABEL,
+        ..rect
+      };
+      named.meets(&Rect::between((x, y), (x, y)))
+    })
+  }
+
+  /// The photo nearest to this height, at the start of its row.
+  pub fn near(&self, y: f32) -> Option<usize> {
+    Some(self.rows.get(self.row_at(y))?.start)
+  }
+
+  /// The photos that the rectangle touches.
+  pub fn within(&self, rect: Rect) -> Vec<usize> {
+    self
+      .between(rect.top, rect.top + rect.height)
+      .filter(|&index| self.rect(index).meets(&rect))
+      .collect()
   }
 
   /// The photo most nearly above (`-1`) or below (`1`) this one, if there's a row there.
@@ -52,12 +153,17 @@ impl Layout {
 mod tests {
   use super::*;
 
+  /// Rows 100 wide and 76 high, with gaps of 4: 100 from one to the next.
+  fn layout() -> Layout {
+    let widths = [40.0, 40.0, 30.0, 200.0, 20.0, 70.0];
+    Layout::new(widths.into_iter().map(|width| width / 76.0), 100.0 + 2.0 * SIDE, 76.0)
+  }
+
   #[test]
   fn fills_rows_and_moves_between_them() {
-    let widths = [40.0, 40.0, 30.0, 200.0, 20.0, 70.0];
-    let layout = Layout::new(widths.into_iter(), 100.0, 10.0);
+    let layout = layout();
     assert_eq!(layout.rows, [0..2, 2..3, 3..4, 4..6]);
-    assert_eq!(layout.width(3), 100.0);
+    assert_eq!(layout.rect(3).width, 100.0);
     assert_eq!(
       (0..6).map(|index| layout.row_of(index)).collect::<Vec<_>>(),
       [0, 0, 1, 2, 3, 3]
@@ -65,6 +171,23 @@ mod tests {
     assert_eq!(layout.beside(3, 1), Some(5));
     assert_eq!(layout.beside(2, -1), Some(0));
     assert_eq!((layout.beside(1, -1), layout.beside(4, 1)), (None, None));
-    assert!(Layout::new(std::iter::empty(), 100.0, 10.0).rows.is_empty());
+    assert_eq!(layout.total(), TOP + 400.0);
+    let empty = Layout::new(std::iter::empty(), 100.0, 10.0);
+    assert!(empty.rows.is_empty() && empty.between(0.0, 100.0).is_empty() && empty.at(0.0, 0.0).is_none());
+  }
+
+  #[test]
+  fn finds_photos_by_where_they_are() {
+    let layout = layout();
+    let second = layout.rect(1);
+    assert_eq!(layout.at(second.left + 1.0, second.top + 1.0), Some(1));
+    // On its name, in the gap before it, and past the end of its row.
+    assert_eq!(layout.at(second.left + 1.0, second.top + 90.0), Some(1));
+    assert_eq!(layout.at(second.left - 2.0, second.top + 1.0), None);
+    assert_eq!(layout.at(second.left + 45.0, second.top + 1.0), None);
+    assert_eq!(layout.between(TOP + 50.0, TOP + 150.0), 0..3);
+    // From the second photo to the last row, but right of the first photo there.
+    let rect = Rect::between((SIDE + 25.0, TOP + 350.0), (second.left + 5.0, TOP + 20.0));
+    assert_eq!(layout.within(rect), [0, 1, 2, 3, 5]);
   }
 }

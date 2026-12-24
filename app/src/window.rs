@@ -1,38 +1,38 @@
 //! The window: a sidebar of folders and collections, the grid of photos, and the viewer over it.
 
-use std::collections::HashSet;
-use std::ops::Range;
-use std::path::PathBuf;
+mod grid;
 
-use gpui_kit::component::checkbox::Checkbox;
+use std::cell::Cell;
+use std::collections::HashSet;
+use std::path::PathBuf;
+use std::rc::Rc;
+
+use gpui_kit::component::Sizable;
 use gpui_kit::component::input::{Input, InputEvent, InputState};
 use gpui_kit::component::native_menu::NativeMenu;
-use gpui_kit::component::slider::{Slider, SliderEvent, SliderState};
-use gpui_kit::component::{ActiveTheme, Sizable};
 use gpui_kit::prelude::FluentBuilder;
 use gpui_kit::*;
 
+use self::grid::{Dragged, Grid};
 use crate::catalog::is_catalog;
 use crate::collections::Gallery;
 use crate::engine::Query;
 use crate::folders::Place;
 use crate::layout::Layout;
 use crate::library::{Library, ROW_HEIGHTS, Settings};
+use crate::style::{self, AMBER, BACK, BLUE, BLUE_BACK, DIM, EDGE, HOVER, INK, LINE, PANEL, TEXT, button, check, key};
 use crate::{folders, native};
 
-const SIDEBAR: f32 = 230.0;
+const SIDEBAR: f32 = 232.0;
 /// The top of the window, where the title bar would be: the close, minimize and zoom buttons are here, and dragging it
 /// moves the window.
-const TOP: f32 = 44.0;
+const TOP: f32 = 38.0;
 pub const TRAFFIC_LIGHTS: Point<Pixels> = Point {
-  x: px(16.0),
-  y: px(15.0),
+  x: px(12.0),
+  y: px(12.0),
 };
-const GAP: f32 = 4.0;
-/// Around the photo in its tile, where the selection shows.
-const EDGE: f32 = 4.0;
-const LABEL: f32 = 22.0;
-const BLUE: u32 = 0x2f7cf6;
+/// The size control's width.
+const SLIDER: f32 = 84.0;
 
 actions!(
   photos,
@@ -43,14 +43,17 @@ actions!(
     SelectRight,
     SelectUp,
     SelectDown,
+    ExtendLeft,
+    ExtendRight,
+    ExtendUp,
+    ExtendDown,
+    SelectAll,
     ToggleViewer,
     CloseViewer,
     TurnLeft,
     TurnRight,
     AddFolder,
     AddCatalog,
-    ToggleHideBlack,
-    ToggleHideDuplicates,
     ToggleSelect,
     RemoveFromGallery,
     CopyPath,
@@ -80,6 +83,11 @@ pub fn key_bindings() -> Vec<KeyBinding> {
     KeyBinding::new("right", SelectRight, photos),
     KeyBinding::new("up", SelectUp, photos),
     KeyBinding::new("down", SelectDown, photos),
+    KeyBinding::new("shift-left", ExtendLeft, photos),
+    KeyBinding::new("shift-right", ExtendRight, photos),
+    KeyBinding::new("shift-up", ExtendUp, photos),
+    KeyBinding::new("shift-down", ExtendDown, photos),
+    KeyBinding::new("cmd-a", SelectAll, photos),
     KeyBinding::new("space", ToggleViewer, photos),
     KeyBinding::new("escape", CloseViewer, photos),
     KeyBinding::new("cmd-[", TurnLeft, photos),
@@ -104,27 +112,19 @@ pub struct SearchWindow {
   input: Entity<InputState>,
   /// The field for a gallery's name, while saving Selects.
   naming: Option<Entity<InputState>>,
-  grid: FocusHandle,
+  photos_focus: FocusHandle,
   viewer: FocusHandle,
   viewing: bool,
   view: View,
   /// The search view shows only results in this folder, if there is one. See `shown_folder`.
   folder: Option<Place>,
   collapsed: HashSet<Place>,
-  /// The grid and the viewer share it, so moving in one moves the other.
+  /// The current photo. The grid and the viewer share it, so moving in one moves the other.
   selected: usize,
-  /// The photos in `layout`, and the search they were found by.
-  shown: Vec<String>,
-  shown_query: Query,
-  layout: Layout,
-  /// The width and row height that `layout` is for.
-  laid_out: (f32, f32),
-  /// A photo in the top row showing, which stays there when the photos change size.
-  top: usize,
-  /// The selection moved, and should be in view.
-  reveal: bool,
-  scroll: UniformListScrollHandle,
-  row_height: Entity<SliderState>,
+  grid: Grid,
+  /// Where the size control is, and whether it's being dragged.
+  slider: Rc<Cell<Bounds<Pixels>>>,
+  sliding: bool,
   /// The mouse went down where dragging moves the window.
   moving_window: bool,
 }
@@ -149,47 +149,27 @@ impl SearchWindow {
             library.search(Query { text, like }, cx);
           });
         }
-        InputEvent::PressEnter { .. } => window.focus(&this.grid, cx),
+        InputEvent::PressEnter { .. } => window.focus(&this.photos_focus, cx),
         _ => {}
       },
     )
     .detach();
     cx.observe(&library, |_, _, cx| cx.notify()).detach();
-    let height = library.read(cx).settings().row_height;
-    let row_height = cx.new(|_| {
-      SliderState::new()
-        .min(*ROW_HEIGHTS.start())
-        .max(*ROW_HEIGHTS.end())
-        .step(5.0)
-        .default_value(height)
-    });
-    cx.subscribe(&row_height, |this, _, event: &SliderEvent, cx| {
-      this.library.update(cx, |library, cx| match event {
-        SliderEvent::Change(height) => library.set_row_height(height.end(), cx),
-        SliderEvent::Release(_) => library.save_settings(),
-      });
-    })
-    .detach();
     input.update(cx, |input, cx| input.focus(window, cx));
     SearchWindow {
       library,
       input,
       naming: None,
-      grid: cx.focus_handle(),
+      photos_focus: cx.focus_handle(),
       viewer: cx.focus_handle(),
       viewing: false,
       view: View::Search,
       selected: 0,
       folder: None,
       collapsed: HashSet::new(),
-      shown: Vec::new(),
-      shown_query: Query::default(),
-      layout: Layout::default(),
-      laid_out: (0.0, 0.0),
-      top: 0,
-      reveal: false,
-      scroll: UniformListScrollHandle::new(),
-      row_height,
+      grid: Grid::default(),
+      slider: Rc::default(),
+      sliding: false,
       moving_window: false,
     }
   }
@@ -233,73 +213,7 @@ impl SearchWindow {
   fn show_folder(&mut self, folder: Option<Place>, window: &mut Window, cx: &mut Context<Self>) {
     self.folder = folder;
     self.show(View::Search, cx);
-    window.focus(&self.grid, cx);
-  }
-
-  fn select(&mut self, index: usize, cx: &mut Context<Self>) {
-    self.selected = index.min(self.photos(cx).len().saturating_sub(1));
-    self.reveal = true;
-    cx.notify();
-  }
-
-  /// Tiles the photos again. Keeps the top row in place if they changed size, unless the selection has to be shown.
-  fn lay_out(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-    let photos: Vec<String> = self.photos(cx).into_iter().cloned().collect();
-    if self.view != View::Search {
-      // The search thread measures results itself.
-      self.library.update(cx, |library, _| library.measure(&photos));
-    }
-    let same_photos = photos == self.shown;
-    if self.view == View::Search && self.library.read(cx).results_query != self.shown_query {
-      self.shown_query = self.library.read(cx).results_query.clone();
-      self.selected = 0;
-      self.reveal = true;
-    } else if !same_photos && !self.reveal {
-      // The same search again, such as after indexing: the selection stays on its photo, wherever that went.
-      let selected = self.shown.get(self.selected);
-      if let Some(index) = photos.iter().position(|photo| Some(photo) == selected) {
-        self.selected = index;
-      }
-    }
-    self.selected = self.selected.min(photos.len().saturating_sub(1));
-    if self.viewing && photos.is_empty() {
-      self.close_viewer(window, cx);
-    }
-    let library = self.library.read(cx);
-    let height = library.settings().row_height;
-    let available = f32::from(window.viewport_size().width) - SIDEBAR - 2.0 * GAP;
-    let resized = self.laid_out != (available, height);
-    if !resized {
-      let scrolled = -f32::from(self.scroll.0.borrow().base_handle.offset().y);
-      // A little over, because a row's own top may be rounded down into the row before.
-      let row = ((scrolled + 1.0) / Self::row_space(height)) as usize;
-      if let Some(row) = self.layout.rows.get(row)
-        && !row.contains(&self.top)
-      {
-        self.top = row.start;
-      }
-    }
-    let old_row = self.layout.row_of(self.top);
-    let widths = photos.iter().map(|photo| library.aspect(photo) * height + 2.0 * EDGE);
-    self.layout = Layout::new(widths, available, GAP);
-    self.laid_out = (available, height);
-    // Shapes that have just been read can move photos to other rows.
-    let moved = resized || (same_photos && self.layout.row_of(self.top) != old_row);
-    if std::mem::take(&mut self.reveal) {
-      self
-        .scroll
-        .scroll_to_item(self.layout.row_of(self.selected), ScrollStrategy::Nearest);
-    } else if moved && self.top < photos.len() {
-      self
-        .scroll
-        .scroll_to_item_strict(self.layout.row_of(self.top), ScrollStrategy::Top);
-    }
-    self.shown = photos;
-  }
-
-  /// How much each row takes up, for photos this tall.
-  fn row_space(height: f32) -> f32 {
-    height + 2.0 * EDGE + LABEL + GAP
+    window.focus(&self.photos_focus, cx);
   }
 
   fn open_viewer(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -312,7 +226,7 @@ impl SearchWindow {
 
   fn close_viewer(&mut self, window: &mut Window, cx: &mut Context<Self>) {
     self.viewing = false;
-    window.focus(&self.grid, cx);
+    window.focus(&self.photos_focus, cx);
     cx.notify();
   }
 
@@ -326,21 +240,24 @@ impl SearchWindow {
     }
   }
 
-  fn toggle_select(&mut self, photo: &str, window: &mut Window, cx: &mut Context<Self>) {
+  /// Adds the photos to Selects or, if they're all there, takes them out.
+  fn pick(&mut self, photos: &[String], window: &mut Window, cx: &mut Context<Self>) {
+    if photos.is_empty() {
+      return;
+    }
     self.library.update(cx, |library, cx| {
-      library.edit_collections(cx, |collections| collections.toggle_select(photo))
+      library.edit_collections(cx, |collections| collections.toggle_selects(photos))
     });
     self.photos_removed(window, cx);
   }
 
   fn remove_from_gallery(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-    let (View::Gallery(index), Some(photo)) = (self.view, self.selected_photo(cx)) else {
-      return;
-    };
+    let View::Gallery(index) = self.view else { return };
+    let photos: HashSet<String> = self.targets(cx).into_iter().collect();
     self.library.update(cx, |library, cx| {
       library.edit_collections(cx, |collections| {
         if let Some(gallery) = collections.galleries.get_mut(index) {
-          gallery.photos.retain(|other| *other != photo);
+          gallery.photos.retain(|photo| !photos.contains(photo));
         }
       });
     });
@@ -358,7 +275,7 @@ impl SearchWindow {
         });
         if let Some(index) = saved {
           this.show(View::Gallery(index), cx);
-          window.focus(&this.grid, cx);
+          window.focus(&this.photos_focus, cx);
         }
       }
     })
@@ -375,7 +292,7 @@ impl SearchWindow {
       menu = menu.menu(gallery.name.clone(), Box::new(AddSelectsTo(index)));
     }
     // The menu's choice goes to whatever has the focus.
-    window.focus(&self.grid, cx);
+    window.focus(&self.photos_focus, cx);
     menu.show(position, window, cx);
   }
 
@@ -418,7 +335,7 @@ impl SearchWindow {
           });
         });
         this.show(View::Search, cx);
-        window.focus(&this.grid, cx);
+        window.focus(&this.photos_focus, cx);
       });
     })
     .detach();
@@ -451,7 +368,7 @@ impl SearchWindow {
   /// Shows a menu whose choice goes to whatever has the focus.
   fn show_header_menu(&self, menu: NativeMenu, event: &ClickEvent, window: &mut Window, cx: &mut Context<Self>) {
     if window.focused(cx).is_none() {
-      window.focus(&self.grid, cx);
+      window.focus(&self.photos_focus, cx);
     }
     menu.show(event.position(), window, cx);
   }
@@ -461,19 +378,12 @@ impl SearchWindow {
     let mut menu = NativeMenu::new();
     for count in RESULTS {
       menu = menu.menu_with_check(
-        format!("Best {count} photos"),
+        format!("Top {count}"),
         settings.results == count,
         Box::new(SetResults(count)),
       );
     }
     menu
-      .separator()
-      .menu_with_check("Hide black photos", settings.hide_black, Box::new(ToggleHideBlack))
-      .menu_with_check(
-        "Hide duplicates",
-        settings.hide_duplicates,
-        Box::new(ToggleHideDuplicates),
-      )
   }
 
   fn change_search(&mut self, cx: &mut Context<Self>, change: impl FnOnce(&mut Settings)) {
@@ -494,29 +404,38 @@ impl SearchWindow {
       .update(cx, |library, cx| library.search(Query { text, like }, cx));
   }
 
-  /// Turns the selected photo by quarter turns clockwise.
+  /// Turns the selected photos by quarter turns clockwise.
   fn turn(&mut self, turns: u8, window: &mut Window, cx: &mut Context<Self>) {
-    let Some(photo) = self.selected_photo(cx) else { return };
-    for image in self.library.update(cx, |library, cx| library.turn(&photo, turns, cx)) {
+    let photos = self.targets(cx);
+    for image in self.library.update(cx, |library, cx| library.turn(&photos, turns, cx)) {
       let _ = window.drop_image(image);
     }
   }
 
   fn show_menu(&mut self, position: Point<Pixels>, window: &mut Window, cx: &mut Context<Self>) {
-    let Some(photo) = self.selected_photo(cx) else { return };
-    let picked = self.library.read(cx).collections.is_select(&photo);
+    let photos = self.targets(cx);
+    if photos.is_empty() {
+      return;
+    }
+    let collections = &self.library.read(cx).collections;
+    let picked = photos.iter().all(|photo| collections.is_select(photo));
+    let some = match photos.len() {
+      1 => String::new(),
+      count => format!("{count} Photos "),
+    };
     let label = if picked {
-      "Remove from Selects"
+      format!("Remove {some}from Selects")
     } else {
-      "Add to Selects"
+      format!("Add {some}to Selects")
     };
     let mut menu = NativeMenu::new().menu(label, Box::new(ToggleSelect));
     if let View::Gallery(_) = self.view {
-      menu = menu.menu("Remove from Gallery", Box::new(RemoveFromGallery));
+      menu = menu.menu(format!("Remove {some}from Gallery"), Box::new(RemoveFromGallery));
     }
+    let copy = if photos.len() == 1 { "Copy Path" } else { "Copy Paths" };
     menu
       .separator()
-      .menu("Copy Path", Box::new(CopyPath))
+      .menu(copy, Box::new(CopyPath))
       .menu("Show in Finder", Box::new(ShowInFinder))
       .show(position, window, cx);
   }
@@ -525,16 +444,25 @@ impl SearchWindow {
   fn photo_actions(element: Stateful<Div>, cx: &mut Context<Self>) -> Stateful<Div> {
     element
       .key_context("Photos")
-      .on_action(cx.listener(|this, _: &SelectLeft, _, cx| this.select(this.selected.saturating_sub(1), cx)))
-      .on_action(cx.listener(|this, _: &SelectRight, _, cx| this.select(this.selected + 1, cx)))
+      .on_action(cx.listener(|this, _: &SelectLeft, _, cx| this.step(-1, cx)))
+      .on_action(cx.listener(|this, _: &SelectRight, _, cx| this.step(1, cx)))
       .on_action(cx.listener(|this, _: &SelectUp, _, cx| {
-        if let Some(above) = this.layout.beside(this.selected, -1) {
+        if let Some(above) = this.grid.layout.beside(this.selected, -1) {
           this.select(above, cx);
         }
       }))
       .on_action(cx.listener(|this, _: &SelectDown, _, cx| {
-        if let Some(below) = this.layout.beside(this.selected, 1) {
+        if let Some(below) = this.grid.layout.beside(this.selected, 1) {
           this.select(below, cx);
+        }
+      }))
+      .on_action(cx.listener(|this, _: &ExtendLeft, _, cx| this.extend(this.selected.checked_sub(1), cx)))
+      .on_action(cx.listener(|this, _: &ExtendRight, _, cx| this.extend(Some(this.selected + 1), cx)))
+      .on_action(cx.listener(|this, _: &ExtendUp, _, cx| this.extend(this.grid.layout.beside(this.selected, -1), cx)))
+      .on_action(cx.listener(|this, _: &ExtendDown, _, cx| this.extend(this.grid.layout.beside(this.selected, 1), cx)))
+      .on_action(cx.listener(|this, _: &SelectAll, _, cx| {
+        if !this.viewing {
+          this.select_all(cx);
         }
       }))
       .on_action(cx.listener(|this, _: &ToggleViewer, window, cx| {
@@ -547,45 +475,59 @@ impl SearchWindow {
       .on_action(cx.listener(|this, _: &CloseViewer, window, cx| {
         if this.viewing {
           this.close_viewer(window, cx);
+        } else {
+          this.grid.group.clear();
+          cx.notify();
         }
       }))
       .on_action(cx.listener(|this, _: &TurnLeft, window, cx| this.turn(3, window, cx)))
       .on_action(cx.listener(|this, _: &TurnRight, window, cx| this.turn(1, window, cx)))
       .on_action(cx.listener(|this, _: &ToggleSelect, window, cx| {
-        if let Some(photo) = this.selected_photo(cx) {
-          this.toggle_select(&photo, window, cx);
-        }
+        this.pick(&this.targets(cx), window, cx);
       }))
       .on_action(cx.listener(|this, _: &RemoveFromGallery, window, cx| this.remove_from_gallery(window, cx)))
       .on_action(cx.listener(|this, _: &CopyPath, _, cx| {
-        if let Some(photo) = this.selected_photo(cx) {
-          cx.write_to_clipboard(ClipboardItem::new_string(photo));
+        let photos = this.targets(cx);
+        if !photos.is_empty() {
+          cx.write_to_clipboard(ClipboardItem::new_string(photos.join("\n")));
         }
       }))
       .on_action(cx.listener(|this, _: &ShowInFinder, _, cx| {
-        if let Some(photo) = this.selected_photo(cx) {
-          native::reveal(&photo);
-        }
+        native::reveal(&this.targets(cx));
       }))
   }
 
-  /// A line of the sidebar.
-  fn sidebar_row(id: ElementId, name: String, count: Option<usize>, current: bool, cx: &App) -> Stateful<Div> {
+  /// A line of the sidebar, with what comes before its name.
+  fn sidebar_row(
+    id: ElementId,
+    before: impl IntoElement,
+    name: String,
+    count: Option<usize>,
+    current: bool,
+  ) -> Stateful<Div> {
     div()
       .id(id)
+      .relative()
+      .h(px(22.0))
       .flex()
       .items_center()
-      .gap_1()
-      .px_2()
-      .py_1()
-      .rounded_md()
-      .when(current, |row| row.bg(cx.theme().accent))
-      .hover(|row| row.bg(cx.theme().accent))
+      .px(px(12.0))
+      .map(|row| {
+        if current {
+          row
+            .bg(rgb(BLUE_BACK))
+            .child(div().absolute().left_0().top_0().h_full().w(px(2.0)).bg(rgb(BLUE)))
+        } else {
+          row.hover(|row| row.bg(rgb(HOVER)))
+        }
+      })
+      .child(before)
       .child(div().flex_1().min_w_0().truncate().child(name))
       .children(count.map(|count| {
         div()
           .flex_none()
-          .text_color(cx.theme().muted_foreground)
+          .pl(px(8.0))
+          .text_color(rgb(DIM))
           .child(count.to_string())
       }))
   }
@@ -606,20 +548,19 @@ impl SearchWindow {
       None => (
         "selects".into(),
         View::Selects,
-        "Selects".to_string(),
+        "selects".to_string(),
         collections.selects.len(),
       ),
     };
-    Self::sidebar_row(id, name, Some(count), view == self.view, cx)
+    Self::sidebar_row(id, div().w(px(16.0)).flex_none(), name, Some(count), view == self.view)
       .on_click(cx.listener(move |this, _, window, cx| {
         this.show(view, cx);
-        window.focus(&this.grid, cx);
+        window.focus(&this.photos_focus, cx);
       }))
-      .drag_over::<PathBuf>(|row, _, _, _| row.bg(rgb(BLUE)))
-      .on_drop(cx.listener(move |this, photo: &PathBuf, _, cx| {
-        let photo = photo.to_string_lossy();
+      .drag_over::<Dragged>(|row, _, _, _| row.bg(rgb(BLUE)).text_color(rgb(BACK)))
+      .on_drop(cx.listener(move |this, Dragged(photos): &Dragged, _, cx| {
         this.library.update(cx, |library, cx| {
-          library.edit_collections(cx, |collections| collections.add(&photo, gallery));
+          library.edit_collections(cx, |collections| collections.add(photos, gallery));
         });
       }))
   }
@@ -632,12 +573,23 @@ impl SearchWindow {
       (true, true) => "▸",
       (true, false) => "▾",
     };
+    // A line for each folder it's in.
+    let guides = (0..row.depth).map(|_| {
+      div()
+        .w(px(12.0))
+        .h_full()
+        .flex_none()
+        .border_l_1()
+        .border_color(rgb(LINE))
+    });
     let toggle = div()
       .id(("arrow", index))
-      .w_3()
+      .w(px(16.0))
+      .h_full()
       .flex_none()
-      .text_xs()
-      .text_color(cx.theme().muted_foreground)
+      .flex()
+      .items_center()
+      .text_color(rgb(DIM))
       .child(arrow)
       .when(row.has_children, |arrow| {
         let place = row.place.clone();
@@ -645,46 +597,44 @@ impl SearchWindow {
         arrow
           .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
           .on_click(cx.listener(move |this, _, _, cx| {
+            cx.stop_propagation();
             if !this.collapsed.remove(&place) {
               this.collapsed.insert(place.clone());
             }
             cx.notify();
           }))
       });
-    let checkbox = (row.depth == 0 && self.view == View::Search).then(|| {
+    let checkbox = (row.depth == 0).then(|| {
       let path = row.place.source.clone();
       div()
         .id(("search-in", index))
         .flex_none()
+        .h_full()
+        .flex()
+        .items_center()
+        .pr(px(7.0))
         .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-        .child(
-          Checkbox::new(("checked", index))
-            .small()
-            .checked(checked)
-            .tab_stop(false)
-            .on_click(cx.listener(move |this, checked: &bool, window, cx| {
-              this
-                .library
-                .update(cx, |library, cx| library.set_checked(&path, *checked, cx));
-              window.focus(&this.grid, cx);
-            })),
-        )
+        .on_click(cx.listener(move |this, _, window, cx| {
+          cx.stop_propagation();
+          this
+            .library
+            .update(cx, |library, cx| library.set_checked(&path, !checked, cx));
+          window.focus(&this.photos_focus, cx);
+        }))
+        .child(check(checked))
     });
-    let place = row.place;
-    div()
+    let before = div()
+      .flex_none()
+      .h_full()
       .flex()
       .items_center()
-      .gap_1()
-      .pl(px(row.depth as f32 * 12.0))
+      .children(guides)
       .child(toggle)
-      .children(checkbox)
-      .child(
-        Self::sidebar_row(("folder", index).into(), row.name, Some(row.count), current, cx)
-          .flex_1()
-          .min_w_0()
-          .when(row.count == 0, |row| row.text_color(cx.theme().muted_foreground))
-          .on_click(cx.listener(move |this, _, window, cx| this.show_folder(Some(place.clone()), window, cx))),
-      )
+      .children(checkbox);
+    let place = row.place;
+    Self::sidebar_row(("folder", index).into(), before, row.name, Some(row.count), current)
+      .when(row.count == 0, |row| row.text_color(rgb(DIM)))
+      .on_click(cx.listener(move |this, _, window, cx| this.show_folder(Some(place.clone()), window, cx)))
   }
 
   fn sidebar(&self, cx: &mut Context<Self>) -> impl IntoElement + use<> {
@@ -696,6 +646,7 @@ impl SearchWindow {
       &self.collapsed,
     );
     let galleries = library.collections.galleries.len();
+    let results = library.results.len();
     let folders: Vec<_> = tree
       .into_iter()
       .enumerate()
@@ -709,14 +660,34 @@ impl SearchWindow {
         )
       })
       .collect();
-    let muted = cx.theme().muted_foreground;
-    let heading = |name: &'static str| div().px_2().pt_4().pb_1().text_xs().text_color(muted).child(name);
+    let heading = |name: &'static str| {
+      div()
+        .flex()
+        .items_center()
+        .justify_between()
+        .pl(px(12.0))
+        .pr(px(6.0))
+        .pt(px(12.0))
+        .pb(px(3.0))
+        .text_color(rgb(DIM))
+        .child(name)
+    };
+    let plus = |id: &'static str| {
+      div()
+        .id(id)
+        .size(px(20.0))
+        .flex()
+        .items_center()
+        .justify_center()
+        .hover(|plus| plus.bg(rgb(HOVER)).text_color(rgb(INK)))
+        .child("+")
+    };
     let search = Self::sidebar_row(
       "search".into(),
-      "Search".into(),
-      None,
+      div().w(px(16.0)).flex_none(),
+      "search".into(),
+      (results > 0).then_some(results),
       self.view == View::Search && self.shown_folder(cx).is_none(),
-      cx,
     )
     .on_click(cx.listener(|this, _, window, cx| this.show_folder(None, window, cx)));
     div()
@@ -725,27 +696,48 @@ impl SearchWindow {
       .h_full()
       .flex()
       .flex_col()
-      .bg(cx.theme().sidebar)
+      .bg(rgb(PANEL))
       .border_r_1()
-      .border_color(cx.theme().border)
-      .child(Self::moves_window(div().id("sidebar-top").flex_none().h(px(TOP)), cx))
+      .border_color(rgb(LINE))
+      .child(Self::moves_window(
+        div()
+          .id("sidebar-top")
+          .flex_none()
+          .h(px(TOP))
+          .border_b_1()
+          .border_color(rgb(LINE)),
+        cx,
+      ))
       .child(
         div()
           .id("sidebar")
           .flex_1()
           .min_h_0()
           .overflow_y_scroll()
-          .px_2()
-          .pb_2()
-          .text_sm()
+          .py(px(8.0))
           .child(search)
           .child(self.collection_row(None, cx))
-          .when(!folders.is_empty(), |sidebar| {
-            sidebar.child(heading("Folders")).children(folders)
-          })
-          .when(!galleries.is_empty(), |sidebar| {
-            sidebar.child(heading("Galleries")).children(galleries)
-          }),
+          .child(
+            heading("galleries").child(plus("new-gallery").on_click(cx.listener(|this, _, window, cx| {
+              // Made from Selects. Without any, their view says how to pick some.
+              this.show(View::Selects, cx);
+              if this.library.read(cx).collections.selects.is_empty() {
+                window.focus(&this.photos_focus, cx);
+              } else {
+                this.name_gallery(window, cx);
+              }
+            }))),
+          )
+          .children(galleries)
+          .child(heading("sources").child(
+            plus("add").on_click(cx.listener(|this, event: &ClickEvent, window, cx| {
+              let menu = NativeMenu::new()
+                .menu("Folder…", Box::new(AddFolder))
+                .menu("Lightroom Catalog…", Box::new(AddCatalog));
+              this.show_header_menu(menu, event, window, cx);
+            })),
+          ))
+          .children(folders),
       )
   }
 
@@ -787,117 +779,125 @@ impl SearchWindow {
       .child(control)
   }
 
-  fn button(id: &'static str, label: impl Into<SharedString>, cx: &App) -> Stateful<Div> {
-    div()
-      .id(id)
-      .flex_none()
-      .px_3()
-      .py_1()
-      .rounded_md()
-      .bg(cx.theme().secondary)
-      .hover(|button| button.bg(cx.theme().secondary_hover))
-      .text_sm()
-      .child(label.into())
-  }
-
-  fn results_label(&self, cx: &App) -> String {
-    let settings = self.library.read(cx).settings();
-    let filtered = if settings.hide_black || settings.hide_duplicates {
-      ", filtered"
-    } else {
-      ""
-    };
-    format!("Best {}{filtered}", settings.results)
-  }
-
   /// The search field. A search for photos like a gallery's shows as a badge in it, and words beside it narrow that.
-  fn search_field(&self, cx: &mut Context<Self>) -> Div {
-    let Some(like) = self.library.read(cx).query.like.clone() else {
-      return div().child(Input::new(&self.input));
-    };
-    let badge = div()
-      .flex_none()
+  fn search_field(&self, window: &Window, cx: &mut Context<Self>) -> Div {
+    let focused = self.input.focus_handle(cx).is_focused(window);
+    let badge = self.library.read(cx).query.like.as_ref().map(|like| {
+      div()
+        .flex_none()
+        .h(px(18.0))
+        .flex()
+        .items_center()
+        .max_w(px(260.0))
+        .ml(px(2.0))
+        .pl(px(6.0))
+        .border_1()
+        .border_color(rgb(BLUE))
+        .bg(rgb(BLUE_BACK))
+        .child(div().min_w_0().truncate().child(format!("like:{}", like.name)))
+        .child(
+          div()
+            .id("no-like")
+            .flex_none()
+            .px(px(6.0))
+            .hover(|cross| cross.text_color(rgb(BLUE)))
+            .child("×")
+            .on_click(cx.listener(|this, _, window, cx| {
+              this.search_like(None, window, cx);
+              this.input.update(cx, |input, cx| input.focus(window, cx));
+            })),
+        )
+    });
+    div()
+      .h(px(24.0))
       .flex()
       .items_center()
-      .gap_1()
-      .max_w(px(260.0))
-      .pl_2()
-      .rounded_md()
-      .bg(rgb(BLUE))
-      .text_color(rgb(0xffffff))
-      .text_sm()
-      .child(div().min_w_0().truncate().child(format!("Like {}", like.name)))
-      .child(
-        div()
-          .id("no-like")
-          .flex_none()
-          .px_2()
-          .child("×")
-          .on_click(cx.listener(|this, _, window, cx| {
-            this.search_like(None, window, cx);
-            this.input.update(cx, |input, cx| input.focus(window, cx));
-          })),
-      );
-    div()
+      .border_1()
+      .border_color(rgb(if focused { BLUE } else { EDGE }))
       // Deleting back past the start of the words deletes the badge.
       .capture_key_down(cx.listener(|this, event: &KeyDownEvent, window, cx| {
-        if event.keystroke.key == "backspace" && this.input.read(cx).value().is_empty() {
+        if event.keystroke.key == "backspace"
+          && this.library.read(cx).query.like.is_some()
+          && this.input.read(cx).value().is_empty()
+        {
           this.search_like(None, window, cx);
         }
       }))
-      .child(Input::new(&self.input).prefix(badge))
+      .children(badge)
+      .child(
+        div()
+          .flex_1()
+          .min_w_0()
+          .child(Input::new(&self.input).xsmall().appearance(false)),
+      )
   }
 
   /// What's above the photos: the search field, or the name of what's shown and what can be done with it.
-  fn header(&self, cx: &mut Context<Self>) -> impl IntoElement + use<> {
+  fn header(&self, window: &Window, cx: &mut Context<Self>) -> impl IntoElement + use<> {
     let header = div()
       .id("header")
       .flex_none()
       .flex()
       .items_center()
-      .gap_2()
-      .h(px(TOP + 8.0))
-      .px_3();
-    let title = |name: String| div().flex_1().min_w_0().truncate().child(name);
+      .gap(px(8.0))
+      .h(px(TOP))
+      .px(px(12.0))
+      .border_b_1()
+      .border_color(rgb(LINE));
+    let title = |name: String, count: usize| {
+      div()
+        .flex_1()
+        .min_w_0()
+        .flex()
+        .gap(px(8.0))
+        .child(div().min_w_0().truncate().child(name))
+        .child(div().flex_none().text_color(rgb(DIM)).child(some(count, "photo")))
+    };
+    let settings = self.library.read(cx).settings();
+    let (results, hide_black, hide_duplicates) = (settings.results, settings.hide_black, settings.hide_duplicates);
     let header = match (self.view, &self.naming) {
       (View::Search, _) => header
-        .child(Self::control(self.search_field(cx)).flex_1().min_w_0())
+        .child(Self::control(self.search_field(window, cx)).flex_1().min_w_0())
+        .child(Self::control(button("results", format!("top {results} ▾")).on_click(
+          cx.listener(|this, event: &ClickEvent, window, cx| {
+            this.show_header_menu(this.results_menu(cx), event, window, cx)
+          }),
+        )))
         .child(Self::control(
-          Self::button("results", self.results_label(cx), cx).on_click(cx.listener(
-            |this, event: &ClickEvent, window, cx| this.show_header_menu(this.results_menu(cx), event, window, cx),
-          )),
+          switch("hide-black", "hide black", hide_black)
+            .on_click(cx.listener(|this, _, _, cx| this.toggle_hide_black(cx))),
         ))
-        .child(Self::control(Self::button("add", "Add…", cx).on_click(cx.listener(
-          |this, event: &ClickEvent, window, cx| {
-            let menu = NativeMenu::new()
-              .menu("Folder…", Box::new(AddFolder))
-              .menu("Lightroom Catalog…", Box::new(AddCatalog));
-            this.show_header_menu(menu, event, window, cx);
-          },
-        )))),
+        .child(Self::control(
+          switch("hide-dupes", "hide dupes", hide_duplicates)
+            .on_click(cx.listener(|this, _, _, cx| this.toggle_hide_duplicates(cx))),
+        )),
       (View::Selects, Some(input)) => header
         .capture_key_down(cx.listener(|this, event: &KeyDownEvent, window, cx| {
           if event.keystroke.key == "escape" {
             this.naming = None;
-            window.focus(&this.grid, cx);
+            window.focus(&this.photos_focus, cx);
             cx.notify();
           }
         }))
-        .child(Self::control(Input::new(input)).w(px(260.0)))
         .child(
-          div()
-            .text_xs()
-            .text_color(cx.theme().muted_foreground)
-            .child("Return saves and empties Selects"),
-        ),
+          Self::control(Input::new(input).xsmall().appearance(false))
+            .w(px(260.0))
+            .h(px(24.0))
+            .flex()
+            .items_center()
+            .border_1()
+            .border_color(rgb(BLUE)),
+        )
+        .child(key("Return", "saves and empties selects").text_color(rgb(DIM)))
+        .child(key("Esc", "cancels").text_color(rgb(DIM))),
       (View::Selects, None) => {
         let collections = &self.library.read(cx).collections;
         let some = !collections.selects.is_empty();
         let galleries = !collections.galleries.is_empty();
         header
-          .child(title("Selects".into()))
+          .child(title("selects".into(), collections.selects.len()))
           .when(some && galleries, |header| {
-            header.child(Self::control(Self::button("add-to", "Add to gallery…", cx).on_click(
+            header.child(Self::control(button("add-to", "add to gallery…").on_click(
               cx.listener(|this, event: &ClickEvent, window, cx| {
                 this.show_galleries_menu(event.position(), window, cx)
               }),
@@ -905,7 +905,7 @@ impl SearchWindow {
           })
           .when(some, |header| {
             header.child(Self::control(
-              Self::button("save", "Save as gallery…", cx)
+              button("save", "save as gallery…")
                 .on_click(cx.listener(|this, _, window, cx| this.name_gallery(window, cx))),
             ))
           })
@@ -913,19 +913,18 @@ impl SearchWindow {
       (View::Gallery(index), _) => {
         let gallery = self.library.read(cx).collections.galleries.get(index);
         header
-          .child(title(gallery.map(|gallery| gallery.name.clone()).unwrap_or_default()))
+          .children(gallery.map(|gallery| title(gallery.name.clone(), gallery.photos.len())))
           .when(gallery.is_some_and(|gallery| !gallery.photos.is_empty()), |header| {
             header
-              .child(Self::control(Self::button("like", "More like this", cx).on_click(
-                cx.listener(move |this, _, window, cx| {
+              .child(Self::control(button("like", "more like this").on_click(cx.listener(
+                move |this, _, window, cx| {
                   let gallery = this.library.read(cx).collections.galleries.get(index).cloned();
                   this.search_like(gallery, window, cx);
-                  window.focus(&this.grid, cx);
-                }),
-              )))
+                  window.focus(&this.photos_focus, cx);
+                },
+              ))))
               .child(Self::control(
-                Self::button("export", "Export…", cx)
-                  .on_click(cx.listener(move |this, _, _, cx| this.export_gallery(index, cx))),
+                button("export", "export…").on_click(cx.listener(move |this, _, _, cx| this.export_gallery(index, cx))),
               ))
           })
       }
@@ -941,120 +940,9 @@ impl SearchWindow {
       // Nothing asked for, or not answered yet.
       View::Search if library.query.is_empty() || library.results_query != library.query => "",
       View::Search => "No results here.",
-      View::Selects => "Press B on a photo, click its circle, or drag it to Selects to pick it. Picks collect here.",
+      View::Selects => "Press B on a photo, click its box, or drag it to selects to pick it. Picks collect here.",
       View::Gallery(_) => "Drag photos to the gallery's name to add them.",
     }
-  }
-
-  fn rows(&mut self, rows: Range<usize>, cx: &mut Context<Self>) -> Vec<Div> {
-    let height = self.laid_out.1;
-    let photos: Vec<String> = self.photos(cx).into_iter().cloned().collect();
-    let rows: Vec<Range<usize>> = self.layout.rows.get(rows).unwrap_or_default().to_vec();
-    rows
-      .into_iter()
-      .map(|row| {
-        div()
-          .h(px(Self::row_space(height)))
-          .flex()
-          .items_start()
-          .gap(px(GAP))
-          .px(px(GAP))
-          .children(row.filter_map(|index| Some(self.tile(index, photos.get(index)?.clone(), height, cx))))
-      })
-      .collect()
-  }
-
-  fn tile(&self, index: usize, photo: String, height: f32, cx: &mut Context<Self>) -> impl IntoElement + use<> {
-    let image = self.library.update(cx, |library, cx| library.tile_image(&photo, cx));
-    let picked = self.library.read(cx).collections.is_select(&photo);
-    let circle = div()
-      .id(("pick", index))
-      .absolute()
-      .top_1()
-      .right_1()
-      .size_6()
-      .rounded_full()
-      .flex()
-      .items_center()
-      .justify_center()
-      .text_sm()
-      .text_color(rgb(0xffffff))
-      .border_1()
-      .border_color(rgb(0xffffff))
-      .map(|circle| {
-        if picked {
-          circle.bg(rgb(BLUE)).child("✓")
-        } else {
-          circle
-            .bg(rgba(0x00000080))
-            .invisible()
-            .group_hover("tile", |circle| circle.visible())
-        }
-      })
-      // Its click isn't also a click on the photo.
-      .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-      .on_click(cx.listener({
-        let photo = photo.clone();
-        move |this, _, window, cx| {
-          // The keyboard carries on from here.
-          this.selected = index;
-          window.focus(&this.grid, cx);
-          this.toggle_select(&photo, window, cx);
-        }
-      }));
-    let path = PathBuf::from(&photo);
-    div()
-      .id(("photo", index))
-      .group("tile")
-      .flex_none()
-      .w(px(self.layout.width(index)))
-      .p(px(EDGE))
-      .rounded_md()
-      .when(index == self.selected, |tile| tile.bg(rgb(BLUE)))
-      .child(
-        div()
-          .relative()
-          .w_full()
-          .h(px(height))
-          .overflow_hidden()
-          .rounded_sm()
-          .bg(cx.theme().muted)
-          .when_some(image, |frame, image| {
-            frame.child(
-              img(image)
-                .absolute()
-                .inset_0()
-                .size_full()
-                .object_fit(ObjectFit::Contain),
-            )
-          })
-          .child(circle),
-      )
-      .child(div().h(px(LABEL)).pt_1().text_xs().truncate().child(file_name(&path)))
-      .on_click(cx.listener(move |this, event: &ClickEvent, window, cx| {
-        this.select(index, cx);
-        if event.click_count() == 2 {
-          this.open_viewer(window, cx);
-        } else {
-          window.focus(&this.grid, cx);
-        }
-      }))
-      .on_mouse_down(
-        MouseButton::Right,
-        cx.listener(move |this, event: &MouseDownEvent, window, cx| {
-          this.select(index, cx);
-          window.focus(&this.grid, cx);
-          this.show_menu(event.position, window, cx);
-        }),
-      )
-      .on_drag(path, |path, _, _, cx| {
-        let name = file_name(path);
-        cx.new(|_| DragLabel(name))
-      })
-      // Past the window's edge, macOS takes over, and other apps can take the file.
-      .external_drag_payload(|path: &PathBuf, _, _| {
-        Some(ExternalDragPayload::Files(FileDragPaths::new([(path.clone(), false)])))
-      })
   }
 
   /// The selected photo, over the whole window.
@@ -1076,8 +964,20 @@ impl SearchWindow {
       }
       full.or_else(|| library.tile_image(&photo, cx))
     });
-    let picked = self.library.read(cx).collections.is_select(&photo);
-    let place = format!("{} of {count}", self.selected + 1);
+
+    let library = self.library.read(cx);
+    let picked = library.collections.is_select(&photo);
+    let group = &self.grid.group;
+    // Among the selected ones, if there are several.
+    let (position, count) = if group.len() > 1 {
+      let before = photos_before(&self.photos(cx), self.selected, group);
+      (before + 1, group.len())
+    } else {
+      (self.selected + 1, count)
+    };
+    let size = library.size(&photo).map(|(width, height)| format!("{width}×{height}"));
+    let score = self.score(&photo, cx);
+    let path = library.short_path(&photo).to_string();
     let viewer = div()
       .id("viewer")
       .track_focus(&self.viewer)
@@ -1086,7 +986,6 @@ impl SearchWindow {
       .flex()
       .flex_col()
       .bg(rgb(0x000000))
-      .text_color(rgb(0xdddddd))
       // Nothing behind it is clicked or scrolled.
       .occlude()
       .on_click(cx.listener(|this, event: &ClickEvent, window, cx| {
@@ -1098,35 +997,82 @@ impl SearchWindow {
         MouseButton::Right,
         cx.listener(|this, event: &MouseDownEvent, window, cx| this.show_menu(event.position, window, cx)),
       )
-      .child(Self::moves_window(div().id("viewer-top").flex_none().h(px(TOP)), cx))
-      .child(div().relative().flex_1().min_h_0().when_some(image, |frame, image| {
-        frame.child(
-          img(image)
-            .absolute()
-            .inset_0()
-            .size_full()
-            .object_fit(ObjectFit::Contain),
-        )
-      }))
-      .child(
+      .child(Self::moves_window(
         div()
+          .id("viewer-top")
+          .flex_none()
+          .h(px(TOP))
           .flex()
-          .justify_between()
-          .gap_4()
-          .px_3()
-          .py_2()
-          .text_xs()
-          .child(div().min_w_0().truncate().child(file_name(&PathBuf::from(&photo))))
+          .items_center()
+          .gap(px(8.0))
+          // Beside the window's buttons.
+          .pl(px(84.0))
+          .pr(px(12.0))
+          .border_b_1()
+          .border_color(rgb(LINE))
+          .child(div().min_w_0().truncate().child(file_name(&photo)))
+          .children(size.map(|size| div().flex_none().text_color(rgb(DIM)).child(size)))
+          .child(div().flex_1())
+          .children(score.map(|score| div().flex_none().pr(px(12.0)).text_color(rgb(DIM)).child(score)))
+          .child(div().flex_none().child(position.to_string()))
           .child(
             div()
               .flex_none()
-              .child(if picked { "✓ In Selects" } else { "B adds to Selects" }),
+              .ml(px(-8.0))
+              .text_color(rgb(DIM))
+              .child(format!("/{count}")),
+          ),
+        cx,
+      ))
+      .child(
+        div()
+          .flex_1()
+          .min_h_0()
+          .p(px(12.0))
+          .child(div().relative().size_full().when_some(image, |frame, image| {
+            frame.child(
+              img(image)
+                .absolute()
+                .inset_0()
+                .size_full()
+                .object_fit(ObjectFit::Contain),
+            )
+          })),
+      )
+      .child(
+        div()
+          .flex_none()
+          .h(px(30.0))
+          .flex()
+          .items_center()
+          .gap(px(14.0))
+          .px(px(12.0))
+          .border_t_1()
+          .border_color(rgb(LINE))
+          .bg(rgb(PANEL))
+          .text_color(rgb(DIM))
+          .child(div().flex_1().min_w_0().truncate().child(path))
+          .child(
+            div()
+              .id("in-selects")
+              .flex_none()
+              .flex()
+              .items_center()
+              .gap(px(7.0))
+              .text_color(rgb(INK))
+              .child(check(picked))
+              .child("in selects")
+              .on_click(cx.listener(|this, _, window, cx| {
+                cx.stop_propagation();
+                this.pick(&this.targets(cx), window, cx);
+              })),
           )
+          .child(key("B", "select"))
           .child(
             div()
               .flex_none()
               .flex()
-              .gap_4()
+              .gap(px(4.0))
               .child(
                 turn_button("turn-left", "↺").on_click(cx.listener(|this, _, window, cx| {
                   cx.stop_propagation();
@@ -1138,43 +1084,200 @@ impl SearchWindow {
                   cx.stop_propagation();
                   this.turn(1, window, cx);
                 })),
-              )
-              .child(place),
-          ),
+              ),
+          )
+          .child(key("⌘[ ⌘]", "turn"))
+          .child(key("← →", "next"))
+          .child(key("Esc", "back")),
       );
     Some(Self::photo_actions(viewer, cx))
   }
+
+  fn score(&self, photo: &str, cx: &App) -> Option<String> {
+    let score = self
+      .library
+      .read(cx)
+      .score(photo)
+      .filter(|_| self.view == View::Search)?;
+    Some(format!("score {score:.3}"))
+  }
+
+  fn toggle_hide_black(&mut self, cx: &mut Context<Self>) {
+    self.change_search(cx, |settings| settings.hide_black = !settings.hide_black);
+  }
+
+  fn toggle_hide_duplicates(&mut self, cx: &mut Context<Self>) {
+    self.change_search(cx, |settings| settings.hide_duplicates = !settings.hide_duplicates);
+  }
+
+  fn extend(&mut self, to: Option<usize>, cx: &mut Context<Self>) {
+    if let Some(index) = to
+      && !self.viewing
+    {
+      self.select_to(index, false, cx);
+      self.grid.reveal = true;
+    }
+  }
+
+  /// Sets the photos' size from where the pointer is on the control.
+  fn slide(&mut self, x: Pixels, cx: &mut Context<Self>) {
+    let part = f32::from(x - self.slider.get().origin.x) / SLIDER;
+    let (least, most) = (*ROW_HEIGHTS.start(), *ROW_HEIGHTS.end());
+    self.stop_pinching();
+    self.library.update(cx, |library, cx| {
+      library.set_row_height(least + (most - least) * part.clamp(0.0, 1.0), cx)
+    });
+  }
+
+  fn slider(&self, cx: &mut Context<Self>) -> impl IntoElement + use<> {
+    let (least, most) = (*ROW_HEIGHTS.start(), *ROW_HEIGHTS.end());
+    let part = (self.library.read(cx).settings().row_height - least) / (most - least);
+    let place = self.slider.clone();
+    div()
+      .id("size")
+      .relative()
+      .flex_none()
+      .w(px(SLIDER))
+      .h(px(20.0))
+      .child(
+        canvas(move |bounds, _, _| place.set(bounds), |_, _, _, _| {})
+          .absolute()
+          .size_full(),
+      )
+      .child(div().absolute().top(px(10.0)).w_full().h(px(1.0)).bg(rgb(EDGE)))
+      .child(
+        div()
+          .absolute()
+          .top(px(5.0))
+          .left(px((SLIDER - 5.0) * part))
+          .w(px(5.0))
+          .h(px(11.0))
+          .bg(rgb(if self.sliding { BLUE } else { INK })),
+      )
+      .on_mouse_down(
+        MouseButton::Left,
+        cx.listener(|this, event: &MouseDownEvent, _, cx| {
+          this.sliding = true;
+          this.slide(event.position.x, cx);
+        }),
+      )
+  }
+
+  /// Follows drags that go on outside of what they began in: the marquee's, and the size control's.
+  fn drags(&self, cx: &mut Context<Self>) -> impl IntoElement + use<> {
+    let this = cx.entity();
+    canvas(
+      |_, _, _| (),
+      move |_, _, window, _| {
+        let moved = this.clone();
+        window.on_mouse_event(move |event: &MouseMoveEvent, phase, _, cx| {
+          if phase == DispatchPhase::Capture {
+            moved.update(cx, |this, cx| {
+              if this.sliding && event.pressed_button == Some(MouseButton::Left) {
+                this.slide(event.position.x, cx);
+              }
+              this.drag_marquee(event, cx);
+            });
+          }
+        });
+        window.on_mouse_event(move |event: &MouseUpEvent, phase, _, cx| {
+          if phase == DispatchPhase::Capture && event.button == MouseButton::Left {
+            this.update(cx, |this, cx| {
+              if std::mem::take(&mut this.sliding) {
+                this.library.update(cx, |library, _| library.save_settings());
+                cx.notify();
+              }
+              this.end_marquee(cx);
+            });
+          }
+        });
+      },
+    )
+    .absolute()
+  }
+
+  /// The line at the bottom: the selection, what's going on, and the main keys.
+  fn status(&self, cx: &mut Context<Self>) -> impl IntoElement + use<> {
+    let library = self.library.read(cx);
+    let count = self.photos(cx).len();
+    let photo = self.selected_photo(cx);
+    let position = photo.is_some().then(|| match self.grid.group.len() {
+      0 | 1 => format!("{}/{count}", self.selected + 1),
+      group => format!("{group} selected"),
+    });
+    let several = self.grid.group.len() > 1;
+    let path = photo.as_ref().map(|photo| library.short_path(photo).to_string());
+    let score = photo.as_ref().and_then(|photo| self.score(photo, cx));
+    let status = library.engine_status.as_ref().unwrap_or(&library.index_status).clone();
+    let busy = library.is_busy();
+    let exporting = Some(library.export_status.clone()).filter(|status| !status.is_empty());
+    div()
+      .flex_none()
+      .h(px(26.0))
+      .flex()
+      .items_center()
+      .gap(px(16.0))
+      .px(px(12.0))
+      .border_t_1()
+      .border_color(rgb(LINE))
+      .bg(rgb(PANEL))
+      .text_color(rgb(DIM))
+      .children(position.map(|position| {
+        div()
+          .flex_none()
+          .text_color(rgb(if several { BLUE } else { INK }))
+          .child(position)
+      }))
+      .children(path.map(|path| div().min_w_0().truncate().child(path)))
+      .children(score.map(|score| div().flex_none().child(score)))
+      .children(exporting.map(|status| div().min_w_0().truncate().text_color(rgb(AMBER)).child(status)))
+      .child(
+        div()
+          .min_w_0()
+          .truncate()
+          .when(busy, |status| status.text_color(rgb(AMBER)))
+          .child(status),
+      )
+      .child(div().flex_1())
+      .child(key("⌘F", "search"))
+      .child(key("B", "select"))
+      .child(key("Space", "view"))
+      .child(self.slider(cx))
+  }
+}
+
+/// How many of the group's photos come before this one.
+fn photos_before(photos: &[&String], index: usize, group: &HashSet<String>) -> usize {
+  photos
+    .iter()
+    .take(index)
+    .filter(|photo| group.contains(**photo))
+    .count()
+}
+
+fn some(count: usize, name: &str) -> String {
+  match count {
+    1 => format!("1 {name}"),
+    count => format!("{count} {name}s"),
+  }
+}
+
+/// A button that's on or off.
+fn switch(id: &'static str, label: &'static str, on: bool) -> Stateful<Div> {
+  button(id, label).flex_row_reverse().child(check(on))
 }
 
 fn turn_button(id: &'static str, label: &'static str) -> Stateful<Div> {
-  div()
-    .id(id)
-    .px_1()
-    .text_sm()
-    .hover(|button| button.text_color(rgb(0xffffff)))
-    .child(label)
+  button(id, label)
+    .w(px(24.0))
+    .h(px(20.0))
+    .px_0()
+    .justify_center()
+    .text_color(rgb(INK))
 }
 
-fn file_name(path: &std::path::Path) -> String {
-  path
-    .file_name()
-    .map(|name| name.to_string_lossy().into_owned())
-    .unwrap_or_default()
-}
-
-/// What follows the pointer while a photo is dragged inside the window.
-struct DragLabel(String);
-
-impl Render for DragLabel {
-  fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-    div()
-      .px_2()
-      .py_1()
-      .rounded_md()
-      .bg(cx.theme().secondary)
-      .text_xs()
-      .child(self.0.clone())
-  }
+fn file_name(path: &str) -> String {
+  path.rsplit('/').next().unwrap_or(path).to_string()
 }
 
 impl Render for SearchWindow {
@@ -1182,50 +1285,13 @@ impl Render for SearchWindow {
     self.library.update(cx, |library, _| library.begin_frame());
     self.lay_out(window, cx);
 
-    let library = self.library.read(cx);
-    let status = library
-      .engine_status
-      .clone()
-      .unwrap_or_else(|| library.index_status.clone());
-    // First, because the line is cut off at the end.
-    let exporting = match library.export_status.as_str() {
-      "" => String::new(),
-      status => format!("{status}   "),
-    };
-    let some = |count: usize, name: &str| match count {
-      1 => format!("1 {name}"),
-      count => format!("{count} {name}s"),
-    };
-    let catalogs = library.folders.iter().filter(|path| is_catalog(path)).count();
-    let mut folders = some(library.folders.len() - catalogs, "folder");
-    if catalogs > 0 {
-      folders += &format!(", {}", some(catalogs, "catalog"));
-    }
-    let grid = div().id("grid").track_focus(&self.grid).flex_1().min_h_0().child(
-      uniform_list(
-        "photos",
-        self.layout.rows.len(),
-        cx.processor(|this, rows, _, cx| this.rows(rows, cx)),
-      )
-      .track_scroll(&self.scroll)
-      .size_full(),
-    );
-    let empty = self.layout.rows.is_empty().then(|| self.empty_text(cx));
-    let grid = Self::photo_actions(grid, cx).relative().children(empty.map(|text| {
-      div()
-        .absolute()
-        .top_0()
-        .px_3()
-        .text_sm()
-        .text_color(cx.theme().muted_foreground)
-        .child(text)
-    }));
+    let grid = self.grid(window, cx);
     let viewer = if self.viewing { self.viewer(cx) } else { None };
     div()
       .on_action(cx.listener(|this, _: &ToggleSearch, window, cx| {
         this.viewing = false;
         if this.view == View::Search && this.input.focus_handle(cx).is_focused(window) {
-          window.focus(&this.grid, cx);
+          window.focus(&this.photos_focus, cx);
         } else {
           if this.view != View::Search {
             this.show(View::Search, cx);
@@ -1243,20 +1309,18 @@ impl Render for SearchWindow {
       .on_action(cx.listener(|this, &SetResults(count): &SetResults, _, cx| {
         this.change_search(cx, |settings| settings.results = count);
       }))
-      .on_action(cx.listener(|this, _: &ToggleHideBlack, _, cx| {
-        this.change_search(cx, |settings| settings.hide_black = !settings.hide_black);
-      }))
-      .on_action(cx.listener(|this, _: &ToggleHideDuplicates, _, cx| {
-        this.change_search(cx, |settings| settings.hide_duplicates = !settings.hide_duplicates);
-      }))
       .on_action(cx.listener(|this, _: &AddFolder, _, cx| this.add(false, cx)))
       .on_action(cx.listener(|this, _: &AddCatalog, _, cx| this.add(true, cx)))
-      .on_action(cx.listener(|this, _: &FocusGrid, window, cx| window.focus(&this.grid, cx)))
+      .on_action(cx.listener(|this, _: &FocusGrid, window, cx| window.focus(&this.photos_focus, cx)))
       .relative()
       .size_full()
       .flex()
-      .bg(cx.theme().background)
-      .text_color(cx.theme().foreground)
+      .bg(rgb(BACK))
+      .text_color(rgb(INK))
+      .font_family(style::FONT)
+      .text_size(TEXT)
+      .line_height(px(16.0))
+      .child(self.drags(cx))
       .child(self.sidebar(cx))
       .child(
         div()
@@ -1264,35 +1328,9 @@ impl Render for SearchWindow {
           .min_w_0()
           .flex()
           .flex_col()
-          .child(self.header(cx))
+          .child(self.header(window, cx))
           .child(grid)
-          .child(
-            div()
-              .flex_none()
-              .flex()
-              .items_center()
-              .justify_between()
-              .gap_4()
-              .px_3()
-              .py_2()
-              .text_xs()
-              .text_color(cx.theme().muted_foreground)
-              .child(
-                div()
-                  .min_w_0()
-                  .truncate()
-                  .child(format!("{exporting}{folders}. {status}")),
-              )
-              .child(
-                div()
-                  .flex_none()
-                  .flex()
-                  .items_center()
-                  .gap_4()
-                  .child("⌘F search ↔ photos   B select   Space view")
-                  .child(div().w(px(120.0)).child(Slider::new(&self.row_height))),
-              ),
-          ),
+          .child(self.status(cx)),
       )
       .children(viewer)
   }
@@ -1302,6 +1340,7 @@ impl Render for SearchWindow {
 mod tests {
   // GPUI's glob import would otherwise replace the `test` that its own macro expands to.
   use core::prelude::v1::test;
+  use std::ops::Range;
   use std::sync::mpsc;
 
   use super::*;
@@ -1322,7 +1361,7 @@ mod tests {
     library.results = (1..=5).map(|n| format!("/photos/{n}.jpg")).collect();
     let library = cx.new(|_| library);
     let (window, cx) = cx.add_window_view(|window, cx| SearchWindow::new(library, window, cx));
-    window.update_in(cx, |this, window, cx| window.focus(&this.grid, cx));
+    window.update_in(cx, |this, window, cx| window.focus(&this.photos_focus, cx));
     cx.run_until_parked();
     (window, directory, cx)
   }
@@ -1421,7 +1460,7 @@ mod tests {
     });
     cx.simulate_keystrokes("cmd-f right b");
     window.update_in(cx, |this, window, cx| {
-      assert!(this.grid.is_focused(window));
+      assert!(this.photos_focus.is_focused(window));
       assert_eq!(this.library.read(cx).collections.selects, ["/photos/2.jpg"]);
     });
   }
@@ -1429,27 +1468,15 @@ mod tests {
   #[::gpui::test]
   fn clicking_a_circle_picks_the_photo_without_scrolling(cx: &mut ::gpui::TestAppContext) {
     let (window, _directory, cx) = open(cx);
-    window.update(cx, |this, cx| {
-      this.library.update(cx, |library, _| {
-        library.results = (0..400).map(|n| format!("/photos/{n}.jpg")).collect()
-      });
-      cx.notify();
-    });
-    cx.run_until_parked();
-    // Scrolled away from the selected photo, the first.
-    let index = window.update(cx, |this, cx| {
-      this.scroll.scroll_to_item(20, ScrollStrategy::Top);
-      cx.notify();
-      this.layout.rows[20].start
-    });
-    cx.run_until_parked();
-    let offset = |window: &SearchWindow| window.scroll.0.borrow().base_handle.offset();
+    many(&window, cx);
+    let index = scroll_to_row_20(&window, cx);
+    let offset = |window: &SearchWindow| window.grid.scroll.offset();
     let before = window.read_with(cx, |window, _| offset(window));
     assert!(before.y < px(-1000.0));
-    // In the top right corner of the first tile showing. It only appears under the pointer.
+    // In the top right corner of the first photo showing. It only appears under the pointer.
     let circle = window.read_with(cx, |this, _| {
-      let origin = this.scroll.0.borrow().base_handle.bounds().origin;
-      origin + point(px(GAP + this.layout.width(index) - 20.0), px(20.0))
+      let rect = this.grid.layout.rect(index);
+      on_screen(this, rect.left + rect.width - 12.0, rect.top + 12.0)
     });
     cx.simulate_mouse_move(circle, None, Modifiers::default());
     cx.simulate_click(circle, Modifiers::default());
@@ -1464,14 +1491,60 @@ mod tests {
     });
   }
 
-  /// The middle of a line of the sidebar: Search, Selects, the "Folders" heading, and so on, counting from 0.
+  /// The middle of a line of the sidebar: search, selects, the "galleries" heading, and so on, counting from 0.
   fn sidebar_line(line: usize) -> Point<Pixels> {
-    point(px(120.0), px(TOP + 14.0 + 28.0 * line as f32))
+    point(px(120.0), px(TOP + 19.0 + 22.0 * line as f32))
   }
 
-  fn first_photo(window: &Entity<SearchWindow>, cx: &mut ::gpui::VisualTestContext) -> Point<Pixels> {
+  /// Where something in the grid is in the window.
+  fn on_screen(window: &SearchWindow, left: f32, top: f32) -> Point<Pixels> {
+    window.grid.scroll.bounds().origin + window.grid.scroll.offset() + point(px(left), px(top))
+  }
+
+  /// The middle of a photo.
+  fn middle(window: &Entity<SearchWindow>, index: usize, cx: &mut ::gpui::VisualTestContext) -> Point<Pixels> {
     window.read_with(cx, |this, _| {
-      this.scroll.0.borrow().base_handle.bounds().origin + point(px(60.0), px(60.0))
+      let rect = this.grid.layout.rect(index);
+      on_screen(this, rect.left + rect.width / 2.0, rect.top + rect.height / 2.0)
+    })
+  }
+
+  /// Shows 400 photos.
+  fn many(window: &Entity<SearchWindow>, cx: &mut ::gpui::VisualTestContext) {
+    window.update(cx, |this, cx| {
+      this.library.update(cx, |library, _| {
+        library.results = (0..400).map(|n| format!("/photos/{n}.jpg")).collect()
+      });
+      cx.notify();
+    });
+    cx.run_until_parked();
+  }
+
+  /// Scrolls row 20 to the top, and returns its first photo.
+  fn scroll_to_row_20(window: &Entity<SearchWindow>, cx: &mut ::gpui::VisualTestContext) -> usize {
+    let first = window.update(cx, |this, cx| {
+      let first = this.grid.layout.rows[20].start;
+      let top = this.grid.layout.rect(first).top - crate::layout::TOP;
+      this.grid.scroll.set_offset(point(px(0.0), px(-top)));
+      cx.notify();
+      first
+    });
+    cx.run_until_parked();
+    first
+  }
+
+  /// The photos in the top row showing.
+  fn top_row(window: &Entity<SearchWindow>, cx: &mut ::gpui::VisualTestContext) -> Range<usize> {
+    window.read_with(cx, |this, _| {
+      let top = -f32::from(this.grid.scroll.offset().y) + crate::layout::TOP + 1.0;
+      this.grid.layout.between(top, top)
+    })
+  }
+
+  fn selected(window: &Entity<SearchWindow>, cx: &mut ::gpui::VisualTestContext) -> Vec<String> {
+    window.read_with(cx, |this, cx| {
+      let name = |photo: &String| file_name(photo).replace(".jpg", "");
+      this.targets(cx).iter().map(name).collect()
     })
   }
 
@@ -1519,7 +1592,7 @@ mod tests {
   #[::gpui::test]
   fn dragging_a_photo_adds_it_to_selects_and_galleries(cx: &mut ::gpui::TestAppContext) {
     let (window, _directory, cx) = open(cx);
-    let photo = first_photo(&window, cx);
+    let photo = middle(&window, 0, cx);
     let selects = sidebar_line(1);
     // Twice, because dropping a photo that's there already shouldn't take it out.
     drag(photo, selects, cx);
@@ -1533,6 +1606,11 @@ mod tests {
       });
       this.select(1, cx);
       this.library.update(cx, |library, _| library.results.rotate_left(1));
+    });
+    cx.run_until_parked();
+    window.update(cx, |this, cx| {
+      this.grid.finish_moving();
+      cx.notify();
     });
     cx.run_until_parked();
     // The gallery is the last line; the exact place depends on the headings, so try down the sidebar.
@@ -1575,21 +1653,8 @@ mod tests {
   #[::gpui::test]
   fn resizing_photos_keeps_the_top_row_in_place(cx: &mut ::gpui::TestAppContext) {
     let (window, _directory, cx) = open(cx);
-    window.update(cx, |this, cx| {
-      this.library.update(cx, |library, _| {
-        library.results = (0..400).map(|n| format!("/photos/{n}.jpg")).collect()
-      });
-      cx.notify();
-    });
-    cx.run_until_parked();
-    window.update(cx, |this, cx| {
-      this.scroll.scroll_to_item(20, ScrollStrategy::Top);
-      cx.notify();
-    });
-    cx.run_until_parked();
-    window.update(cx, |_, cx| cx.notify());
-    cx.run_until_parked();
-    let top = window.read_with(cx, |this, _| this.layout.rows[20].start);
+    many(&window, cx);
+    let top = scroll_to_row_20(&window, cx);
     for height in [155.0, 200.0, 300.0, 240.0, 90.0, 150.0] {
       window.update(cx, |this, cx| {
         this
@@ -1597,15 +1662,8 @@ mod tests {
           .update(cx, |library, cx| library.set_row_height(height, cx))
       });
       cx.run_until_parked();
-      window.read_with(cx, |this, _| {
-        let scrolled = -f32::from(this.scroll.0.borrow().base_handle.offset().y);
-        let row = ((scrolled + 1.0) / SearchWindow::row_space(height)) as usize;
-        assert!(
-          this.layout.rows[row].contains(&top),
-          "at {height}, {top} isn't in {:?}",
-          this.layout.rows[row]
-        );
-      });
+      let row = top_row(&window, cx);
+      assert!(row.contains(&top), "at {height}, {top} isn't in {row:?}");
     }
   }
 
@@ -1626,7 +1684,11 @@ mod tests {
       });
       cx.run_until_parked();
       window.update_in(cx, |this, window, cx| {
-        (this.selected_photo(cx), this.viewing, this.grid.is_focused(window))
+        (
+          this.selected_photo(cx),
+          this.viewing,
+          this.photos_focus.is_focused(window),
+        )
       })
     };
     let again = find(&["/photos/9.jpg", "/photos/1.jpg", "/photos/2.jpg"], "");
@@ -1640,34 +1702,17 @@ mod tests {
   #[::gpui::test]
   fn photos_stay_in_place_when_their_shapes_are_read(cx: &mut ::gpui::TestAppContext) {
     let (window, _directory, cx) = open(cx);
-    window.update(cx, |this, cx| {
-      this.library.update(cx, |library, _| {
-        library.results = (0..400).map(|n| format!("/photos/{n}.jpg")).collect()
-      });
-      cx.notify();
-    });
-    cx.run_until_parked();
-    window.update(cx, |this, cx| {
-      this.scroll.scroll_to_item(20, ScrollStrategy::Top);
-      cx.notify();
-    });
-    cx.run_until_parked();
-    window.update(cx, |_, cx| cx.notify());
-    cx.run_until_parked();
-    let top = window.read_with(cx, |this, _| this.layout.rows[20].start);
+    many(&window, cx);
+    let top = scroll_to_row_20(&window, cx);
     window.update(cx, |this, cx| {
       this.library.update(cx, |library, cx| {
-        let portraits = (0..400).map(|n| (format!("/photos/{n}.jpg"), 0.7)).collect();
-        library.apply(crate::library::Update::Aspects(portraits), cx);
+        let portraits = (0..400).map(|n| (format!("/photos/{n}.jpg"), (7, 10))).collect();
+        library.apply(crate::library::Update::Sizes(portraits), cx);
       });
     });
     cx.run_until_parked();
-    window.read_with(cx, |this, cx| {
-      let height = this.library.read(cx).settings().row_height;
-      let scrolled = -f32::from(this.scroll.0.borrow().base_handle.offset().y);
-      let row = ((scrolled + 1.0) / SearchWindow::row_space(height)) as usize;
-      assert!(row < 20 && this.layout.rows[row].contains(&top));
-    });
+    let row = top_row(&window, cx);
+    assert!(row.contains(&top) && window.read_with(cx, |this, _| this.grid.layout.row_of(top)) < 20);
   }
 
   #[::gpui::test]
@@ -1680,11 +1725,11 @@ mod tests {
     });
     cx.simulate_keystrokes("escape");
     window.update_in(cx, |this, window, cx| {
-      assert!(this.naming.is_none() && this.grid.is_focused(window));
+      assert!(this.naming.is_none() && this.photos_focus.is_focused(window));
       this.library.update(cx, |library, cx| {
         library.edit_collections(cx, |collections| {
           collections.save_selects("Taxis");
-          collections.toggle_select("/photos/2.jpg");
+          collections.toggle_selects(&["/photos/2.jpg".into()]);
         });
       });
       this.name_gallery(window, cx);
@@ -1694,7 +1739,7 @@ mod tests {
     cx.run_until_parked();
     window.update_in(cx, |this, window, cx| {
       assert!(this.library.read(cx).collections.galleries.is_empty());
-      assert!(this.grid.is_focused(window));
+      assert!(this.photos_focus.is_focused(window));
     });
   }
 
@@ -1786,12 +1831,182 @@ mod tests {
   fn the_menu_sets_how_searches_work(cx: &mut ::gpui::TestAppContext) {
     let (window, directory, cx) = open(cx);
     cx.dispatch_action(SetResults(250));
-    cx.dispatch_action(ToggleHideDuplicates);
+    window.update(cx, |this, cx| this.toggle_hide_duplicates(cx));
     let saved: Settings = crate::store::load(&directory.path().join("settings.json")).unwrap();
     assert_eq!(
       (saved.results, saved.hide_black, saved.hide_duplicates),
       (250, false, true)
     );
-    window.read_with(cx, |this, cx| assert_eq!(this.results_label(cx), "Best 250, filtered"));
+  }
+
+  fn command() -> Modifiers {
+    Modifiers::command()
+  }
+
+  #[::gpui::test]
+  fn clicks_with_shift_and_command_select_several(cx: &mut ::gpui::TestAppContext) {
+    let (window, _directory, cx) = open(cx);
+    many(&window, cx);
+    let mut click = |index: usize, modifiers: Modifiers| {
+      let place = middle(&window, index, cx);
+      cx.simulate_click(place, modifiers);
+      cx.run_until_parked();
+      selected(&window, cx)
+    };
+    assert_eq!(click(2, Modifiers::default()), ["2"]);
+    assert_eq!(click(5, Modifiers::shift()), ["2", "3", "4", "5"]);
+    // The range starts from the same photo.
+    assert_eq!(click(1, Modifiers::shift()), ["1", "2"]);
+    assert_eq!(click(7, command()), ["1", "2", "7"]);
+    assert_eq!(click(1, command()), ["2", "7"]);
+    let both = command() | Modifiers::shift();
+    assert_eq!(click(4, both), ["1", "2", "3", "4", "7"]);
+    assert_eq!(click(3, Modifiers::default()), ["3"]);
+    // The last one stays.
+    assert_eq!(click(3, command()), ["3"]);
+  }
+
+  #[::gpui::test]
+  fn dragging_with_shift_selects_what_it_touches(cx: &mut ::gpui::TestAppContext) {
+    let (window, _directory, cx) = open(cx);
+    many(&window, cx);
+    let drag = |from: Point<Pixels>, to: Point<Pixels>, modifiers, cx: &mut ::gpui::VisualTestContext| {
+      cx.simulate_mouse_down(from, MouseButton::Left, modifiers);
+      cx.simulate_mouse_move(to, Some(MouseButton::Left), modifiers);
+      cx.run_until_parked();
+      cx.simulate_mouse_up(to, MouseButton::Left, modifiers);
+      cx.run_until_parked();
+      selected(&window, cx)
+    };
+    let below = window.read_with(cx, |this, _| this.grid.layout.beside(1, 1).unwrap());
+    let (from, to) = (middle(&window, 0, cx), middle(&window, below, cx));
+    let first = drag(from, to, Modifiers::shift(), cx);
+    let expected: Vec<String> = [0, 1, below - 1, below].map(|index| index.to_string()).to_vec();
+    assert_eq!(first, expected);
+    // Nothing was dragged to where photos can be dropped, and B is for all of them.
+    cx.simulate_keystrokes("b");
+    window.read_with(cx, |this, cx| {
+      assert_eq!(this.library.read(cx).collections.selects.len(), 4)
+    });
+    // Without Shift it starts beside the photos, and a click there leaves one selected.
+    let beside = window.read_with(cx, |this, _| on_screen(this, 4.0, 60.0));
+    assert_eq!(drag(beside, from, Modifiers::default(), cx), ["0"]);
+    cx.simulate_keystrokes("cmd-a");
+    assert_eq!(selected(&window, cx).len(), 400);
+    cx.simulate_click(beside, Modifiers::default());
+    assert_eq!(selected(&window, cx).len(), 1);
+  }
+
+  #[::gpui::test]
+  fn keys_extend_the_selection_and_the_viewer_stays_in_it(cx: &mut ::gpui::TestAppContext) {
+    let (window, _directory, cx) = open(cx);
+    cx.simulate_keystrokes("right shift-right shift-right");
+    assert_eq!(selected(&window, cx), ["2", "3", "4"]);
+    cx.simulate_keystrokes("shift-left cmd-c");
+    assert_eq!(
+      cx.read_from_clipboard().and_then(|item| item.text()).as_deref(),
+      Some("/photos/2.jpg\n/photos/3.jpg")
+    );
+    // In the viewer, it's about one photo, and there's nothing past the last selected.
+    cx.simulate_keystrokes("space right right b");
+    window.read_with(cx, |this, cx| {
+      assert_eq!(this.library.read(cx).collections.selects, ["/photos/3.jpg"])
+    });
+    // The rest of the selection is still there, until Escape.
+    cx.simulate_keystrokes("escape b");
+    window.read_with(cx, |this, cx| {
+      assert_eq!(
+        this.library.read(cx).collections.selects,
+        ["/photos/3.jpg", "/photos/2.jpg"]
+      )
+    });
+    cx.simulate_keystrokes("escape");
+    assert_eq!(selected(&window, cx), ["3"]);
+  }
+
+  #[::gpui::test]
+  fn dragging_a_selected_photo_takes_the_others_along(cx: &mut ::gpui::TestAppContext) {
+    let (window, _directory, cx) = open(cx);
+    cx.simulate_keystrokes("shift-right shift-right");
+    let photo = middle(&window, 1, cx);
+    drag(photo, sidebar_line(1), cx);
+    window.read_with(cx, |this, cx| {
+      assert_eq!(
+        this.library.read(cx).collections.selects,
+        ["/photos/1.jpg", "/photos/2.jpg", "/photos/3.jpg"]
+      )
+    });
+    assert_eq!(selected(&window, cx).len(), 3);
+  }
+
+  #[::gpui::test]
+  fn pinching_keeps_the_photo_under_the_pointer(cx: &mut ::gpui::TestAppContext) {
+    let (window, directory, cx) = open(cx);
+    many(&window, cx);
+    let first = scroll_to_row_20(&window, cx);
+    let index = window.read_with(cx, |this, _| this.grid.layout.beside(first, 2).unwrap());
+    let position = middle(&window, index, cx);
+    for (delta, phase) in [
+      (0.0, TouchPhase::Started),
+      (0.1, TouchPhase::Moved),
+      (0.2, TouchPhase::Moved),
+      (-0.4, TouchPhase::Moved),
+      (0.0, TouchPhase::Ended),
+    ] {
+      cx.simulate_event(PinchEvent {
+        position,
+        delta,
+        phase,
+        ..Default::default()
+      });
+      cx.run_until_parked();
+      let y = middle(&window, index, cx).y;
+      assert!(
+        (y - position.y).abs() < px(12.0),
+        "after {delta}: {y:?}, not {:?}",
+        position.y
+      );
+    }
+    let saved: Settings = crate::store::load(&directory.path().join("settings.json")).unwrap();
+    assert!((saved.row_height - 150.0 * 1.1 * 1.2 * 0.6).abs() < 0.1);
+  }
+
+  #[::gpui::test]
+  fn the_size_control_follows_the_pointer_outside_it(cx: &mut ::gpui::TestAppContext) {
+    let (window, _directory, cx) = open(cx);
+    let from = window.read_with(cx, |this, _| this.slider.get().center());
+    cx.simulate_mouse_down(from, MouseButton::Left, Modifiers::default());
+    let height =
+      |cx: &mut ::gpui::VisualTestContext| window.read_with(cx, |this, cx| this.library.read(cx).settings().row_height);
+    assert_eq!(height(cx), 200.0);
+    let to = from - point(px(300.0), px(200.0));
+    cx.simulate_mouse_move(to, Some(MouseButton::Left), Modifiers::default());
+    assert_eq!(height(cx), 80.0);
+    cx.simulate_mouse_up(to, MouseButton::Left, Modifiers::default());
+    cx.simulate_mouse_move(from, None, Modifiers::default());
+    assert_eq!(height(cx), 80.0);
+  }
+
+  #[::gpui::test]
+  fn photos_move_to_their_new_places_and_new_ones_appear(cx: &mut ::gpui::TestAppContext) {
+    let (window, _directory, cx) = open(cx);
+    window.update(cx, |this, cx| {
+      this.grid.finish_moving();
+      this.library.update(cx, |library, _| {
+        library.results = [9, 1, 2, 5].map(|n| format!("/photos/{n}.jpg")).to_vec()
+      });
+      cx.notify();
+    });
+    cx.run_until_parked();
+    // All but the new one were there. Animations are off if this Mac reduces motion.
+    if !native::reduces_motion() {
+      window.read_with(cx, |this, _| {
+        assert_eq!(this.grid.moving(), [(0, true), (1, false), (2, false), (3, false)])
+      });
+    }
+    std::thread::sleep(std::time::Duration::from_millis(200));
+    window.update(cx, |_, cx| cx.notify());
+    cx.run_until_parked();
+    window.read_with(cx, |this, _| assert!(this.grid.moving().is_empty()));
   }
 }

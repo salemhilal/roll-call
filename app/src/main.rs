@@ -13,6 +13,7 @@ mod layout;
 mod library;
 mod native;
 mod store;
+mod style;
 mod thumbs;
 mod window;
 

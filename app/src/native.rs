@@ -102,8 +102,14 @@ impl MenuBarItem {
   }
 }
 
-/// Shows the file in Finder.
-pub fn reveal(path: &str) {
-  let url = NSURL::fileURLWithPath(&NSString::from_str(path));
-  NSWorkspace::sharedWorkspace().activateFileViewerSelectingURLs(&NSArray::from_retained_slice(&[url]));
+/// Shows the files in Finder.
+pub fn reveal(paths: &[String]) {
+  let url = |path: &String| NSURL::fileURLWithPath(&NSString::from_str(path));
+  let urls: Vec<_> = paths.iter().map(url).collect();
+  NSWorkspace::sharedWorkspace().activateFileViewerSelectingURLs(&NSArray::from_retained_slice(&urls));
+}
+
+/// Whether the Mac is set to move things on screen less.
+pub fn reduces_motion() -> bool {
+  NSWorkspace::sharedWorkspace().accessibilityDisplayShouldReduceMotion()
 }

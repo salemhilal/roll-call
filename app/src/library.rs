@@ -21,6 +21,7 @@ use crate::indexer::Message;
 use crate::thumbs::{self, Images};
 use crate::{export, store};
 
+const UP_TO_DATE: &str = "index up to date";
 /// The most photos a search can be set to find.
 const MOST_RESULTS: usize = 20_000;
 /// About how many photos a window shows at first. Their shapes are read before showing any results.
@@ -82,8 +83,10 @@ pub enum Update {
   /// For the search with this number.
   Results(u64, Result<Vec<String>, String>),
   Catalog(String, anyhow::Result<Arc<Catalog>>),
-  /// Width over height, for photos measured since the last ones.
-  Aspects(Vec<(String, f32)>),
+  /// How well the photos that this search may show match it.
+  Scores(u64, HashMap<String, f32>),
+  /// Width and height, for photos measured since the last ones.
+  Sizes(Vec<(String, (u32, u32))>),
   Exporting(String),
   Index(Message),
   /// The indexer process ended.
@@ -111,7 +114,8 @@ pub struct Library {
   settings: Settings,
   settings_file: PathBuf,
   pub export_status: String,
-  aspects: HashMap<String, f32>,
+  scores: HashMap<String, f32>,
+  sizes: HashMap<String, (u32, u32)>,
   /// Quarter turns clockwise that photos are shown at. The files stay as they are.
   turns: HashMap<String, u8>,
   turns_file: PathBuf,
@@ -169,7 +173,9 @@ fn search(
   // More, to have enough left once some are hidden.
   let ranked = if filtering { request.limit * 3 } else { request.limit };
   let wanted = |photo: &str| folders::is_wanted(photo, &request.checked, &request.unchecked);
-  let ranked = engine.search(&request.query, &wanted, ranked)?;
+  let scores = engine.search(&request.query, &wanted, ranked)?;
+  let ranked: Vec<String> = scores.iter().map(|(photo, _)| photo.clone()).collect();
+  updates.unbounded_send(Update::Scores(request.number, scores.into_iter().collect()))?;
   let report = |photos: Vec<String>| -> anyhow::Result<()> {
     Ok(updates.unbounded_send(Update::Results(request.number, Ok(photos)))?)
   };
@@ -189,11 +195,11 @@ fn search(
       .collect();
     if filtering {
       let facts = facts.facts(photos, 8)?;
-      let known = photos
-        .iter()
-        .zip(&facts)
-        .filter_map(|(photo, facts)| Some((photo.clone(), facts.as_ref()?.aspect())));
-      updates.unbounded_send(Update::Aspects(known.collect()))?;
+      let known = photos.iter().zip(&facts).filter_map(|(photo, facts)| {
+        let facts = facts.as_ref()?;
+        Some((photo.clone(), (facts.width, facts.height)))
+      });
+      updates.unbounded_send(Update::Sizes(known.collect()))?;
       for (photo, facts) in photos.iter().zip(&facts) {
         picker.add(photo.clone(), facts.as_ref());
       }
@@ -206,7 +212,7 @@ fn search(
         report(picker.photos.clone())?;
       }
     } else {
-      updates.unbounded_send(Update::Aspects(thumbs::aspects(&new)))?;
+      updates.unbounded_send(Update::Sizes(thumbs::sizes(&new)))?;
       if index == 0 {
         report(ranked.clone())?;
       }
@@ -268,7 +274,7 @@ impl Library {
       turns_file,
       queue: VecDeque::new(),
       indexing: None,
-      index_status: String::new(),
+      index_status: UP_TO_DATE.into(),
       engine_status: Some("Getting ready… (the first time, this downloads about 1 GB)".into()),
       query: Query::default(),
       search_number: 0,
@@ -280,7 +286,8 @@ impl Library {
       settings,
       settings_file,
       export_status: String::new(),
-      aspects: HashMap::new(),
+      scores: HashMap::new(),
+      sizes: HashMap::new(),
       measuring: HashSet::new(),
       thumbs: Images::new(THUMB_PIXELS, 600),
       large: Images::new(LARGE_PIXELS, 120),
@@ -324,7 +331,7 @@ impl Library {
 
   /// Without saving it: the slider passes through many heights.
   pub fn set_row_height(&mut self, height: f32, cx: &mut Context<Self>) {
-    self.settings.row_height = height;
+    self.settings.row_height = height.clamp(*ROW_HEIGHTS.start(), *ROW_HEIGHTS.end());
     cx.notify();
   }
 
@@ -358,21 +365,22 @@ impl Library {
     self.turns.get(photo).copied().unwrap_or(0)
   }
 
-  /// Shows the photo turned further, by quarter turns clockwise. Returns the images that are no longer drawn.
-  pub fn turn(&mut self, photo: &str, turns: u8, cx: &mut Context<Self>) -> Vec<Arc<RenderImage>> {
-    match (self.turns(photo) + turns) % 4 {
-      0 => self.turns.remove(photo),
-      turns => self.turns.insert(photo.to_string(), turns),
-    };
+  /// Shows the photos turned further, by quarter turns clockwise. Returns the images that are no longer drawn.
+  pub fn turn(&mut self, photos: &[String], turns: u8, cx: &mut Context<Self>) -> Vec<Arc<RenderImage>> {
+    let mut old = Vec::new();
+    for photo in photos {
+      match (self.turns(photo) + turns) % 4 {
+        0 => self.turns.remove(photo),
+        turns => self.turns.insert(photo.to_string(), turns),
+      };
+      let sizes = [&mut self.thumbs, &mut self.large, &mut self.full];
+      old.extend(sizes.into_iter().filter_map(|images| images.turn(photo, turns)));
+    }
     if let Err(error) = store::save(&self.turns, &self.turns_file) {
       self.index_status = format!("Couldn't save the rotation: {error:#}");
     }
     cx.notify();
-    let sizes = [&mut self.thumbs, &mut self.large, &mut self.full];
-    sizes
-      .into_iter()
-      .filter_map(|images| images.turn(photo, turns))
-      .collect()
+    old
   }
 
   /// The photo at the size the window draws it, once it has been read.
@@ -400,19 +408,44 @@ impl Library {
     }
   }
 
+  /// Width and height as shown, once they've been read.
+  pub fn size(&self, photo: &str) -> Option<(u32, u32)> {
+    let (width, height) = *self.sizes.get(photo)?;
+    Some(if self.turns(photo) % 2 == 1 {
+      (height, width)
+    } else {
+      (width, height)
+    })
+  }
+
   /// Width over height.
   pub fn aspect(&self, photo: &str) -> f32 {
-    let aspect = self.aspects.get(photo).copied().unwrap_or(USUAL_ASPECT);
-    if self.turns(photo) % 2 == 1 {
-      1.0 / aspect
-    } else {
-      aspect
+    match self.size(photo) {
+      Some((width, height)) => width as f32 / height as f32,
+      None if self.turns(photo) % 2 == 1 => 1.0 / USUAL_ASPECT,
+      None => USUAL_ASPECT,
     }
+  }
+
+  /// How well a result matches the search, up to 1.
+  pub fn score(&self, photo: &str) -> Option<f32> {
+    self.scores.get(photo).copied()
+  }
+
+  /// The photo's path without the folder that was added, which is mostly the same for all of them.
+  pub fn short_path<'a>(&self, photo: &'a str) -> &'a str {
+    let shorten = |source: &Source| source.shorten(photo);
+    self.sources.iter().find_map(shorten).unwrap_or(photo)
+  }
+
+  /// Whether something is going on, or has gone wrong, that `status` is about.
+  pub fn is_busy(&self) -> bool {
+    self.engine_status.is_some() || self.indexing.is_some() || self.index_status != UP_TO_DATE
   }
 
   /// Reads the shapes that aren't known yet, in the background.
   pub fn measure(&mut self, photos: &[String]) {
-    let new = |photo: &&String| !self.aspects.contains_key(*photo) && !self.measuring.contains(*photo);
+    let new = |photo: &&String| !self.sizes.contains_key(*photo) && !self.measuring.contains(*photo);
     let new: Vec<String> = photos.iter().filter(new).cloned().collect();
     if new.is_empty() {
       return;
@@ -420,7 +453,7 @@ impl Library {
     self.measuring.extend(new.iter().cloned());
     let updates = self.updates.clone();
     std::thread::spawn(move || {
-      let _ = updates.unbounded_send(Update::Aspects(thumbs::aspects(&new)));
+      let _ = updates.unbounded_send(Update::Sizes(thumbs::sizes(&new)));
     });
   }
 
@@ -465,7 +498,7 @@ impl Library {
         self.search(self.query.clone(), cx);
       }
       Update::Failed(error) => self.engine_status = Some(error),
-      Update::Aspects(aspects) => self.aspects.extend(aspects),
+      Update::Sizes(sizes) => self.sizes.extend(sizes),
       Update::Exporting(status) => self.export_status = status,
       Update::Catalog(path, catalog) => match catalog {
         Ok(catalog) => {
@@ -476,6 +509,11 @@ impl Library {
         }
         Err(error) => self.index_status = format!("{error:#}"),
       },
+      Update::Scores(number, scores) => {
+        if number == self.search_number {
+          self.scores = scores;
+        }
+      }
       Update::Results(number, results) => {
         // An older search may finish after something has changed.
         if number == self.search_number {
@@ -494,16 +532,16 @@ impl Library {
       }
       Update::Index(Message::Progress { scanned, total, .. }) => {
         self.index_status = match total {
-          Some(total) => format!("Indexing: {scanned} of {total}"),
-          None => format!("Indexing: {scanned}"),
+          Some(total) => format!("indexing {scanned}/{total}"),
+          None => format!("indexing {scanned}"),
         };
       }
       Update::Index(Message::Facts { done, total }) => {
-        self.index_status = format!("Checking for black photos and duplicates: {done} of {total}");
+        self.index_status = format!("checking for black photos and duplicates {done}/{total}");
       }
       Update::Index(Message::Warning { message }) => eprintln!("{message}"),
-      Update::Index(Message::Done) => self.index_status = "Up to date".into(),
-      Update::Index(Message::Cancelled) => self.index_status = "Stopped".into(),
+      Update::Index(Message::Done) => self.index_status = UP_TO_DATE.into(),
+      Update::Index(Message::Cancelled) => self.index_status = "indexing stopped".into(),
       Update::IndexerExited => {
         if let Some((folder, mut child)) = self.indexing.take()
           && !child.wait().is_ok_and(|status| status.success())
@@ -591,7 +629,7 @@ impl Library {
     let Some(folder) = self.queue.pop_front() else { return };
     match self.spawn_indexer(&folder) {
       Ok(child) => {
-        self.index_status = "Checking for changes…".into();
+        self.index_status = "checking for changes…".into();
         self.indexing = Some((folder, child));
       }
       Err(error) => self.index_status = format!("Couldn't index {folder}: {error:#}"),

@@ -27,6 +27,14 @@ impl Source {
     }
   }
 
+  /// The photo's path from the folder it was found through, if it's in this.
+  pub fn shorten<'a>(&self, photo: &'a str) -> Option<&'a str> {
+    if !self.contains(photo) {
+      return None;
+    }
+    self.roots().into_iter().find_map(|(_, root)| relative(photo, root))
+  }
+
   /// The folders right under it in the tree that it begins at, and their names. An added folder begins at itself.
   fn roots(&self) -> Vec<(Option<&str>, &str)> {
     match self {

@@ -74,7 +74,7 @@ pub fn run(options: &[&str]) -> Result<()> {
     let results = engine.search(&query(text), &|_| true, 100)?;
     println!("{text:?}: {:?}, {} MB", start.elapsed(), footprint_mb());
     for result in results.iter().take(3) {
-      println!("  {result}");
+      println!("  {:.3} {}", result.1, result.0);
     }
   }
   Ok(())

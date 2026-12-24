@@ -1,6 +1,8 @@
 //! Selects, a quick pile of photos, and the galleries saved from it. Both list files where they are: nothing is
 //! copied or moved.
 
+use std::collections::HashSet;
+
 use serde::{Deserialize, Serialize};
 
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
@@ -20,12 +22,14 @@ impl Collections {
     self.selects.iter().any(|select| select == photo)
   }
 
-  /// Adds the photo to Selects, or takes it out.
-  pub fn toggle_select(&mut self, photo: &str) {
-    if self.is_select(photo) {
-      self.selects.retain(|select| select != photo);
+  /// Adds the photos to Selects or, if they're all there, takes them out.
+  pub fn toggle_selects(&mut self, photos: &[String]) {
+    let selects: HashSet<&String> = self.selects.iter().collect();
+    if photos.iter().all(|photo| selects.contains(photo)) {
+      let photos: HashSet<&String> = photos.iter().collect();
+      self.selects.retain(|select| !photos.contains(select));
     } else {
-      self.selects.push(photo.to_string());
+      self.add(photos, None);
     }
   }
 
@@ -54,22 +58,20 @@ impl Collections {
   /// Moves Selects into a gallery there is.
   pub fn move_selects(&mut self, gallery: usize) {
     if gallery < self.galleries.len() {
-      for photo in std::mem::take(&mut self.selects) {
-        self.add(&photo, Some(gallery));
-      }
+      let selects = std::mem::take(&mut self.selects);
+      self.add(&selects, Some(gallery));
     }
   }
 
-  /// Adds the photo to a gallery, or to Selects without one, unless it's there already.
-  pub fn add(&mut self, photo: &str, gallery: Option<usize>) {
+  /// Adds the photos to a gallery, or to Selects without one, except those there already.
+  pub fn add(&mut self, new: &[String], gallery: Option<usize>) {
     let photos = match gallery {
       Some(index) => self.galleries.get_mut(index).map(|gallery| &mut gallery.photos),
       None => Some(&mut self.selects),
     };
-    if let Some(photos) = photos
-      && !photos.iter().any(|other| other == photo)
-    {
-      photos.push(photo.to_string());
+    if let Some(photos) = photos {
+      let mut there: HashSet<String> = photos.iter().cloned().collect();
+      photos.extend(new.iter().filter(|photo| there.insert(photo.to_string())).cloned());
     }
   }
 }
@@ -82,9 +84,15 @@ mod tests {
   fn toggles_selects_in_the_order_picked() {
     let mut collections = Collections::default();
     for photo in ["b", "a", "c", "a"] {
-      collections.toggle_select(photo);
+      collections.toggle_selects(&[photo.to_string()]);
     }
     assert_eq!(collections.selects, ["b", "c"]);
+    // Together, they're added until all are there.
+    let both = ["c".to_string(), "d".to_string()];
+    collections.toggle_selects(&both);
+    assert_eq!(collections.selects, ["b", "c", "d"]);
+    collections.toggle_selects(&both);
+    assert_eq!(collections.selects, ["b"]);
   }
 
   #[test]
@@ -126,7 +134,7 @@ mod tests {
       ("a", Some(0)),
       ("x", Some(9)),
     ] {
-      collections.add(photo, gallery);
+      collections.add(&[photo.to_string()], gallery);
     }
     assert_eq!(collections.selects, ["a", "b"]);
     assert_eq!(collections.galleries[0].photos, ["a", "c"]);
