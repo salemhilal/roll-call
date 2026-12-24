@@ -28,7 +28,8 @@ impl Default for Options {
 
 pub struct Exported {
   pub folder: PathBuf,
-  pub copied: usize,
+  /// The new files, in the photos' order.
+  pub files: Vec<PathBuf>,
   /// What couldn't be copied, and why.
   pub failed: Vec<String>,
 }
@@ -45,13 +46,13 @@ pub fn export(
   let folder = create(folder).with_context(|| format!("cannot create {}", folder.display()))?;
   let mut exported = Exported {
     folder,
-    copied: 0,
+    files: Vec::new(),
     failed: Vec::new(),
   };
   for (index, (photo, turns)) in photos.iter().enumerate() {
     progress(index);
     match save(Path::new(photo), *turns, &exported.folder, options) {
-      Ok(()) => exported.copied += 1,
+      Ok(file) => exported.files.push(file),
       Err(error) => exported.failed.push(format!("{photo}: {error:#}")),
     }
   }
@@ -72,7 +73,7 @@ fn create(folder: &Path) -> Result<PathBuf> {
   }
 }
 
-fn save(photo: &Path, turns: u8, folder: &Path, options: Options) -> Result<()> {
+fn save(photo: &Path, turns: u8, folder: &Path, options: Options) -> Result<PathBuf> {
   let mut name = PathBuf::from(photo.file_name().context("not a file")?);
   if options.jpeg {
     name.set_extension("jpg");
@@ -84,7 +85,11 @@ fn save(photo: &Path, turns: u8, folder: &Path, options: Options) -> Result<()> 
   } else {
     std::fs::copy(photo, &partial).map(|_| ()).map_err(Into::into)
   };
-  let saved = saved.and_then(|()| Ok(std::fs::rename(&partial, free(&folder.join(name))?)?));
+  let saved = saved.and_then(|()| {
+    let file = free(&folder.join(name))?;
+    std::fs::rename(&partial, &file)?;
+    Ok(file)
+  });
   if saved.is_err() {
     let _ = std::fs::remove_file(&partial);
   }
@@ -135,7 +140,7 @@ mod tests {
     };
     let exported = export(&photos, &path("Trip"), originals, |done| steps.push(done)).unwrap();
     assert_eq!(exported.folder, path("Trip 2"));
-    assert_eq!((exported.copied, exported.failed.len()), (2, 1));
+    assert_eq!((exported.files.len(), exported.failed.len()), (2, 1));
     assert!(exported.failed[0].contains("gone.jpg"));
     assert_eq!(steps, [0, 1, 2]);
     assert_eq!(std::fs::read_dir(path("Trip 2")).unwrap().count(), 2);
@@ -185,7 +190,7 @@ mod tests {
       longest: Some(300),
     };
     let exported = export(&photos, &path("Trip"), options, |_| ()).unwrap();
-    assert_eq!((exported.copied, exported.failed.len()), (4, 1));
+    assert_eq!((exported.files.len(), exported.failed.len()), (4, 1));
     let size = |name: &str| thumbs::size(&path("Trip").join(name)).unwrap();
     assert_eq!(size("wide.jpg"), (300, 200));
     assert_eq!(size("tall.jpg"), (200, 300));

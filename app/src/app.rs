@@ -8,8 +8,8 @@ use crate::library::Library;
 use crate::native::{MenuBarItem, MenuCommand};
 use crate::style;
 use crate::window::{
-  self, AddCatalog, AddFolder, CloseViewer, CopyPath, FocusGrid, SearchWindow, SelectAll, SelectRight, ShowInFinder,
-  ToggleSearch, ToggleSelect, ToggleViewer, TurnLeft, TurnRight,
+  self, AddCatalog, AddFolder, CloseViewer, Copy, CopyPath, FocusGrid, SearchWindow, SelectAll, SelectRight,
+  ShowInFinder, ToggleSearch, ToggleSelect, ToggleViewer, TurnLeft, TurnRight,
 };
 
 actions!(rclip_mac, [Quit, CloseWindow]);
@@ -106,6 +106,7 @@ pub fn run() {
         MenuItem::action("Close", CloseWindow),
       ]),
       Menu::new("Edit").items([
+        MenuItem::action("Copy", Copy),
         MenuItem::action("Copy Path", CopyPath),
         MenuItem::action("Select All", SelectAll),
         MenuItem::separator(),

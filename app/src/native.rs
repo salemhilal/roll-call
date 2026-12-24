@@ -1,12 +1,18 @@
 //! What GPUI doesn't cover, from AppKit: the menu bar item and showing files in Finder.
 
+use std::path::PathBuf;
+
 use anyhow::{Context, Result};
 use futures::channel::mpsc::UnboundedSender;
 use objc2::rc::Retained;
+use objc2::runtime::ProtocolObject;
 use objc2::runtime::{AnyObject, NSObject};
 use objc2::{DefinedClass, MainThreadMarker, MainThreadOnly, define_class, msg_send, sel};
-use objc2_app_kit::{NSImage, NSMenu, NSMenuItem, NSStatusBar, NSStatusItem, NSVariableStatusItemLength, NSWorkspace};
-use objc2_foundation::{NSArray, NSString, NSURL};
+use objc2_app_kit::{
+  NSImage, NSMenu, NSMenuItem, NSPasteboard, NSPasteboardItem, NSPasteboardWriting, NSStatusBar, NSStatusItem,
+  NSVariableStatusItemLength, NSWorkspace,
+};
+use objc2_foundation::{NSArray, NSData, NSString, NSURL};
 
 /// What the menu bar item asks for.
 #[derive(Clone, Copy, Debug)]
@@ -107,6 +113,41 @@ pub fn reveal(paths: &[String]) {
   let url = |path: &String| NSURL::fileURLWithPath(&NSString::from_str(path));
   let urls: Vec<_> = paths.iter().map(url).collect();
   NSWorkspace::sharedWorkspace().activateFileViewerSelectingURLs(&NSArray::from_retained_slice(&urls));
+}
+
+/// The clipboard. Tests have their own, so that they leave the user's alone.
+pub fn clipboard() -> Retained<NSPasteboard> {
+  if cfg!(test) {
+    NSPasteboard::pasteboardWithName(&NSString::from_str("io.salem.rclip-mac.test"))
+  } else {
+    NSPasteboard::generalPasteboard()
+  }
+}
+
+/// Changes whenever anything is copied, in any app.
+pub fn clipboard_count() -> isize {
+  clipboard().changeCount()
+}
+
+/// Copies JPEG files. For one, `picture` has what's in it, for apps that take pictures but not files.
+pub fn copy_jpegs(files: &[PathBuf], picture: Option<&[u8]>) -> bool {
+  let items: Vec<_> = files
+    .iter()
+    .map(|file| {
+      let item = NSPasteboardItem::new();
+      let url = NSURL::fileURLWithPath(&NSString::from_str(&file.to_string_lossy()));
+      if let Some(url) = url.absoluteString() {
+        item.setString_forType(&url, &NSString::from_str("public.file-url"));
+      }
+      if let Some(picture) = picture {
+        item.setData_forType(&NSData::with_bytes(picture), &NSString::from_str("public.jpeg"));
+      }
+      ProtocolObject::<dyn NSPasteboardWriting>::from_retained(item)
+    })
+    .collect();
+  let clipboard = clipboard();
+  clipboard.clearContents();
+  clipboard.writeObjects(&NSArray::from_retained_slice(&items))
 }
 
 /// Whether the Mac is set to move things on screen less.

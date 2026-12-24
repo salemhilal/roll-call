@@ -18,6 +18,7 @@ use crate::engine::{self, Engine, Query};
 use crate::facts::{FactsDb, Picker};
 use crate::folders::{self, Source};
 use crate::indexer::Message;
+use crate::native;
 use crate::thumbs::{self, Images};
 use crate::{export, store};
 
@@ -90,6 +91,20 @@ pub struct ExportStatus {
   pub folder: Option<String>,
 }
 
+/// Photos made ready for the clipboard.
+pub struct Copied {
+  /// Later ones have higher numbers.
+  number: u64,
+  /// The clipboard's count when they were asked for.
+  clipboard: isize,
+  /// Has the files, until this is dropped.
+  _folder: tempfile::TempDir,
+  files: Vec<PathBuf>,
+  /// What's in the file, if there's only one.
+  picture: Option<Vec<u8>>,
+  failed: Vec<String>,
+}
+
 /// What the search thread and the indexer process report.
 pub enum Update {
   Ready,
@@ -102,6 +117,7 @@ pub enum Update {
   /// Width and height, for photos measured since the last ones.
   Sizes(Vec<(String, (u32, u32))>),
   Exporting(ExportStatus),
+  Copied(Copied),
   Index(Message),
   /// The indexer process ended.
   IndexerExited,
@@ -127,7 +143,11 @@ pub struct Library {
   folders_file: PathBuf,
   settings: Settings,
   settings_file: PathBuf,
+  /// Also about copying.
   pub export_status: Option<ExportStatus>,
+  copies: u64,
+  /// What was copied last, and before that, which an app may still be reading.
+  copied: VecDeque<Copied>,
   scores: HashMap<String, f32>,
   sizes: HashMap<String, (u32, u32)>,
   /// Quarter turns clockwise that photos are shown at. The files stay as they are.
@@ -140,7 +160,7 @@ pub struct Library {
   pub large: Images,
   pub full: Images,
   searches: mpsc::Sender<Request>,
-  updates: UnboundedSender<Update>,
+  pub updates: UnboundedSender<Update>,
 }
 
 /// Keeps the models loaded, and runs the newest search asked for.
@@ -307,6 +327,8 @@ impl Library {
       settings,
       settings_file,
       export_status: None,
+      copies: 0,
+      copied: VecDeque::new(),
       scores: HashMap::new(),
       sizes: HashMap::new(),
       measuring: HashSet::new(),
@@ -487,7 +509,7 @@ impl Library {
 
   /// Copies the gallery's photos to a new folder, in the background.
   pub fn export(&mut self, photos: &[String], folder: PathBuf, cx: &mut Context<Self>) {
-    let photos: Vec<(String, u8)> = photos.iter().map(|photo| (photo.clone(), self.turns(photo))).collect();
+    let photos = self.with_turns(photos);
     let (options, updates) = (self.settings.export, self.updates.clone());
     self.export_status = Some(ExportStatus {
       text: format!("exporting 0/{}", photos.len()),
@@ -511,7 +533,7 @@ impl Library {
           let folder = exported.folder.to_string_lossy().into_owned();
           let name = folder.rsplit('/').next().unwrap_or_default();
           let text = match exported.failed.as_slice() {
-            [] => format!("exported {} → {name}", exported.copied),
+            [] => format!("exported {} → {name}", exported.files.len()),
             failed => format!(
               "couldn't copy {} of {} to {name}, such as {}",
               failed.len(),
@@ -534,6 +556,90 @@ impl Library {
     cx.notify();
   }
 
+  fn with_turns(&self, photos: &[String]) -> Vec<(String, u8)> {
+    photos.iter().map(|photo| (photo.clone(), self.turns(photo))).collect()
+  }
+
+  /// Copies the photos as JPEGs of their full size, turned as they're shown. They're made in the background first.
+  pub fn copy(&mut self, photos: &[String], cx: &mut Context<Self>) {
+    if photos.is_empty() {
+      return;
+    }
+    self.copies += 1;
+    let (number, clipboard) = (self.copies, native::clipboard_count());
+    let (photos, updates) = (self.with_turns(photos), self.updates.clone());
+    let progress = move |done, count| ExportStatus {
+      text: format!("copying {done}/{count}"),
+      ..Default::default()
+    };
+    self.export_status = Some(progress(0, photos.len()));
+    std::thread::spawn(move || {
+      let options = export::Options {
+        jpeg: true,
+        longest: None,
+      };
+      let make = || -> anyhow::Result<Copied> {
+        let folder = tempfile::Builder::new().prefix("rclip-mac-copied-").tempdir()?;
+        let exported = export::export(&photos, &folder.path().join("photos"), options, |done| {
+          let _ = updates.unbounded_send(Update::Exporting(progress(done + 1, photos.len())));
+        })?;
+        let picture = match exported.files.as_slice() {
+          [file] => Some(std::fs::read(file)?),
+          _ => None,
+        };
+        Ok(Copied {
+          number,
+          clipboard,
+          _folder: folder,
+          files: exported.files,
+          picture,
+          failed: exported.failed,
+        })
+      };
+      let _ = updates.unbounded_send(match make() {
+        Ok(copied) => Update::Copied(copied),
+        Err(error) => Update::Exporting(ExportStatus {
+          text: format!("couldn't copy: {error:#}"),
+          ..Default::default()
+        }),
+      });
+    });
+    cx.notify();
+  }
+
+  /// Puts them on the clipboard, unless something newer is there or on its way.
+  fn finish_copy(&mut self, copied: Copied, cx: &mut Context<Self>) {
+    if copied.number != self.copies {
+      return;
+    }
+    if copied.clipboard != native::clipboard_count() {
+      self.export_status = None;
+      return;
+    }
+    let count = copied.files.len();
+    let text = match copied.failed.first() {
+      None => format!("copied {count}"),
+      Some(first) => format!("couldn't copy {}, such as {first}", copied.failed.len()),
+    };
+    let mut status = ExportStatus {
+      text,
+      is_done: copied.failed.is_empty(),
+      folder: None,
+    };
+    // If none could be read, what's on the clipboard stays.
+    if count > 0 && !native::copy_jpegs(&copied.files, copied.picture.as_deref()) {
+      status.text = "couldn't copy: the clipboard didn't take it".into();
+      status.is_done = false;
+    }
+    if count > 0 {
+      self.copied.push_back(copied);
+      if self.copied.len() > 2 {
+        self.copied.pop_front();
+      }
+    }
+    self.apply(Update::Exporting(status), cx);
+  }
+
   pub fn apply(&mut self, update: Update, cx: &mut Context<Self>) {
     match update {
       Update::Ready => {
@@ -543,6 +649,7 @@ impl Library {
       }
       Update::Failed(error) => self.engine_status = Some(error),
       Update::Sizes(sizes) => self.sizes.extend(sizes),
+      Update::Copied(copied) => self.finish_copy(copied, cx),
       Update::Exporting(status) => {
         if status.is_done {
           let status = Some(status.clone());

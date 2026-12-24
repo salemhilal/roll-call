@@ -59,6 +59,7 @@ actions!(
     NewGallery,
     ToggleSelect,
     RemoveFromGallery,
+    Copy,
     CopyPath,
     ShowInFinder
   ]
@@ -109,7 +110,9 @@ pub fn key_bindings() -> Vec<KeyBinding> {
     KeyBinding::new("cmd-]", TurnRight, photos),
     // As Lightroom's Quick Collection.
     KeyBinding::new("b", ToggleSelect, photos),
-    KeyBinding::new("cmd-c", CopyPath, photos),
+    KeyBinding::new("cmd-c", Copy, photos),
+    // As in Finder.
+    KeyBinding::new("alt-cmd-c", CopyPath, photos),
     KeyBinding::new("cmd-r", ShowInFinder, photos),
   ]
 }
@@ -468,10 +471,11 @@ impl SearchWindow {
     if let View::Gallery(_) = self.view {
       menu = menu.menu(format!("Remove {some}from Gallery"), Box::new(RemoveFromGallery));
     }
-    let copy = if photos.len() == 1 { "Copy Path" } else { "Copy Paths" };
+    let copy_path = if photos.len() == 1 { "Copy Path" } else { "Copy Paths" };
     menu
       .separator()
-      .menu(copy, Box::new(CopyPath))
+      .menu("Copy", Box::new(Copy))
+      .menu(copy_path, Box::new(CopyPath))
       .menu("Show in Finder", Box::new(ShowInFinder))
       .show(position, window, cx);
   }
@@ -522,6 +526,10 @@ impl SearchWindow {
         this.pick(&this.targets(cx), window, cx);
       }))
       .on_action(cx.listener(|this, _: &RemoveFromGallery, window, cx| this.remove_from_gallery(window, cx)))
+      .on_action(cx.listener(|this, _: &Copy, _, cx| {
+        let photos = this.targets(cx);
+        this.library.update(cx, |library, cx| library.copy(&photos, cx));
+      }))
       .on_action(cx.listener(|this, _: &CopyPath, _, cx| {
         let photos = this.targets(cx);
         if !photos.is_empty() {
@@ -1078,6 +1086,11 @@ impl SearchWindow {
           )
           .children(size.map(|size| div().flex_none().text_color(rgb(DIM)).child(size)))
           .child(div().flex_1())
+          .children(
+            self
+              .export_status(cx)
+              .map(|status| div().min_w_0().pr(px(8.0)).child(status)),
+          )
           .children(score.map(|score| div().flex_none().pr(px(8.0)).text_color(rgb(DIM)).child(score)))
           .child(
             div()
@@ -1236,6 +1249,26 @@ impl SearchWindow {
     .absolute()
   }
 
+  /// How exporting or copying is going.
+  fn export_status(&self, cx: &App) -> Option<impl IntoElement + use<>> {
+    let export = self.library.read(cx).export_status.clone()?;
+    let color = if export.is_done { DIM } else { AMBER };
+    Some(
+      div()
+        .id("export-status")
+        .min_w_0()
+        .truncate()
+        .text_color(rgb(color))
+        .child(export.text)
+        .when_some(export.folder, |status, folder| {
+          status
+            .cursor_pointer()
+            .hover(|status| status.text_color(rgb(INK)))
+            .on_click(move |_, _, _| native::reveal(std::slice::from_ref(&folder)))
+        }),
+    )
+  }
+
   /// The line at the bottom: the selection, and what's going on if anything is.
   fn status(&self, cx: &mut Context<Self>) -> impl IntoElement + use<> {
     let library = self.library.read(cx);
@@ -1251,7 +1284,6 @@ impl SearchWindow {
     let path = photo.as_ref().map(|photo| library.short_path(photo).to_string());
     let score = photo.as_ref().and_then(|photo| self.score(photo, cx));
     let status = library.engine_status.as_ref().unwrap_or(&library.index_status).clone();
-    let export = library.export_status.clone();
     div()
       .flex_none()
       .h(px(26.0))
@@ -1272,21 +1304,7 @@ impl SearchWindow {
       .children(path.map(|path| div().min_w_0().truncate().child(path)))
       .children(score.map(|score| div().flex_none().child(score)))
       .child(div().flex_1())
-      .children(export.map(|export| {
-        let color = if export.is_done { DIM } else { AMBER };
-        div()
-          .id("export-status")
-          .min_w_0()
-          .truncate()
-          .text_color(rgb(color))
-          .child(export.text)
-          .when_some(export.folder, |status, folder| {
-            status
-              .cursor_pointer()
-              .hover(|status| status.text_color(rgb(INK)))
-              .on_click(move |_, _, _| native::reveal(std::slice::from_ref(&folder)))
-          })
-      }))
+      .children(self.export_status(cx))
       .when(library.is_busy(), |line| {
         line.child(div().min_w_0().truncate().text_color(rgb(AMBER)).child(status))
       })
@@ -1512,7 +1530,7 @@ mod tests {
   #[::gpui::test]
   fn copies_the_selected_photos_path(cx: &mut ::gpui::TestAppContext) {
     let (_window, _directory, cx) = open(cx);
-    cx.simulate_keystrokes("right cmd-c");
+    cx.simulate_keystrokes("right alt-cmd-c");
     assert_eq!(
       cx.read_from_clipboard().and_then(|item| item.text()).as_deref(),
       Some("/photos/2.jpg")
@@ -1981,7 +1999,7 @@ mod tests {
     let (window, _directory, cx) = open(cx);
     cx.simulate_keystrokes("right shift-right shift-right");
     assert_eq!(selected(&window, cx), ["2", "3", "4"]);
-    cx.simulate_keystrokes("shift-left cmd-c");
+    cx.simulate_keystrokes("shift-left alt-cmd-c");
     assert_eq!(
       cx.read_from_clipboard().and_then(|item| item.text()).as_deref(),
       Some("/photos/2.jpg\n/photos/3.jpg")
@@ -2167,5 +2185,68 @@ mod tests {
     window.read_with(cx, |this, cx| {
       assert!(this.library.read(cx).collections.selects.is_empty())
     });
+  }
+
+  #[::gpui::test]
+  fn copies_photos_from_the_grid_and_the_viewer(cx: &mut ::gpui::TestAppContext) {
+    let (window, directory, cx) = open(cx);
+    // 1.tga and 2.tga, two pixels each.
+    let photos: Vec<String> = (1..=2)
+      .map(|n| {
+        let file = directory.path().join(format!("{n}.tga"));
+        let header = [0, 0, 2, 0, 0, 0, 0, 0, 0, 0, 0, 0, 2, 0, 1, 0, 24, 0x20];
+        std::fs::write(&file, [header.as_slice(), &[0, 0, 255, 255, 0, 0]].concat()).unwrap();
+        file.to_string_lossy().into_owned()
+      })
+      .collect();
+    let (updates, mut received) = futures::channel::mpsc::unbounded();
+    let library = window.read_with(cx, |this, _| this.library.clone());
+    library.update(cx, |library, cx| {
+      library.results = photos.clone();
+      library.updates = updates;
+      library.turn(&photos[..1], 1, cx);
+      cx.notify();
+    });
+    cx.run_until_parked();
+    let mut copied = |keys: &str, cx: &mut ::gpui::VisualTestContext| {
+      cx.simulate_keystrokes(keys);
+      loop {
+        let update = futures::executor::block_on(futures::StreamExt::next(&mut received)).unwrap();
+        let is_last = matches!(update, Update::Copied(_));
+        library.update(cx, |library, cx| library.apply(update, cx));
+        if is_last {
+          break;
+        }
+      }
+      let status = library.read_with(cx, |library, _| library.export_status.clone().unwrap());
+      assert!(status.is_done, "{}", status.text);
+      native::clipboard().pasteboardItems().unwrap().to_vec()
+    };
+    let file = |item: &objc2_app_kit::NSPasteboardItem| {
+      let url = item
+        .stringForType(&objc2_foundation::NSString::from_str("public.file-url"))
+        .unwrap();
+      PathBuf::from(url.to_string().strip_prefix("file://").unwrap())
+    };
+    let picture =
+      |item: &objc2_app_kit::NSPasteboardItem| item.dataForType(&objc2_foundation::NSString::from_str("public.jpeg"));
+
+    let items = copied("space cmd-c", cx);
+    assert_eq!(items.len(), 1);
+    assert_eq!(file(&items[0]).file_name().unwrap(), "1.jpg");
+    // Turned.
+    assert_eq!(crate::thumbs::size(&file(&items[0])), Some((1, 2)));
+    assert_eq!(
+      picture(&items[0]).unwrap().to_vec(),
+      std::fs::read(file(&items[0])).unwrap()
+    );
+
+    let items = copied("space cmd-a cmd-c", cx);
+    let names: Vec<_> = items
+      .iter()
+      .map(|item| file(item).file_name().unwrap().to_owned())
+      .collect();
+    assert_eq!(names, ["1.jpg", "2.jpg"]);
+    assert!(items.iter().all(|item| file(item).is_file() && picture(item).is_none()));
   }
 }

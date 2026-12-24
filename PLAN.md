@@ -146,11 +146,12 @@ if that's set. `rclip-mac bench` times searches.
 | Shift with an arrow | Selects more photos, or fewer |
 | Command-A | Selects all of them; Escape goes back to one |
 | B, or the box on a photo | Adds the selected photos to Selects or, if they're all there, takes them out |
-| Command-C | Copies the photo's path |
+| Command-C | Copies the photo itself, as a full-size JPEG turned as it's shown, or all the selected ones |
+| Option-Command-C | Copies the photo's path, as in Finder |
 | Command-R | Shows the photo in Finder |
 | Command-[ and Command-] | Turn the photo left and right |
 
-Right-clicking a photo offers Selects, copying the path, and Finder. Right-clicking a gallery in the sidebar offers
+Right-clicking a photo offers Selects, copying it or its path, and Finder. Right-clicking a gallery in the sidebar offers
 more like it, exporting it, and deleting it, after asking.
 
 The menu bar lists the keys, and so do tooltips in the viewer, so the window has no hints about them. The status bar
