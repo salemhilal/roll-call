@@ -1048,6 +1048,14 @@ impl Library {
       .is_some_and(|missing| missing.folders.iter().any(|folder| folder == source))
   }
 
+  /// Whether the folder can't be found now, even if others from the same catalog can.
+  pub fn is_folder_missing(&self, place: &folders::Place) -> bool {
+    self.missing(&place.source).is_some_and(|missing| {
+      let mut folders = missing.folders.iter();
+      folders.any(|folder| *folder == place.folder || folders::contains(folder, &place.folder))
+    })
+  }
+
   /// Takes a folder or catalog out of the app, and forgets what's known about its photos.
   pub fn remove(&mut self, source: &str, cx: &mut Context<Self>) {
     self.interrupt();
@@ -1438,6 +1446,14 @@ mod tests {
       // "/a" is missing too, but on no drive.
       assert!(library.is_missing("/a") && library.missing("/a").unwrap().drives.is_empty());
       assert!(library.is_missing("/Volumes/Gone/b"));
+      // Nor are the folders inside it there to open.
+      let place = |folder: &str| folders::Place {
+        source: "/Volumes/Gone/b".into(),
+        folder: folder.into(),
+      };
+      assert!(library.is_folder_missing(&place("/Volumes/Gone/b")));
+      assert!(library.is_folder_missing(&place("/Volumes/Gone/b/2025")));
+      assert!(!library.is_folder_missing(&place("/Volumes/Gone/bc")));
       let request = library.request();
       assert!(request.checked.is_empty() && request.unchecked.is_empty());
       assert_eq!(request.missing.len(), 3);

@@ -1,6 +1,6 @@
 //! What GPUI doesn't cover, from AppKit: the menu bar item and showing files in Finder.
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::ptr::NonNull;
 
 use anyhow::{Context, Result};
@@ -119,6 +119,16 @@ pub fn reveal(paths: &[String]) {
   let url = |path: &String| NSURL::fileURLWithPath(&NSString::from_str(path));
   let urls: Vec<_> = paths.iter().map(url).collect();
   NSWorkspace::sharedWorkspace().activateFileViewerSelectingURLs(&NSArray::from_retained_slice(&urls));
+}
+
+/// Shows what's in the folder in Finder, or where it is if it's a file.
+pub fn open_folder(path: &str) {
+  if Path::new(path).is_dir() {
+    // Unlike opening its URL, this never launches anything, even if the folder is an app or a library.
+    NSWorkspace::sharedWorkspace().selectFile_inFileViewerRootedAtPath(None, &NSString::from_str(path));
+  } else {
+    reveal(&[path.to_string()]);
+  }
 }
 
 /// The clipboard. Tests have their own, so that they leave the user's alone.

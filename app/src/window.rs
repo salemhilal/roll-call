@@ -98,6 +98,10 @@ struct RemoveSource(String);
 
 #[derive(Clone, PartialEq, Debug, Action)]
 #[action(namespace = photos, no_json)]
+struct OpenFolder(String);
+
+#[derive(Clone, PartialEq, Debug, Action)]
+#[action(namespace = photos, no_json)]
 struct SetOrder(Order);
 
 /// Sets how many photos searches find.
@@ -467,16 +471,31 @@ impl SearchWindow {
     .detach();
   }
 
-  /// What can be done with an added folder or catalog.
-  fn show_source_menu(&self, source: String, position: Point<Pixels>, window: &mut Window, cx: &mut Context<Self>) {
+  /// What can be done with a folder in the sidebar, or with an added catalog. Only what was added can be removed.
+  fn show_folder_menu(&self, place: Place, position: Point<Pixels>, window: &mut Window, cx: &mut Context<Self>) {
+    let is_source = place.folder == place.source;
+    let library = self.library.read(cx);
+    let can_locate = is_source && library.can_locate(&place.source);
+    let can_open = !library.is_folder_missing(&place);
+    if !is_source && !can_open {
+      return;
+    }
     let mut menu = NativeMenu::new();
-    if self.library.read(cx).can_locate(&source) {
-      menu = menu.menu("Locate…", Box::new(LocateSource(source.clone())));
+    if can_open {
+      menu = if is_catalog(&place.folder) {
+        menu.menu("Show in Finder", Box::new(OpenFolder(place.folder)))
+      } else {
+        menu.menu("Open in Finder", Box::new(OpenFolder(place.folder)))
+      };
+    }
+    if can_locate {
+      menu = menu.menu("Locate…", Box::new(LocateSource(place.source.clone())));
+    }
+    if is_source {
+      menu = menu.menu("Remove…", Box::new(RemoveSource(place.source)));
     }
     window.focus(&self.photos_focus, cx);
-    menu
-      .menu("Remove…", Box::new(RemoveSource(source)))
-      .show(position, window, cx);
+    menu.show(position, window, cx);
   }
 
   fn remove_source(&mut self, source: String, window: &mut Window, cx: &mut Context<Self>) {
@@ -825,14 +844,11 @@ impl SearchWindow {
         let dot = div().absolute().left(px(5.0)).top(px(9.0)).size(px(4.0)).bg(rgb(BLUE));
         line.text_color(rgb(BLUE)).child(dot)
       })
-      .when(row.depth == 0, |line| {
-        let source = place.source.clone();
-        line.on_mouse_down(
-          MouseButton::Right,
-          cx.listener(move |this, event: &MouseDownEvent, window, cx| {
-            this.show_source_menu(source.clone(), event.position, window, cx)
-          }),
-        )
+      .on_mouse_down(MouseButton::Right, {
+        let place = place.clone();
+        cx.listener(move |this, event: &MouseDownEvent, window, cx| {
+          this.show_folder_menu(place.clone(), event.position, window, cx)
+        })
       })
       .when(missing.is_some() && !is_missing, |row| {
         row.child(div().pl(px(6.0)).child(missing_drive()))
@@ -1648,6 +1664,7 @@ impl Render for SearchWindow {
       .on_action(cx.listener(|this, LocateSource(source): &LocateSource, window, cx| {
         this.locate_source(source.clone(), window, cx)
       }))
+      .on_action(|OpenFolder(folder): &OpenFolder, _, _| native::open_folder(folder))
       .on_action(cx.listener(|this, RemoveSource(source): &RemoveSource, window, cx| {
         this.remove_source(source.clone(), window, cx)
       }))
