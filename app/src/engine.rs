@@ -9,6 +9,8 @@ use rclip::model::{Model, TextQueries};
 use rclip::search::{Query, Search, SearchError, SearchResult};
 use rclip::walk::PathFilter;
 
+use crate::folders::contains;
+
 /// The app's own data directory, apart from the rclip command's. `RCLIP_MAC_DATADIR` overrides it for tests.
 pub fn datadir() -> Result<PathBuf> {
   let datadir = match std::env::var_os("RCLIP_MAC_DATADIR") {
@@ -19,6 +21,18 @@ pub fn datadir() -> Result<PathBuf> {
   };
   std::fs::create_dir_all(&datadir).with_context(|| format!("cannot create {}", datadir.display()))?;
   Ok(datadir)
+}
+
+/// Whether the innermost of these folders around the photo is one to search.
+fn wanted(photo: &str, folders: &[String], skipped: &[String]) -> bool {
+  let innermost = |folders: &[String]| {
+    folders
+      .iter()
+      .filter(|folder| contains(folder, photo))
+      .map(String::len)
+      .max()
+  };
+  innermost(folders) > innermost(skipped)
 }
 
 /// The index and models, kept loaded between searches.
@@ -42,13 +56,38 @@ impl Engine {
     })
   }
 
-  /// The best matches in every indexed folder: the index is the app's own, so everything in it is wanted.
-  pub fn search(&self, text: &str, limit: usize) -> Result<Vec<SearchResult>, SearchError> {
+  /// The best matches in these folders, best first. The index is the app's own, so "/" is everything wanted.
+  /// `skipped` folders inside them are left out, except for any of the `folders` inside those.
+  pub fn search(
+    &self,
+    text: &str,
+    folders: &[String],
+    skipped: &[String],
+    limit: usize,
+  ) -> Result<Vec<SearchResult>, SearchError> {
+    let mut results = Vec::new();
+    for folder in folders {
+      // Enough to have the limit left without the skipped ones.
+      let mut enough = limit;
+      for inside in skipped.iter().filter(|inside| contains(folder, inside)) {
+        enough += self.db.filepaths(inside)?.len();
+      }
+      results.extend(self.search_folder(text, folder, enough)?);
+    }
+    results.retain(|result| wanted(&result.filepath, folders, skipped));
+    results.sort();
+    // A folder and one inside it both find the same photo, with the same score.
+    results.dedup();
+    results.truncate(limit);
+    Ok(results)
+  }
+
+  fn search_folder(&self, text: &str, directory: &str, limit: usize) -> Result<Vec<SearchResult>, SearchError> {
     let search = Search {
       db: &self.db,
       model: &self.model,
       filter: &self.filter,
-      directory: "/",
+      directory,
     };
     search.search(
       &Query {
@@ -59,5 +98,20 @@ impl Engine {
       limit,
       None,
     )
+  }
+}
+
+#[cfg(test)]
+mod tests {
+  use super::*;
+
+  #[test]
+  fn an_unchecked_folder_is_left_out_of_a_checked_one_around_it() {
+    let strings = |strings: &[&str]| strings.iter().map(|string| string.to_string()).collect::<Vec<_>>();
+    let (folders, skipped) = (strings(&["/a", "/a/b/c"]), strings(&["/a/b"]));
+    assert!(wanted("/a/1.jpg", &folders, &skipped));
+    assert!(!wanted("/a/b/1.jpg", &folders, &skipped));
+    assert!(wanted("/a/b/c/1.jpg", &folders, &skipped));
+    assert!(wanted("/a/1.jpg", &strings(&["/"]), &[]));
   }
 }

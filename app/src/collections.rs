@@ -1,9 +1,6 @@
 //! Selects, a quick pile of photos, and the galleries saved from it. Both list files where they are: nothing is
 //! copied or moved.
 
-use std::path::Path;
-
-use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
 
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
@@ -19,22 +16,6 @@ pub struct Collections {
 }
 
 impl Collections {
-  /// Empty if the file doesn't exist yet. A file that can't be read is an error, so that it isn't saved over.
-  pub fn load(file: &Path) -> Result<Self> {
-    match std::fs::read(file) {
-      Ok(data) => serde_json::from_slice(&data).with_context(|| format!("cannot read {}", file.display())),
-      Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(Collections::default()),
-      Err(error) => Err(error).with_context(|| format!("cannot read {}", file.display())),
-    }
-  }
-
-  /// Written whole and then renamed into place, so a crash can't leave half a file.
-  pub fn save(&self, file: &Path) -> Result<()> {
-    let partial = file.with_extension("partial");
-    std::fs::write(&partial, serde_json::to_vec_pretty(self)?)?;
-    Ok(std::fs::rename(partial, file)?)
-  }
-
   pub fn is_select(&self, photo: &str) -> bool {
     self.selects.iter().any(|select| select == photo)
   }
@@ -66,13 +47,30 @@ impl Collections {
         });
         self.galleries.len() - 1
       });
-    let gallery = &mut self.galleries[index];
-    for photo in std::mem::take(&mut self.selects) {
-      if !gallery.photos.contains(&photo) {
-        gallery.photos.push(photo);
+    self.move_selects(index);
+    Some(index)
+  }
+
+  /// Moves Selects into a gallery there is.
+  pub fn move_selects(&mut self, gallery: usize) {
+    if gallery < self.galleries.len() {
+      for photo in std::mem::take(&mut self.selects) {
+        self.add(&photo, Some(gallery));
       }
     }
-    Some(index)
+  }
+
+  /// Adds the photo to a gallery, or to Selects without one, unless it's there already.
+  pub fn add(&mut self, photo: &str, gallery: Option<usize>) {
+    let photos = match gallery {
+      Some(index) => self.galleries.get_mut(index).map(|gallery| &mut gallery.photos),
+      None => Some(&mut self.selects),
+    };
+    if let Some(photos) = photos
+      && !photos.iter().any(|other| other == photo)
+    {
+      photos.push(photo.to_string());
+    }
   }
 }
 
@@ -111,17 +109,31 @@ mod tests {
   }
 
   #[test]
-  fn saves_and_loads_and_refuses_a_damaged_file() {
-    let directory = tempfile::tempdir().unwrap();
-    let file = directory.path().join("collections.json");
-    assert_eq!(Collections::load(&file).unwrap(), Collections::default());
-    let collections = Collections {
-      selects: vec!["/a.jpg".into()],
-      galleries: vec![Gallery::default()],
+  fn adds_a_photo_once_and_moves_selects_into_a_gallery() {
+    let gallery = Gallery {
+      name: "Taxis".into(),
+      photos: vec!["a".into()],
     };
-    collections.save(&file).unwrap();
-    assert_eq!(Collections::load(&file).unwrap(), collections);
-    std::fs::write(&file, "{").unwrap();
-    assert!(Collections::load(&file).is_err());
+    let mut collections = Collections {
+      selects: Vec::new(),
+      galleries: vec![gallery],
+    };
+    for (photo, gallery) in [
+      ("a", None),
+      ("b", None),
+      ("b", None),
+      ("c", Some(0)),
+      ("a", Some(0)),
+      ("x", Some(9)),
+    ] {
+      collections.add(photo, gallery);
+    }
+    assert_eq!(collections.selects, ["a", "b"]);
+    assert_eq!(collections.galleries[0].photos, ["a", "c"]);
+    collections.move_selects(9);
+    assert_eq!(collections.selects.len(), 2);
+    collections.move_selects(0);
+    assert!(collections.selects.is_empty());
+    assert_eq!(collections.galleries[0].photos, ["a", "c", "b"]);
   }
 }

@@ -4,9 +4,13 @@ mod app;
 mod bench;
 mod collections;
 mod engine;
+mod export;
+mod folders;
 mod indexer;
+mod layout;
 mod library;
 mod native;
+mod store;
 mod thumbs;
 mod window;
 

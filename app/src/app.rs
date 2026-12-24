@@ -18,11 +18,13 @@ fn open_window(library: &Entity<Library>, cx: &mut App) {
     let options = WindowOptions {
       titlebar: Some(TitlebarOptions {
         title: Some("Photo search".into()),
-        ..Default::default()
+        appears_transparent: true,
+        traffic_light_position: Some(window::TRAFFIC_LIGHTS),
       }),
+      app_owns_titlebar_drag: true,
       window_bounds: Some(WindowBounds::Windowed(Bounds::centered(
         None,
-        size(px(1000.0), px(720.0)),
+        size(px(1100.0), px(760.0)),
         cx,
       ))),
       ..Default::default()
@@ -65,7 +67,8 @@ fn demo(cx: &mut App) {
 }
 
 pub fn run() {
-  let app = application();
+  // The assets are the components' icons, such as a checkbox's tick.
+  let app = application().with_assets(assets::Assets);
   let (commands, mut received) = unbounded();
   let reopen = commands.clone();
   app.on_reopen(move |_| {

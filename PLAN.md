@@ -5,7 +5,8 @@ images by what they show. You choose folders, the app keeps them indexed in the 
 and you search them by text or by example. Everything runs on the Mac.
 
 Status: phase 1, the spike, works, except that dragging photos out still needs a try by hand.
-Phase 2 has begun: a dark window, Selects and galleries, a viewer, and a right-click menu.
+Phase 2 has begun: a dark window, a folder tree, Selects and galleries,
+a viewer, and a right-click menu.
 See [Spike results](#spike-results).
 
 ## Decisions
@@ -54,6 +55,9 @@ images, a progress callback, and cancellation.
 | Results grid, search, settings | GPUI | Low |
 | Thumbnails | ImageIO, adapted from Sequence's `imageio.rs`. RAW files show the preview their camera saved, which has the look they were shot with and reads over ten times faster | Low |
 | Selects and galleries | Lists of paths in `collections.json`; no photos are copied or moved | Low, but a photo moved on disk shows up blank in its gallery |
+| Folder tree | Built from the best 500 results: each folder counts those in it, and clicking one shows them. Folders inside the added ones appear only with results | Low |
+| Rows of one height | Photos keep their shape, read from each file's header before the first results show | Low |
+| Export | Copies a gallery to a new folder. It never writes over anything: names already taken get a number | Low |
 | Folder picker | GPUI | Low |
 | Reveal in Finder, launch at login | `NSWorkspace`, `SMAppService` | Low |
 | Folder watching | FSEvents | Low |
@@ -141,5 +145,9 @@ if that's set. `rclip-mac bench` times searches.
 
 Right-clicking a photo offers the last three. Right-clicking a gallery in the sidebar deletes it,
 after asking.
+
+Photos can be dragged to Selects or a gallery in the sidebar. The checkbox beside an added folder
+sets whether searches look in it, even when it's inside another one that's checked. The slider sets how tall photos are; both are saved in
+`settings.json`.
 
 `cargo test --profile quick -p rclip-mac` runs the app's tests, with simulated windows and keys.

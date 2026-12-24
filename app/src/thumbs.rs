@@ -12,7 +12,8 @@ use objc2_core_graphics::{
   CGBitmapContextCreate, CGColorSpace, CGContext, CGImage, CGImageAlphaInfo, CGImageByteOrderInfo, kCGColorSpaceSRGB,
 };
 use objc2_image_io::{
-  CGImageSource, kCGImageSourceCreateThumbnailFromImageAlways, kCGImageSourceCreateThumbnailWithTransform,
+  CGImageSource, kCGImagePropertyOrientation, kCGImagePropertyPixelHeight, kCGImagePropertyPixelWidth,
+  kCGImageSourceCreateThumbnailFromImageAlways, kCGImageSourceCreateThumbnailWithTransform,
   kCGImageSourceThumbnailMaxPixelSize,
 };
 
@@ -22,6 +23,8 @@ pub struct Images {
   capacity: usize,
   entries: HashMap<String, Entry>,
   uses: u64,
+  /// `uses` when the window last began drawing.
+  frame: u64,
 }
 
 struct Entry {
@@ -36,6 +39,7 @@ impl Images {
       pixels,
       capacity,
       entries: HashMap::new(),
+      frame: 0,
       uses: 0,
     }
   }
@@ -83,6 +87,17 @@ impl Images {
     None
   }
 
+  /// Called as the window begins drawing: what it uses from here on isn't forgotten before the next time, however many
+  /// photos that is. Otherwise a big window would forget and read the same ones forever.
+  pub fn begin_frame(&mut self) {
+    self.frame = self.uses;
+  }
+
+  /// The photo, only if it's already here.
+  pub fn peek(&self, path: &str) -> Option<Arc<RenderImage>> {
+    self.entries.get(path)?.image.clone()
+  }
+
   /// Forgets the photos used longest ago, past the capacity.
   fn evict(&mut self) -> Vec<Arc<RenderImage>> {
     let mut dropped = Vec::new();
@@ -90,6 +105,7 @@ impl Images {
       let Some(oldest) = self
         .entries
         .iter()
+        .filter(|(_, entry)| entry.used <= self.frame)
         .min_by_key(|(_, entry)| entry.used)
         .map(|(path, _)| path.clone())
       else {
@@ -140,6 +156,54 @@ pub fn load(path: &Path, max: usize) -> Option<Arc<RenderImage>> {
   drop(context);
   let buffer = image::RgbaImage::from_raw(w as u32, h as u32, pixels)?;
   Some(Arc::new(RenderImage::new(vec![image::Frame::new(buffer)])))
+}
+
+/// Width over height, upright, from the file's header.
+pub fn aspect(path: &Path) -> Option<f32> {
+  let url = CFURL::from_file_path(path)?;
+  // SAFETY: no options, and index 0 is the first image.
+  let properties = unsafe { CGImageSource::with_url(&url, None)?.properties_at_index(0, None) }?;
+  // SAFETY: image properties are keyed by strings.
+  let properties: CFRetained<CFDictionary<CFString, CFType>> = unsafe { CFRetained::cast_unchecked(properties) };
+  let number = |key: &CFString| properties.get(key)?.downcast_ref::<CFNumber>()?.as_f64();
+  // SAFETY: constant strings.
+  let (width, height, orientation) = unsafe {
+    (
+      number(kCGImagePropertyPixelWidth)?,
+      number(kCGImagePropertyPixelHeight)?,
+      number(kCGImagePropertyOrientation).unwrap_or(1.0),
+    )
+  };
+  if width < 1.0 || height < 1.0 {
+    return None;
+  }
+  // From 5 up, the photo is stored on its side.
+  Some(if orientation >= 5.0 {
+    height / width
+  } else {
+    width / height
+  } as f32)
+}
+
+/// The shape of each photo that can be read, on several threads: most of the time goes to waiting for the disk.
+pub fn aspects(photos: &[String]) -> Vec<(String, f32)> {
+  let measure = |photos: &[String]| -> Vec<(String, f32)> {
+    photos
+      .iter()
+      .filter_map(|photo| Some((photo.clone(), aspect(Path::new(photo))?)))
+      .collect()
+  };
+  std::thread::scope(|scope| {
+    let threads: Vec<_> = photos
+      .chunks(photos.len().div_ceil(8).max(1))
+      .map(|photos| scope.spawn(move || measure(photos)))
+      .collect();
+    threads
+      .into_iter()
+      .filter_map(|thread| thread.join().ok())
+      .flatten()
+      .collect()
+  })
 }
 
 /// The file's first image, upright: rendered from its contents, or else the preview saved in it, if it has one.

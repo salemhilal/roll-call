@@ -38,7 +38,10 @@ pub fn run(options: &[&str]) -> Result<()> {
     let start = Instant::now();
     while start.elapsed() < Duration::from_secs(seconds) {
       let searched = Instant::now();
-      if engine.search(queries[times.len() % queries.len()], 100).is_err() {
+      if engine
+        .search(queries[times.len() % queries.len()], &["/".into()], &[], 100)
+        .is_err()
+      {
         errors += 1;
       }
       times.push(searched.elapsed());
@@ -61,7 +64,7 @@ pub fn run(options: &[&str]) -> Result<()> {
   println!("{} images indexed", engine.db.filepaths("/")?.len());
   for query in queries {
     let start = Instant::now();
-    let results = engine.search(query, 100)?;
+    let results = engine.search(query, &["/".into()], &[], 100)?;
     println!("{query:?}: {:?}, {} MB", start.elapsed(), footprint_mb());
     for result in results.iter().take(3) {
       println!("  {:.3} {}", result.score, result.filepath);
