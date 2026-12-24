@@ -8,6 +8,7 @@ mod engine;
 mod export;
 mod facts;
 mod folders;
+mod group;
 mod indexer;
 mod layout;
 mod library;

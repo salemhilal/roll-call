@@ -7,6 +7,9 @@ use super::*;
 use crate::layout::{self, Rect};
 use crate::style::{BLUE, HOVER, INK, SMALL, tick};
 
+/// How far a frame around an open stack is from its photos.
+const FRAME: f32 = 5.0;
+
 /// How long photos take to get to a new place, or to appear.
 const MOVE: Duration = Duration::from_millis(160);
 /// A photo that goes less far than this part of its height is just put there. Pinching does that all the time.
@@ -65,8 +68,15 @@ struct Pinch {
 pub struct Grid {
   /// The photos in `layout`, and the search and the view they're from.
   shown: Vec<String>,
+  /// What's known about each of them, if there are stacks.
+  tiles: Vec<TileInfo>,
+  /// All the photos of closed stacks, by the index of the one on top.
+  under: HashMap<usize, Rc<[String]>>,
+  /// By their first photos.
+  pub open: HashSet<String>,
   query: Query,
   order: Order,
+  layers: Vec<Layer>,
   view: Option<View>,
   pub layout: Layout,
   width: f32,
@@ -127,14 +137,166 @@ impl Grid {
   }
 }
 
+/// A photo in the grid, which may stand for a closed stack.
+pub(super) struct Tile<'a> {
+  pub photo: &'a String,
+  /// All the photos of the closed stack that it's on top of, itself included. Otherwise there are none.
+  pub under: Vec<&'a String>,
+  info: TileInfo,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+struct TileInfo {
+  stack: u32,
+  group: Option<u32>,
+  /// How many photos are in its stack, and which of them it is.
+  size: usize,
+  index: usize,
+  is_open: bool,
+}
+
+impl TileInfo {
+  /// How many photos it stands for.
+  fn count(&self) -> usize {
+    if self.is_open { 1 } else { self.size.max(1) }
+  }
+}
+
 /// Photos being dragged.
 #[derive(Clone)]
 pub struct Dragged(pub Rc<[String]>);
 
 impl SearchWindow {
+  /// The photos that the view shows, with only the top one of each closed stack.
+  pub(super) fn tiles<'a>(&self, cx: &'a App) -> Vec<Tile<'a>> {
+    let library = self.library.read(cx);
+    let plain = |photo| Tile {
+      photo,
+      under: Vec::new(),
+      info: TileInfo::default(),
+    };
+    let photos: &[String] = match self.view {
+      View::Search => &library.results,
+      View::Selects => &library.collections.selects,
+      View::Gallery(index) => library
+        .collections
+        .galleries
+        .get(index)
+        .map_or(&[], |gallery| &gallery.photos),
+    };
+    if self.view != View::Search {
+      return photos.iter().map(plain).collect();
+    }
+    let folder = self.shown_folder(cx);
+    let is_in = |photo: &String| {
+      folder
+        .as_ref()
+        .is_none_or(|folder| folder.contains(&library.sources, photo))
+    };
+    let Some(places) = library.places() else {
+      return photos.iter().filter(|photo| is_in(photo)).map(plain).collect();
+    };
+    let mut tiles = Vec::new();
+    let mut start = 0;
+    for stack in places.chunk_by(|a, b| a.stack == b.stack) {
+      let all = &photos[start..start + stack.len()];
+      start += stack.len();
+      let is_open = self.grid.open.contains(&all[0]);
+      let shown: Vec<&String> = all.iter().filter(|photo| is_in(photo)).collect();
+      let info = |index| TileInfo {
+        stack: stack[0].stack,
+        group: stack[0].group,
+        size: shown.len(),
+        index,
+        is_open: is_open && shown.len() > 1,
+      };
+      if is_open || shown.len() < 2 {
+        tiles.extend(shown.iter().enumerate().map(|(index, photo)| Tile {
+          info: info(index),
+          ..plain(photo)
+        }));
+      } else {
+        tiles.push(Tile {
+          info: info(0),
+          photo: shown[0],
+          under: shown,
+        });
+      }
+    }
+    tiles
+  }
+
+  /// Opens the stack that this photo is on top of or in, or closes it. Its top photo is selected then.
+  pub(super) fn toggle_stack(&mut self, index: usize, cx: &mut Context<Self>) {
+    let tiles = self.tiles(cx);
+    let Some(info) = tiles.get(index).map(|tile| tile.info).filter(|info| info.size > 1) else {
+      return;
+    };
+    let library = self.library.read(cx);
+    let places = library.places().unwrap_or_default();
+    let Some(first) = places.iter().position(|place| place.stack == info.stack) else {
+      return;
+    };
+    let first = library.results[first].clone();
+    if !self.grid.open.remove(&first) {
+      self.grid.open.insert(first);
+    }
+    self.select(index - info.index, cx);
+  }
+
+  /// The photos, with those under the ones on top of closed stacks.
+  pub(super) fn with_stacks(&self, photos: &HashSet<String>, cx: &App) -> Vec<String> {
+    let tiles = self.tiles(cx).into_iter();
+    tiles
+      .filter(|tile| photos.contains(tile.photo))
+      .flat_map(|tile| {
+        if tile.under.is_empty() {
+          vec![tile.photo]
+        } else {
+          tile.under
+        }
+      })
+      .cloned()
+      .collect()
+  }
+
+  /// How many photos are in the current one's stack and, if that's open, which of them it is.
+  pub(super) fn stack_position(&self) -> Option<String> {
+    let info = self.grid.tiles.get(self.selected).filter(|info| info.size > 1)?;
+    Some(if info.is_open {
+      format!("{}/{} in stack", info.index + 1, info.size)
+    } else {
+      format!("{} in stack", info.size)
+    })
+  }
+
   /// Tiles the photos again. Keeps what's on screen in place if they changed size, unless the selection has to be shown.
   pub(super) fn lay_out(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-    let photos: Vec<String> = self.photos(cx).into_iter().cloned().collect();
+    let is_new = self.library.read(cx).results_query != self.grid.query;
+    if self.view == View::Search && is_new {
+      self.grid.open.clear();
+    }
+    let tiles = self.tiles(cx);
+    let photos: Vec<String> = tiles.iter().map(|tile| tile.photo.clone()).collect();
+    let infos: Vec<TileInfo> = tiles.iter().map(|tile| tile.info).collect();
+    // What was selected may be under another photo now.
+    let mut on_top = HashMap::new();
+    if photos != self.grid.shown {
+      let mut selected: HashSet<&String> = self.grid.group.iter().collect();
+      selected.extend(self.grid.shown.get(self.selected));
+      for tile in &tiles {
+        for photo in &tile.under {
+          if selected.contains(photo) {
+            on_top.insert(photo.to_string(), tile.photo.clone());
+          }
+        }
+      }
+    }
+    let under = tiles.iter().enumerate().filter(|(_, tile)| !tile.under.is_empty());
+    let under = under
+      .map(|(index, tile)| (index, tile.under.iter().map(|photo| photo.to_string()).collect()))
+      .collect();
+    drop(tiles);
     if self.view != View::Search {
       // The search thread measures results itself.
       self.library.update(cx, |library, _| library.measure(&photos));
@@ -143,7 +305,7 @@ impl SearchWindow {
     let grid = &mut self.grid;
     let same_photos = photos == grid.shown;
     let same_view = grid.view == Some(self.view);
-    if self.view == View::Search && library.results_query != grid.query {
+    if self.view == View::Search && is_new {
       grid.query = library.results_query.clone();
       grid.group.clear();
       grid.anchor = None;
@@ -152,17 +314,24 @@ impl SearchWindow {
     } else if !same_photos && !grid.reveal {
       // The same search again, such as after indexing: the selection stays on its photo, wherever that went.
       let selected = grid.shown.get(self.selected);
+      let selected = selected.map(|photo| on_top.get(photo).unwrap_or(photo));
       if let Some(index) = photos.iter().position(|photo| Some(photo) == selected) {
         self.selected = index;
         // In another order, it may be anywhere.
-        grid.reveal = self.view == View::Search && grid.order != library.results_order;
+        grid.reveal =
+          self.view == View::Search && (grid.order != library.results_order || grid.layers != library.results_layers);
       }
     }
     if self.view == View::Search {
       grid.order = library.results_order;
+      grid.layers = library.results_layers.clone();
     }
     self.selected = self.selected.min(photos.len().saturating_sub(1));
     if !same_photos && !grid.group.is_empty() {
+      grid.group = std::mem::take(&mut grid.group)
+        .into_iter()
+        .map(|photo| on_top.remove(&photo).unwrap_or(photo))
+        .collect();
       let there: HashSet<&String> = photos.iter().collect();
       grid.group.retain(|photo| there.contains(photo));
       if !photos
@@ -179,7 +348,10 @@ impl SearchWindow {
     let height = library.settings().row_height;
     let width = f32::from(window.viewport_size().width) - SIDEBAR;
     let viewport = grid.viewport(window);
-    let new = Layout::new(photos.iter().map(|photo| library.aspect(photo)), width, height);
+    let has_groups = infos.iter().any(|info| info.group.is_some());
+    let shapes = photos.iter().zip(&infos);
+    let shapes = shapes.map(|(photo, info)| (library.aspect(photo), info.group));
+    let new = Layout::grouped(shapes, has_groups, width, height);
     let resized = (grid.width, grid.layout.height) != (width, height);
     let scrolled = grid.scrolled();
     if !resized
@@ -194,7 +366,7 @@ impl SearchWindow {
 
     let mut scroll = scrolled;
     if grid.reveal && !photos.is_empty() {
-      let top = grid.layout.rect(self.selected).top - layout::TOP;
+      let top = grid.layout.rect(self.selected).top - grid.layout.head - layout::TOP;
       let bottom = top + grid.layout.row_space() + layout::TOP;
       scroll = scrolled.max(bottom - viewport).min(top);
     } else if changed && same_photos {
@@ -266,6 +438,8 @@ impl SearchWindow {
     }
     grid.view = Some(self.view);
     grid.shown = photos;
+    grid.tiles = infos;
+    grid.under = under;
     if self.viewing && self.grid.shown.is_empty() {
       self.close_viewer(window, cx);
     }
@@ -279,13 +453,15 @@ impl SearchWindow {
     }
   }
 
-  /// The selected photos, in order. The viewer is only about the one it shows.
+  /// The selected photos, in order. A closed stack is all of its photos. The viewer is only about the one it shows.
   pub(super) fn targets(&self, cx: &App) -> Vec<String> {
-    if self.viewing || self.grid.group.is_empty() {
+    if self.viewing {
       return self.selected_photo(cx).into_iter().collect();
     }
-    let selected = |photo: &&String| self.grid.group.contains(*photo);
-    self.photos(cx).into_iter().filter(selected).cloned().collect()
+    if self.grid.group.is_empty() {
+      return self.with_stacks(&self.selected_photo(cx).into_iter().collect(), cx);
+    }
+    self.with_stacks(&self.grid.group, cx)
   }
 
   /// Selects only this photo, and shows it.
@@ -522,6 +698,7 @@ impl SearchWindow {
     } else {
       self.targets(cx).into()
     };
+    let (frames, heads) = self.around_photos(&showing);
     let tiles: Vec<_> = showing.into_iter().map(|index| self.tile(index, &group, cx)).collect();
     let marquee = self
       .grid
@@ -570,6 +747,8 @@ impl SearchWindow {
           .relative()
           .w_full()
           .h(px(self.grid.layout.total()))
+          .children(heads)
+          .children(frames)
           .children(tiles)
           .children(marquee)
           .children(empty.map(|empty| empty.absolute().top(px(10.0)).left(px(12.0)))),
@@ -577,10 +756,125 @@ impl SearchWindow {
     Self::photo_actions(grid, cx)
   }
 
+  /// The frames around open stacks, and the lines over groups. What goes on in the next row has no end there.
+  fn around_photos(&self, showing: &[usize]) -> (Vec<Div>, Vec<Div>) {
+    let grid = &self.grid;
+    let (mut frames, mut heads) = (Vec::new(), Vec::new());
+    let rows: HashSet<usize> = showing.iter().map(|&index| grid.layout.row_of(index)).collect();
+    let has_groups = grid.layout.head > 0.0;
+    let place = |left: f32, top: f32, right: f32| div().absolute().left(px(left)).top(px(top)).w(px(right - left));
+    for row in rows {
+      let photos: Vec<usize> = grid.layout.rows[row].clone().collect();
+      let ends = |photos: &[usize]| {
+        let (first, last) = (photos[0], photos[photos.len() - 1]);
+        (first, last, grid.layout.rect(first), grid.layout.rect(last))
+      };
+      let is_together = |a: &usize, b: &usize| grid.tiles[*a].stack == grid.tiles[*b].stack;
+      for stack in photos
+        .chunk_by(is_together)
+        .filter(|stack| grid.tiles[stack[0]].is_open)
+      {
+        let (first, last, from, to) = ends(stack);
+        let is_start = grid.tiles[first].index == 0;
+        let is_end = grid.tiles[last].index + 1 == grid.tiles[last].size;
+        frames.push(
+          place(from.left - FRAME, from.top - FRAME, to.left + to.width + FRAME)
+            .h(px(from.height + layout::LABEL + FRAME))
+            .bg(rgb(PANEL))
+            .border_color(rgb(BLUE))
+            .border_t_1()
+            .border_b_1()
+            .when(is_start, |frame| frame.border_l_1())
+            .when(is_end, |frame| frame.border_r_1()),
+        );
+      }
+      if !has_groups {
+        continue;
+      }
+      for group in photos.chunk_by(|a, b| grid.tiles[*a].group == grid.tiles[*b].group) {
+        let (first, _, from, to) = ends(group);
+        let of = grid.tiles[first].group;
+        let is_start = first == 0 || grid.tiles[first - 1].group != of;
+        let text = is_start.then(|| match of {
+          Some(_) => {
+            let photos = grid.tiles[first..].iter().take_while(|info| info.group == of);
+            format!("{} photos", photos.map(TileInfo::count).sum::<usize>())
+          }
+          None => "not grouped".into(),
+        });
+        heads.push(
+          place(from.left, from.top - grid.layout.head, to.left + to.width)
+            .h(px(14.0))
+            .flex()
+            .items_center()
+            .gap(px(8.0))
+            .text_size(SMALL)
+            .line_height(px(14.0))
+            .when(of.is_none(), |head| head.text_color(rgb(DIM)))
+            .children(text.map(|text| div().min_w_0().truncate().child(text)))
+            .when(of.is_some(), |head| head.child(div().flex_1().h(px(1.0)).bg(rgb(EDGE)))),
+        );
+      }
+    }
+    (frames, heads)
+  }
+
+  /// How many photos are in a stack, which opens and closes it.
+  fn stack_button(&self, index: usize, cx: &mut Context<Self>) -> Option<impl IntoElement + use<>> {
+    let info = self
+      .grid
+      .tiles
+      .get(index)
+      .filter(|info| info.size > 1 && info.index == 0)?;
+    let (arrow, color, back) = if info.is_open {
+      ("icons/chevron-up.svg", BACK, rgb(BLUE))
+    } else {
+      ("icons/chevron-right.svg", 0xffffff, rgba(0x000000c8))
+    };
+    Some(
+      div()
+        .id(("stack", index))
+        .absolute()
+        .left(px(6.0))
+        .bottom(px(6.0))
+        .h(px(18.0))
+        .flex()
+        .items_center()
+        .gap(px(3.0))
+        .pl(px(6.0))
+        .pr(px(4.0))
+        .bg(back)
+        .text_color(rgb(color))
+        .child(info.size.to_string())
+        .child(icon(arrow).size(px(11.0)).text_color(rgb(color)))
+        .tooltip(tip(
+          if info.is_open { "close stack" } else { "open stack" },
+          &ToggleStack,
+        ))
+        // Its click isn't also a click on the photo.
+        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+        .on_click(cx.listener(move |this, _, window, cx| {
+          cx.stop_propagation();
+          window.focus(&this.photos_focus, cx);
+          this.toggle_stack(index, cx);
+        })),
+    )
+  }
+
   fn tile(&self, index: usize, group: &Rc<[String]>, cx: &mut Context<Self>) -> impl IntoElement + use<> {
     let photo = self.grid.shown[index].clone();
     let image = self.library.update(cx, |library, cx| library.tile_image(&photo, cx));
-    let picked = self.library.read(cx).collections.is_select(&photo);
+    let under = self.grid.under.get(&index).cloned();
+    let is_stack = under.is_some();
+    let photos = under.unwrap_or_else(|| Rc::new([photo.clone()]));
+    let collections = &self.library.read(cx).collections;
+    let picked = photos.iter().all(|photo| collections.is_select(photo));
+    let edges = is_stack.then(|| {
+      [(4.0, 0x7d8590), (8.0, 0x59616b)].map(|(inset, color)| {
+        let edge = div().absolute().left(px(inset)).right(px(inset)).h(px(1.0));
+        edge.top(px(-0.75 * inset)).bg(rgb(color))
+      })
+    });
     let selected = self.is_selected(index, &photo);
     let rect = self.grid.layout.rect(index);
     let motion = self.grid.motions.get(&index);
@@ -591,7 +885,7 @@ impl SearchWindow {
     let dragged = if selected && !group.is_empty() {
       Dragged(group.clone())
     } else {
-      Dragged(Rc::new([photo.clone()]))
+      Dragged(photos.clone())
     };
     let pick = div()
       .id(("pick", index))
@@ -625,12 +919,12 @@ impl SearchWindow {
       // Its click isn't also a click on the photo.
       .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
       .on_click(cx.listener({
-        let photo = photo.clone();
+        let (photo, under) = (photo.clone(), photos.clone());
         move |this, _, window, cx| {
           // On a selected photo, it's for all of them.
           let mut photos = this.targets(cx);
           if !photos.contains(&photo) {
-            photos = vec![photo.clone()];
+            photos = under.to_vec();
             this.grid.group.clear();
             this.grid.anchor = None;
           }
@@ -655,6 +949,7 @@ impl SearchWindow {
           .w_full()
           .h(px(rect.height))
           .bg(rgb(HOVER))
+          .children(edges.into_iter().flatten())
           .when_some(image, |frame, image| {
             frame.child(
               img(image)
@@ -667,7 +962,8 @@ impl SearchWindow {
           .when(selected, |frame| {
             frame.child(div().absolute().inset(px(-3.0)).border_2().border_color(rgb(BLUE)))
           })
-          .child(pick),
+          .child(pick)
+          .children(self.stack_button(index, cx)),
       )
       .child(
         div()

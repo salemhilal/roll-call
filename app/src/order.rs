@@ -162,7 +162,7 @@ fn shorten(features: &[f32]) -> Vec<f32> {
   short
 }
 
-fn dot(a: &[f32], b: &[f32]) -> f32 {
+pub fn dot(a: &[f32], b: &[f32]) -> f32 {
   // In lanes, which the compiler can add up side by side.
   let mut sums = [0.0; LANES];
   for (a, b) in a.as_chunks::<LANES>().0.iter().zip(b.as_chunks::<LANES>().0) {

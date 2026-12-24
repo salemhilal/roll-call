@@ -6,7 +6,11 @@ use std::ops::Range;
 const SIDE: f32 = 12.0;
 pub const TOP: f32 = 10.0;
 /// The line for a photo's name, under it.
-const LABEL: f32 = 20.0;
+pub const LABEL: f32 = 20.0;
+/// Above each row, if photos are in groups: a line over each group.
+const HEAD: f32 = 24.0;
+/// Between groups.
+const APART: f32 = 24.0;
 
 /// In points, from the top left of everything laid out.
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
@@ -45,22 +49,36 @@ pub struct Layout {
   /// The photos' height, without their names.
   pub height: f32,
   gap: f32,
+  /// The space above the photos of each row.
+  pub head: f32,
 }
 
 impl Layout {
   /// Fills each row of a grid this wide with as many photos of these shapes, width over height, as fit. One too wide
   /// for a row is narrowed to it.
+  #[cfg(test)]
   pub fn new(aspects: impl Iterator<Item = f32>, width: f32, height: f32) -> Self {
+    Self::grouped(aspects.map(|aspect| (aspect, None)), false, width, height)
+  }
+
+  /// The same, with some space between photos that are in different groups, and above each row for what's about them.
+  pub fn grouped(photos: impl Iterator<Item = (f32, Option<u32>)>, has_groups: bool, width: f32, height: f32) -> Self {
     let available = width - 2.0 * SIDE;
     // Larger photos are further apart.
     let gap = (height / 19.0).clamp(4.0, 16.0);
     let mut layout = Layout {
       height,
       gap,
+      head: if has_groups { HEAD } else { 0.0 },
       ..Default::default()
     };
     let (mut start, mut left) = (0, 0.0);
-    for aspect in aspects {
+    let mut last = None;
+    for (aspect, group) in photos {
+      if last.is_some_and(|last| last != group) && left > 0.0 {
+        left += APART - gap;
+      }
+      last = Some(group);
       let (index, width) = (layout.tiles.len(), (aspect * height).min(available));
       if index > start && left + width > available {
         layout.rows.push(start..index);
@@ -77,7 +95,7 @@ impl Layout {
 
   /// From the top of a row to the top of the next.
   pub fn row_space(&self) -> f32 {
-    self.height + LABEL + self.gap
+    self.head + self.height + LABEL + self.gap
   }
 
   /// The height of everything.
@@ -90,7 +108,7 @@ impl Layout {
     let (left, width) = self.tiles[index];
     Rect {
       left,
-      top: TOP + self.row_of(index) as f32 * self.row_space(),
+      top: TOP + self.row_of(index) as f32 * self.row_space() + self.head,
       width,
       height: self.height,
     }
@@ -173,6 +191,13 @@ mod tests {
     assert_eq!((layout.beside(1, -1), layout.beside(4, 1)), (None, None));
     assert_eq!(layout.total(), TOP + 400.0);
     let empty = Layout::new(std::iter::empty(), 100.0, 10.0);
+    // The third photo is in another group, further from the second.
+    let groups = [Some(0), Some(0), None, None].map(|group| (20.0 / 76.0, group));
+    let grouped = Layout::grouped(groups.into_iter(), true, 100.0 + 2.0 * SIDE, 76.0);
+    assert_eq!(grouped.rows, [0..3, 3..4]);
+    assert_eq!(grouped.rect(2).left, SIDE + 20.0 + 4.0 + 20.0 + APART);
+    assert_eq!(grouped.rect(3).top, TOP + 100.0 + 2.0 * HEAD);
+    assert_eq!(grouped.at(SIDE + 1.0, grouped.rect(3).top - 2.0), None);
     assert!(empty.rows.is_empty() && empty.between(0.0, 100.0).is_empty() && empty.at(0.0, 0.0).is_none());
   }
 

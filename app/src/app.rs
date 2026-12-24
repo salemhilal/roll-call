@@ -12,7 +12,7 @@ use crate::native::{MenuBarItem, MenuCommand};
 use crate::style;
 use crate::window::{
   self, AddCatalog, AddFolder, CloseViewer, Copy, CopyPath, FocusGrid, SearchWindow, SelectAll, SelectRight,
-  ShowInFinder, ToggleSearch, ToggleSelect, ToggleViewer, TurnLeft, TurnRight,
+  ShowInFinder, ToggleSearch, ToggleSelect, ToggleStack, ToggleViewer, TurnLeft, TurnRight,
 };
 
 actions!(rclip_mac, [Quit, CloseWindow, ShowSettings, UpdateIndex]);
@@ -33,7 +33,7 @@ fn open_window(library: &Entity<Library>, cx: &mut App) {
         size(px(1100.0), px(760.0)),
         cx,
       ))),
-      window_min_size: Some(size(px(820.0), px(480.0))),
+      window_min_size: Some(size(px(940.0), px(480.0))),
       ..Default::default()
     };
     let library = library.clone();
@@ -142,6 +142,7 @@ pub fn run(in_background: bool) {
       Menu::new("Photo").items([
         MenuItem::action("View", ToggleViewer),
         MenuItem::action("Add to or Remove from Selects", ToggleSelect),
+        MenuItem::action("Open or Close Stack", ToggleStack),
         MenuItem::separator(),
         MenuItem::action("Rotate Left", TurnLeft),
         MenuItem::action("Rotate Right", TurnRight),

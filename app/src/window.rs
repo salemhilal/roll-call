@@ -3,6 +3,7 @@
 mod dialog;
 mod export;
 mod grid;
+mod grouping;
 mod settings;
 
 use std::cell::Cell;
@@ -19,10 +20,12 @@ use gpui_kit::prelude::FluentBuilder;
 use gpui_kit::*;
 
 use self::grid::{Dragged, Grid};
+use self::grouping::Grouping;
 use crate::catalog::is_catalog;
 use crate::collections::Gallery;
 use crate::engine::Query;
 use crate::folders::Place;
+use crate::group::Layer;
 use crate::layout::Layout;
 use crate::library::{Library, ROW_HEIGHTS, Settings};
 use crate::order::Order;
@@ -63,6 +66,7 @@ actions!(
     AddCatalog,
     NewGallery,
     ToggleSelect,
+    ToggleStack,
     RemoveFromGallery,
     Copy,
     CopyPath,
@@ -104,6 +108,11 @@ struct OpenFolder(String);
 #[action(namespace = photos, no_json)]
 struct SetOrder(Order);
 
+/// Sets how alike the photos of a group are, for the layer at this index.
+#[derive(Clone, PartialEq, Debug, Action)]
+#[action(namespace = photos, no_json)]
+struct SetLayer(usize, Layer);
+
 /// Sets how many photos searches find.
 #[derive(Clone, PartialEq, Debug, Action)]
 #[action(namespace = photos, no_json)]
@@ -132,6 +141,8 @@ pub fn key_bindings() -> Vec<KeyBinding> {
     KeyBinding::new("cmd-]", TurnRight, photos),
     // As Lightroom's Quick Collection.
     KeyBinding::new("b", ToggleSelect, photos),
+    // As Lightroom's stacks.
+    KeyBinding::new("s", ToggleStack, photos),
     KeyBinding::new("cmd-c", Copy, photos),
     // As in Finder.
     KeyBinding::new("alt-cmd-c", CopyPath, photos),
@@ -174,6 +185,7 @@ pub struct SearchWindow {
   sliding: bool,
   /// The mouse went down where dragging moves the window.
   moving_window: bool,
+  grouping: Grouping,
 }
 
 impl SearchWindow {
@@ -223,6 +235,7 @@ impl SearchWindow {
       slider: Rc::default(),
       sliding: false,
       moving_window: false,
+      grouping: Grouping::default(),
     }
   }
 
@@ -233,22 +246,9 @@ impl SearchWindow {
     folders::nearest_shown(self.folder.as_ref()?, &library.sources, &library.results)
   }
 
+  /// The photos in the grid. Those under others in closed stacks aren't.
   fn photos<'a>(&self, cx: &'a App) -> Vec<&'a String> {
-    let library = self.library.read(cx);
-    match (self.view, &self.shown_folder(cx)) {
-      (View::Search, Some(folder)) => library
-        .results
-        .iter()
-        .filter(|photo| folder.contains(&library.sources, photo))
-        .collect(),
-      (View::Search, None) => library.results.iter().collect(),
-      (View::Selects, _) => library.collections.selects.iter().collect(),
-      (View::Gallery(index), _) => library
-        .collections
-        .galleries
-        .get(index)
-        .map_or(Vec::new(), |gallery| gallery.photos.iter().collect()),
-    }
+    self.tiles(cx).into_iter().map(|tile| tile.photo).collect()
   }
 
   fn selected_photo(&self, cx: &App) -> Option<String> {
@@ -272,6 +272,11 @@ impl SearchWindow {
 
   fn open_viewer(&mut self, window: &mut Window, cx: &mut Context<Self>) {
     if self.selected_photo(cx).is_some() {
+      // The viewer goes through the photos of the stack too.
+      let is_closed = |tile: &grid::Tile| !tile.under.is_empty();
+      if self.grid.group.len() < 2 && self.tiles(cx).get(self.selected).is_some_and(is_closed) {
+        self.toggle_stack(self.selected, cx);
+      }
       self.viewing = true;
       window.focus(&self.viewer, cx);
       cx.notify();
@@ -666,6 +671,11 @@ impl SearchWindow {
       .on_action(cx.listener(|this, _: &TurnRight, window, cx| this.turn(1, window, cx)))
       .on_action(cx.listener(|this, _: &ToggleSelect, window, cx| {
         this.pick(&this.targets(cx), window, cx);
+      }))
+      .on_action(cx.listener(|this, _: &ToggleStack, _, cx| {
+        if !this.viewing {
+          this.toggle_stack(this.selected, cx);
+        }
       }))
       .on_action(cx.listener(|this, _: &RemoveFromGallery, window, cx| this.remove_from_gallery(window, cx)))
       .on_action(cx.listener(|this, _: &Copy, _, cx| {
@@ -1123,7 +1133,7 @@ impl SearchWindow {
     let title = |name: String| div().flex_1().min_w_0().truncate().child(name);
     let settings = self.library.read(cx).settings();
     let (results, order) = (settings.results, settings.order);
-    let (hide_black, hide_duplicates) = (settings.hide_black, settings.hide_duplicates);
+    let (hide_blank, hide_duplicates) = (settings.hide_blank, settings.hide_duplicates);
     let header = match (self.view, &self.naming) {
       (View::Search, _) => header
         .child(Self::control(self.search_field(window, cx)).flex_1().min_w_0())
@@ -1137,9 +1147,10 @@ impl SearchWindow {
             |this, event: &ClickEvent, window, cx| this.show_header_menu(this.order_menu(cx), event, window, cx),
           )),
         ))
+        .child(Self::control(self.grouping_button(window, cx)))
         .child(Self::control(
-          switch("hide-black", "hide black", hide_black)
-            .on_click(cx.listener(|this, _, _, cx| this.toggle_hide_black(cx))),
+          switch("hide-blank", "hide blank", hide_blank)
+            .on_click(cx.listener(|this, _, _, cx| this.toggle_hide_blank(cx))),
         ))
         .child(Self::control(
           switch("hide-dupes", "hide dupes", hide_duplicates)
@@ -1330,6 +1341,11 @@ impl SearchWindow {
               .map(|status| div().min_w_0().pr(px(8.0)).child(status)),
           )
           .children(score.map(|score| div().flex_none().pr(px(8.0)).text_color(rgb(DIM)).child(score)))
+          .children(
+            self
+              .stack_position()
+              .map(|stack| div().flex_none().pr(px(8.0)).text_color(rgb(DIM)).child(stack)),
+          )
           .child(
             div()
               .flex_none()
@@ -1393,8 +1409,8 @@ impl SearchWindow {
     Some(format!("score {score:.3}"))
   }
 
-  fn toggle_hide_black(&mut self, cx: &mut Context<Self>) {
-    self.change_search(cx, |settings| settings.hide_black = !settings.hide_black);
+  fn toggle_hide_blank(&mut self, cx: &mut Context<Self>) {
+    self.change_search(cx, |settings| settings.hide_blank = !settings.hide_blank);
   }
 
   fn toggle_hide_duplicates(&mut self, cx: &mut Context<Self>) {
@@ -1467,6 +1483,9 @@ impl SearchWindow {
               if this.sliding && event.pressed_button == Some(MouseButton::Left) {
                 this.slide(event.position.x, cx);
               }
+              if event.pressed_button == Some(MouseButton::Left) {
+                this.drag_range(event.position.x, cx);
+              }
               this.drag_marquee(event, cx);
             });
           }
@@ -1478,6 +1497,7 @@ impl SearchWindow {
                 this.library.update(cx, |library, _| library.save_settings());
                 cx.notify();
               }
+              this.end_range(cx);
               this.end_marquee(cx);
             });
           }
@@ -1514,13 +1534,14 @@ impl SearchWindow {
     let photo = self.selected_photo(cx);
     let position = photo.is_some().then(|| match self.grid.group.len() {
       0 | 1 => format!("{}/{count}", self.selected + 1),
-      group => format!("{group} selected"),
+      _ => format!("{} selected", self.targets(cx).len()),
     });
     let several = self.grid.group.len() > 1;
     // About one photo, which several aren't.
     let photo = photo.filter(|_| !several);
     let path = photo.as_ref().map(|photo| library.short_path(photo).to_string());
     let score = photo.as_ref().and_then(|photo| self.score(photo, cx));
+    let stack = photo.as_ref().and_then(|_| self.stack_position());
     let status = library.engine_status.as_ref().unwrap_or(&library.index_status).clone();
     div()
       .flex_none()
@@ -1541,6 +1562,7 @@ impl SearchWindow {
       }))
       .children(path.map(|path| div().min_w_0().truncate().child(path)))
       .children(score.map(|score| div().flex_none().child(score)))
+      .children(stack.map(|stack| div().flex_none().child(stack)))
       .child(div().flex_1())
       .children(self.export_status(cx))
       .when(library.is_busy(), |line| {
@@ -1639,6 +1661,7 @@ impl Render for SearchWindow {
         this.viewing = false;
         this.exporting = None;
         this.settings_open = false;
+        this.grouping.is_open = false;
         if this.view == View::Search && this.input.focus_handle(cx).is_focused(window) {
           window.focus(&this.photos_focus, cx);
         } else {
@@ -1661,6 +1684,7 @@ impl Render for SearchWindow {
       .on_action(cx.listener(|this, &SetOrder(order): &SetOrder, _, cx| {
         this.change_search(cx, |settings| settings.order = order);
       }))
+      .on_action(cx.listener(|this, &SetLayer(index, layer): &SetLayer, _, cx| this.set_layer(index, layer, cx)))
       .on_action(cx.listener(|this, LocateSource(source): &LocateSource, window, cx| {
         this.locate_source(source.clone(), window, cx)
       }))
@@ -1707,6 +1731,7 @@ impl Render for SearchWindow {
           .child(self.status(cx)),
       )
       .children(viewer)
+      .children(self.grouping_panel(window, cx))
       .children(self.export_dialog(cx))
       .children(self.settings_dialog(cx))
   }
@@ -2272,9 +2297,205 @@ mod tests {
     window.update(cx, |this, cx| this.toggle_hide_duplicates(cx));
     let saved: Settings = crate::store::load(&directory.path().join("settings.json")).unwrap();
     assert_eq!(
-      (saved.results, saved.hide_black, saved.hide_duplicates),
+      (saved.results, saved.hide_blank, saved.hide_duplicates),
       (250, false, true)
     );
+  }
+
+  /// Results in stacks of 1, 2 and 3 with their covers in one group, and then 7 in a stack and 8, 9 in none.
+  fn stacks(window: &Entity<SearchWindow>, cx: &mut ::gpui::VisualTestContext) {
+    let photos = ["a/1", "b/2", "a/3", "a/4", "a/5", "b/6", "b/7", "a/8", "a/9"];
+    let places = [0, 1, 1, 2, 2, 2, 3, 4, 5].map(|stack| crate::group::Place {
+      stack,
+      group: (stack < 3).then_some(0),
+    });
+    window.update(cx, |this, cx| {
+      this.library.update(cx, |library, cx| {
+        library.set_found(crate::group::Found {
+          photos: photos.map(|photo| format!("/photos/{photo}.jpg")).into(),
+          places: places.into(),
+          examples: Vec::new(),
+        });
+        cx.notify();
+      })
+    });
+    cx.run_until_parked();
+  }
+
+  /// The photos in the grid, without their folders.
+  fn shown(window: &Entity<SearchWindow>, cx: &mut ::gpui::VisualTestContext) -> String {
+    cx.run_until_parked();
+    window.read_with(cx, |this, cx| {
+      let name = |photo: &String| file_name(photo).replace(".jpg", "");
+      this.photos(cx).into_iter().map(name).collect()
+    })
+  }
+
+  fn targets(window: &Entity<SearchWindow>, cx: &mut ::gpui::VisualTestContext) -> String {
+    cx.run_until_parked();
+    window.read_with(cx, |this, cx| {
+      let name = |photo: &String| file_name(photo).replace(".jpg", "");
+      this.targets(cx).iter().map(name).collect()
+    })
+  }
+
+  #[::gpui::test]
+  fn a_closed_stack_is_all_of_its_photos(cx: &mut ::gpui::TestAppContext) {
+    let (window, _directory, cx) = open(cx);
+    stacks(&window, cx);
+    assert_eq!(shown(&window, cx), "124789");
+    cx.simulate_keystrokes("right right");
+    assert_eq!(targets(&window, cx), "456");
+    window.read_with(cx, |this, _| assert_eq!(this.stack_position().unwrap(), "3 in stack"));
+    cx.simulate_keystrokes("b");
+    let selects = |cx: &mut ::gpui::VisualTestContext| {
+      window.read_with(cx, |this, cx| this.library.read(cx).collections.selects.len())
+    };
+    assert_eq!(selects(cx), 3);
+    cx.simulate_keystrokes("shift-left");
+    assert_eq!(targets(&window, cx), "23456");
+    cx.simulate_keystrokes("cmd-a");
+    assert_eq!(targets(&window, cx), "123456789");
+    // The box on a photo that isn't selected is for its whole stack too.
+    cx.simulate_keystrokes("escape left left left");
+    let tile = window.read_with(cx, |this, _| this.grid.layout.rect(2));
+    let place = window.read_with(cx, |this, _| {
+      on_screen(this, tile.left + tile.width - 12.0, tile.top + 12.0)
+    });
+    cx.simulate_click(place, Modifiers::default());
+    assert_eq!(selects(cx), 0);
+  }
+
+  #[::gpui::test]
+  fn stacks_open_and_close(cx: &mut ::gpui::TestAppContext) {
+    let (window, _directory, cx) = open(cx);
+    stacks(&window, cx);
+    let button = |index: usize, cx: &mut ::gpui::VisualTestContext| {
+      // Photos on their way to their places are clicked where they are.
+      window.update(cx, |this, cx| {
+        this.grid.finish_moving();
+        cx.notify();
+      });
+      cx.run_until_parked();
+      let place = window.read_with(cx, |this, _| {
+        let tile = this.grid.layout.rect(index);
+        on_screen(this, tile.left + 14.0, tile.top + tile.height - 14.0)
+      });
+      cx.simulate_click(place, Modifiers::default());
+      cx.run_until_parked();
+    };
+    button(1, cx);
+    assert_eq!(shown(&window, cx), "1234789");
+    assert_eq!(targets(&window, cx), "2");
+    cx.simulate_keystrokes("right");
+    window.read_with(cx, |this, _| assert_eq!(this.stack_position().unwrap(), "2/2 in stack"));
+    // The one under the button of a closed stack is selected with it, and when it's closed by its last photo.
+    cx.simulate_keystrokes("s");
+    assert_eq!(
+      (shown(&window, cx), targets(&window, cx)),
+      ("124789".into(), "23".into())
+    );
+    // A photo that isn't in one has nothing to open.
+    cx.simulate_keystrokes("left s");
+    assert_eq!(shown(&window, cx), "124789");
+    // The viewer goes through the photos of the stack.
+    cx.simulate_keystrokes("right right space right right");
+    assert_eq!(
+      (shown(&window, cx), targets(&window, cx)),
+      ("12456789".into(), "6".into())
+    );
+    cx.simulate_keystrokes("escape");
+    button(2, cx);
+    assert_eq!(
+      (shown(&window, cx), targets(&window, cx)),
+      ("124789".into(), "456".into())
+    );
+  }
+
+  #[::gpui::test]
+  fn stacks_only_have_the_photos_in_the_chosen_folder(cx: &mut ::gpui::TestAppContext) {
+    let (window, _directory, cx) = open(cx);
+    stacks(&window, cx);
+    let show = |folder: &str, cx: &mut ::gpui::VisualTestContext| {
+      let place = place(folder);
+      window.update_in(cx, |this, window, cx| this.show_folder(Some(place), window, cx));
+      shown(&window, cx)
+    };
+    assert_eq!(show("/photos/a", cx), "13489");
+    cx.simulate_keystrokes("right right");
+    assert_eq!(targets(&window, cx), "45");
+    assert_eq!(show("/photos/b", cx), "267");
+    assert_eq!(targets(&window, cx), "2");
+  }
+
+  #[::gpui::test]
+  fn grouping_keeps_the_selection(cx: &mut ::gpui::TestAppContext) {
+    let (window, _directory, cx) = open(cx);
+    stacks(&window, cx);
+    window.update(cx, |this, cx| {
+      this.library.update(cx, |library, _| {
+        let photos = library.results.clone();
+        library.set_found(photos.into());
+      });
+      this.select(5, cx);
+    });
+    assert_eq!(targets(&window, cx), "6");
+    // It's under the top of its stack now.
+    stacks(&window, cx);
+    assert_eq!(targets(&window, cx), "456");
+    window.read_with(cx, |this, _| assert_eq!(this.selected, 2));
+  }
+
+  #[::gpui::test]
+  fn the_panel_sets_the_layers(cx: &mut ::gpui::TestAppContext) {
+    let (window, directory, cx) = open(cx);
+    let saved = || -> Settings { crate::store::load(&directory.path().join("settings.json")).unwrap() };
+    let click = |place: Point<Pixels>, cx: &mut ::gpui::VisualTestContext| {
+      cx.simulate_click(place, Modifiers::default());
+      cx.run_until_parked();
+    };
+    let button = window.read_with(cx, |this, _| this.grouping.button_place());
+    click(button, cx);
+    assert_eq!(saved().layers, [Layer::next(0)]);
+    // The first layer is 172 high, and "+ add layer" is under it.
+    let (left, top) = window.read_with(cx, |this, _| this.grouping.panel_place());
+    let at = |x: f32, y: f32| point(left + px(x), top + px(y));
+    let mut added = false;
+    for y in (150..230).step_by(8) {
+      click(at(30.0, y as f32), cx);
+      if saved().layers.len() == 2 {
+        added = true;
+        break;
+      }
+    }
+    assert!(added);
+    // Dragging the lower end of the second one's range.
+    let on_track = |percent: u8, cx: &mut ::gpui::VisualTestContext| {
+      window.read_with(cx, |this, _| this.grouping.on_track(1, percent))
+    };
+    let (from, to) = (on_track(60, cx), on_track(52, cx));
+    cx.simulate_mouse_down(from, MouseButton::Left, Modifiers::default());
+    cx.simulate_mouse_move(to, Some(MouseButton::Left), Modifiers::default());
+    assert_eq!(saved().layers[1], Layer::next(1));
+    cx.simulate_mouse_up(to, MouseButton::Left, Modifiers::default());
+    cx.run_until_parked();
+    assert_eq!((saved().layers[1].least, saved().layers[1].most), (52, 75));
+    // The ends can't pass each other.
+    let far = on_track(100, cx);
+    let from = on_track(52, cx);
+    cx.simulate_mouse_down(from, MouseButton::Left, Modifiers::default());
+    cx.simulate_mouse_move(far, Some(MouseButton::Left), Modifiers::default());
+    cx.simulate_mouse_up(far, MouseButton::Left, Modifiers::default());
+    cx.run_until_parked();
+    assert_eq!((saved().layers[1].least, saved().layers[1].most), (74, 75));
+    cx.simulate_keystrokes("escape");
+    window.read_with(cx, |this, _| assert!(!this.grouping.is_open));
+  }
+
+  #[test]
+  fn older_settings_still_hide_black_photos() {
+    let settings: Settings = serde_json::from_str(r#"{"hide_black": true}"#).unwrap();
+    assert!(settings.hide_blank && settings.layers.is_empty());
   }
 
   fn command() -> Modifiers {

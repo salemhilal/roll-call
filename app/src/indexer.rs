@@ -165,7 +165,7 @@ pub fn run(source: &str, options: &[&str]) -> Result<()> {
         send(&Message::Cancelled);
         return Ok(());
       }
-      facts_db.facts(some, workers)?;
+      facts_db.facts(some, workers, true)?;
       done += some.len();
       send(&Message::Facts {
         done,

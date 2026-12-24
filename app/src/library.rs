@@ -15,8 +15,9 @@ use serde::{Deserialize, Serialize};
 use crate::catalog::{Catalog, is_catalog};
 use crate::collections::Collections;
 use crate::engine::{self, Engine, Query};
-use crate::facts::{FactsDb, Picker};
+use crate::facts::{Facts, FactsDb, Picker};
 use crate::folders::{self, Source};
+use crate::group::{self, Example, Found, LAYERS, Layer, Likeness, Place};
 use crate::indexer::Message;
 use crate::missing;
 use crate::missing::Missing;
@@ -60,7 +61,11 @@ pub struct Settings {
   /// How many photos a search finds, at most.
   pub results: usize,
   pub order: Order,
-  pub hide_black: bool,
+  /// How results are grouped, if they are.
+  pub layers: Vec<Layer>,
+  /// It used to hide only black photos.
+  #[serde(alias = "hide_black")]
+  pub hide_blank: bool,
   pub hide_duplicates: bool,
   /// The sidebar shows only the folders of the selected photos.
   pub condensed: bool,
@@ -81,13 +86,22 @@ impl Default for Settings {
       results: 500,
       order: Order::default(),
       condensed: false,
-      hide_black: false,
+      layers: Vec::new(),
+      hide_blank: false,
       hide_duplicates: false,
       export: export::Options::default(),
       watch: true,
       check_hours: Some(6),
       pause_in_low_power: true,
     }
+  }
+}
+
+impl Settings {
+  /// Whether searches need to know more about photos than what's in the index.
+  fn needs_facts(&self) -> bool {
+    let by_facts = self.layers.iter().any(|layer| layer.by != Likeness::Anything);
+    self.hide_blank || self.hide_duplicates || by_facts
   }
 }
 
@@ -102,7 +116,8 @@ pub struct Request {
   missing: Vec<String>,
   limit: usize,
   order: Order,
-  hide_black: bool,
+  layers: Vec<Layer>,
+  hide_blank: bool,
   hide_duplicates: bool,
 }
 
@@ -135,7 +150,7 @@ pub enum Update {
   Ready,
   Failed(String),
   /// For the search with this number.
-  Results(u64, Result<Vec<String>, String>),
+  Results(u64, Result<Found, String>),
   Catalog(String, anyhow::Result<Arc<Catalog>>),
   /// How well the photos that this search may show match it.
   Scores(u64, HashMap<String, f32>),
@@ -189,6 +204,11 @@ pub struct Library {
   pub results_query: Query,
   /// The order they're in.
   pub results_order: Order,
+  /// How they're grouped.
+  pub results_layers: Vec<Layer>,
+  /// See `Found`.
+  places: Vec<Place>,
+  pub examples: Vec<Option<[(u8, String, String); 2]>>,
   pub collections: Collections,
   collections_file: PathBuf,
   folders_file: PathBuf,
@@ -254,7 +274,7 @@ fn search(
   measured: &mut HashSet<String>,
 ) -> anyhow::Result<Option<Request>> {
   let start = Instant::now();
-  let filtering = request.hide_black || request.hide_duplicates;
+  let filtering = request.hide_blank || request.hide_duplicates;
   // More, to have enough left once some are hidden.
   let ranked = if filtering { request.limit * 3 } else { request.limit };
   let is_missing = |photo: &str| request.missing.iter().any(|folder| folders::contains(folder, photo));
@@ -262,24 +282,20 @@ fn search(
   let scores = engine.search(&request.query, &wanted, ranked)?;
   let mut ranked: Vec<String> = scores.iter().map(|(photo, _)| photo.clone()).collect();
   updates.unbounded_send(Update::Scores(request.number, scores.into_iter().collect()))?;
-  let report = |photos: Vec<String>| -> anyhow::Result<()> {
-    Ok(updates.unbounded_send(Update::Results(request.number, Ok(photos)))?)
-  };
-  // Then they're shown by how well they match until they're in order.
-  let is_slow = |photos: &[String]| request.order == Order::Similar && photos.len() > order::MANY;
+  let report =
+    |found: Found| -> anyhow::Result<()> { Ok(updates.unbounded_send(Update::Results(request.number, Ok(found)))?) };
   // Which photos are found is up to how well they match, whatever order they're in then.
+  let mut found = Found::default();
   if !filtering {
-    if is_slow(&ranked) {
-      report(ranked.clone())?;
-    }
-    ranked = match put_in_order(engine, ranked, request.order, searches)? {
-      Ok(ranked) => ranked,
+    found = match arrange(engine, facts, ranked, request, searches, updates, &report)? {
+      Ok(found) => found,
       Err(newer) => return Ok(Some(newer)),
     };
+    ranked = found.photos.clone();
   }
-  let mut picker = Picker::new(request.hide_black, request.hide_duplicates);
+  let mut picker = Picker::new(request.hide_blank, request.hide_duplicates);
   // In another order, the first ones aren't known before all are.
-  let mut shown = request.order != Order::Match;
+  let mut shown = request.order != Order::Match || !request.layers.is_empty();
   for (index, photos) in ranked.chunks(FIRST_SHOWN).enumerate() {
     if index > 0
       && let Ok(newer) = searches.try_recv()
@@ -293,7 +309,8 @@ fn search(
       .cloned()
       .collect();
     if filtering {
-      let facts = facts.facts(photos, 8)?;
+      // The indexer sees to what an earlier version didn't keep: reading that much now would take long.
+      let facts = facts.facts(photos, 8, false)?;
       let known = photos.iter().zip(&facts).filter_map(|(photo, facts)| {
         let facts = facts.as_ref()?;
         Some((photo.clone(), (facts.width, facts.height)))
@@ -308,27 +325,131 @@ fn search(
       // Not if the rest will be there in no time: a short list would only flash by.
       if !shown && picker.photos.len() >= FIRST_SHOWN && start.elapsed() > SOON {
         shown = true;
-        report(picker.photos.clone())?;
+        report(picker.photos.clone().into())?;
       }
     } else {
       updates.unbounded_send(Update::Sizes(thumbs::sizes(&new)))?;
       if index == 0 {
-        report(ranked.clone())?;
+        report(std::mem::take(&mut found))?;
       }
     }
     measured.extend(new);
   }
   if filtering || ranked.is_empty() {
     picker.photos.truncate(request.limit);
-    if is_slow(&picker.photos) {
-      report(picker.photos.clone())?;
-    }
-    match put_in_order(engine, picker.photos, request.order, searches)? {
-      Ok(photos) => report(photos)?,
+    match arrange(engine, facts, picker.photos, request, searches, updates, &report)? {
+      Ok(found) => report(found)?,
       Err(newer) => return Ok(Some(newer)),
     }
   }
   Ok(None)
+}
+
+/// Groups the photos, best match first, and puts them in the order asked for. Returns a newer search if one was asked
+/// for in the meantime.
+fn arrange(
+  engine: &Engine,
+  facts: &mut FactsDb,
+  photos: Vec<String>,
+  request: &Request,
+  searches: &mpsc::Receiver<Request>,
+  updates: &UnboundedSender<Update>,
+  report: &dyn Fn(Found) -> anyhow::Result<()>,
+) -> anyhow::Result<Result<Found, Request>> {
+  let start = Instant::now();
+  // If it takes long, they're shown by how well they match in the meantime, with the shapes of the first ones known.
+  let report = |photos: Vec<String>| {
+    let sizes = thumbs::sizes(&photos[..photos.len().min(FIRST_SHOWN)]);
+    updates.unbounded_send(Update::Sizes(sizes))?;
+    report(photos.into())
+  };
+  let mut shown = photos.is_empty();
+  if request.order == Order::Similar && photos.len() > order::MANY {
+    shown = true;
+    report(photos.clone())?;
+  }
+  let Some(first) = request.layers.first() else {
+    return Ok(put_in_order(engine, photos, request.order, searches)?.map(Found::from));
+  };
+
+  let mut newer = None;
+  let mut stop = || {
+    if !shown && start.elapsed() > SOON {
+      shown = true;
+      // If the app is gone, this ends soon anyway.
+      let _ = report(photos.clone());
+    }
+    newer = searches.try_recv().ok();
+    newer.is_some()
+  };
+  let grouped = (|| -> anyhow::Result<Option<_>> {
+    let Some(features) = features(engine, facts, &photos, first.by, &mut stop)? else {
+      return Ok(None);
+    };
+    let Some(stacks) = group::group(&features, *first, &mut stop) else {
+      return Ok(None);
+    };
+    let named = |photos: &[String], examples: Option<[Example; 2]>| {
+      examples.map(|ends| ends.map(|(percent, a, b)| (percent, photos[a].clone(), photos[b].clone())))
+    };
+    let mut examples = vec![named(&photos, group::examples(&features, *first))];
+    // Of each stack, the best match counts.
+    let tops: Vec<String> = stacks.iter().map(|stack| photos[stack[0]].clone()).collect();
+    let mut groups = Vec::new();
+    if let Some(second) = request.layers.get(1) {
+      let Some(features) = self::features(engine, facts, &tops, second.by, &mut stop)? else {
+        return Ok(None);
+      };
+      let Some(found) = group::group(&features, *second, &mut stop) else {
+        return Ok(None);
+      };
+      groups = found;
+      examples.push(named(&tops, group::examples(&features, *second)));
+    }
+    Ok(Some((stacks, tops, groups, examples)))
+  })()?;
+  let Some((stacks, tops, groups, examples)) = grouped else {
+    return Ok(match newer {
+      Some(newer) => Err(newer),
+      None => Ok(photos.into()),
+    });
+  };
+  let ordered = match put_in_order(engine, tops.clone(), request.order, searches)? {
+    Ok(ordered) => ordered,
+    Err(newer) => return Ok(Err(newer)),
+  };
+  let index: HashMap<&String, usize> = tops.iter().zip(0..).collect();
+  let order: Vec<usize> = ordered.iter().map(|photo| index[photo]).collect();
+  let (order, places) = group::arrange(&stacks, &groups, &order);
+  Ok(Ok(Found {
+    photos: order.into_iter().map(|index| photos[index].clone()).collect(),
+    places,
+    examples,
+  }))
+}
+
+/// What the photos are compared by, or nothing once `stop` says so.
+fn features(
+  engine: &Engine,
+  facts: &mut FactsDb,
+  photos: &[String],
+  by: Likeness,
+  stop: &mut dyn FnMut() -> bool,
+) -> anyhow::Result<Option<group::Features>> {
+  if by == Likeness::Anything {
+    return Ok(Some(engine.features(photos)?.into_iter().map(Some).collect()));
+  }
+  let mut features = Vec::new();
+  for some in photos.chunks(FIRST_SHOWN) {
+    if stop() {
+      return Ok(None);
+    }
+    features.extend(facts.facts(some, 8, true)?.iter().map(|facts| match by {
+      Likeness::Colors => facts.as_ref().map(Facts::colors),
+      _ => facts.as_ref().and_then(Facts::composition),
+    }));
+  }
+  Ok(Some(features))
 }
 
 /// The photos, best match first, in another order, or a newer search if one was asked for in the meantime.
@@ -417,6 +538,8 @@ impl Library {
       Settings::default()
     });
     settings.results = settings.results.clamp(1, MOST_RESULTS);
+    settings.layers.truncate(LAYERS);
+    settings.layers.iter_mut().for_each(|layer| *layer = layer.checked());
     settings.row_height = settings.row_height.clamp(*ROW_HEIGHTS.start(), *ROW_HEIGHTS.end());
     let folders: Vec<String> = store::load(&folders_file)?;
     let turns_file = datadir.join("turns.json");
@@ -449,6 +572,9 @@ impl Library {
       results: Vec::new(),
       results_query: Query::default(),
       results_order: settings.order,
+      results_layers: settings.layers.clone(),
+      places: Vec::new(),
+      examples: Vec::new(),
       collections: store::load(&collections_file)?,
       collections_file,
       folders_file,
@@ -523,14 +649,43 @@ impl Library {
 
   /// Changes how searches work, and searches again.
   pub fn change_search(&mut self, cx: &mut Context<Self>, change: impl FnOnce(&mut Settings)) {
-    let filtered = self.settings.hide_black || self.settings.hide_duplicates;
+    let had_facts = self.settings.needs_facts();
     change(&mut self.settings);
     self.save_settings();
-    if !filtered && (self.settings.hide_black || self.settings.hide_duplicates) {
-      // The indexer hasn't been working out what the filters need.
+    if !had_facts && self.settings.needs_facts() {
+      // The indexer hasn't been working out what that takes.
       self.reindex();
     }
     self.search(self.query.clone(), cx);
+  }
+
+  /// Where each of the results is, if they're grouped.
+  pub fn places(&self) -> Option<&[Place]> {
+    (!self.places.is_empty() && self.places.len() == self.results.len()).then_some(&self.places)
+  }
+
+  /// How many stacks and groups have more than one photo, or stack.
+  /// Nothing until the results are grouped.
+  pub fn count_groups(&self) -> Option<(usize, usize)> {
+    let places = self.places()?;
+    let stacks = places.chunk_by(|a, b| a.stack == b.stack);
+    let groups: HashSet<u32> = places.iter().filter_map(|place| place.group).collect();
+    Some((stacks.filter(|stack| stack.len() > 1).count(), groups.len()))
+  }
+
+  #[cfg(test)]
+  pub fn set_found(&mut self, found: Found) {
+    (self.results, self.places) = (found.photos, found.places);
+  }
+
+  /// Changes a layer and searches again, without saving it: dragging passes through many ranges.
+  pub fn try_layer(&mut self, index: usize, layer: Layer, cx: &mut Context<Self>) {
+    if let Some(old) = self.settings.layers.get_mut(index)
+      && *old != layer
+    {
+      *old = layer;
+      self.search(self.query.clone(), cx);
+    }
   }
 
   pub fn set_export(&mut self, options: export::Options, cx: &mut Context<Self>) {
@@ -579,6 +734,13 @@ impl Library {
       .large
       .get(photo, turns, |library| &mut library.large, cx)
       .or_else(|| self.thumbs.peek(photo))
+  }
+
+  /// The photo at the grid's smaller size, whatever size that draws it.
+  pub fn small_image(&mut self, photo: &str, cx: &mut Context<Self>) -> Option<Arc<RenderImage>> {
+    self
+      .thumbs
+      .get(photo, self.turns(photo), |library| &mut library.thumbs, cx)
   }
 
   pub fn begin_frame(&mut self) {
@@ -815,9 +977,12 @@ impl Library {
         // An older search may finish after something has changed.
         if number == self.search_number {
           match results {
-            Ok(results) => {
-              self.results = results;
+            Ok(found) => {
+              self.results = found.photos;
+              self.places = found.places;
+              self.examples = found.examples;
               self.results_order = self.settings.order;
+              self.results_layers = self.settings.layers.clone();
               self.results_query = self.query.clone();
             }
             Err(error) => {
@@ -900,7 +1065,8 @@ impl Library {
       missing: missing.collect(),
       limit: self.settings.results,
       order: self.settings.order,
-      hide_black: self.settings.hide_black,
+      layers: self.settings.layers.clone(),
+      hide_blank: self.settings.hide_blank,
       hide_duplicates: self.settings.hide_duplicates,
     }
   }
@@ -1261,7 +1427,7 @@ impl Library {
       .args(["-c", "utility"])
       .arg(std::env::current_exe()?)
       .args(["index", folder])
-      .args((self.settings.hide_black || self.settings.hide_duplicates).then_some("--facts"))
+      .args(self.settings.needs_facts().then_some("--facts"))
       // It stops once this closes, which happens when the app quits, however it quits.
       .stdin(Stdio::piped())
       .stdout(Stdio::piped())
