@@ -255,6 +255,17 @@ impl Db {
     Ok(filepaths)
   }
 
+  pub fn vector(&self, filepath: &str) -> Result<Option<Vec<u8>>> {
+    let mut statement =
+      self.connection.prepare_cached("SELECT vector FROM images WHERE filepath = ? AND deleted IS NULL")?;
+    Ok(statement.query_row([filepath], |row| row.get(0)).optional()?)
+  }
+
+  /// Returns the space of removed images, unless something else is using the index.
+  pub fn compact(&self) {
+    let _ = self.connection.execute_batch("VACUUM");
+  }
+
   /// Removes an image and its vector, rather than marking it as deleted.
   pub fn forget(&self, filepath: &str) -> Result<()> {
     self.write("DELETE FROM images WHERE filepath = ?", [filepath])

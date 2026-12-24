@@ -59,6 +59,33 @@ pub fn drop_gone(db: &Db, facts: &mut FactsDb, folder: &str, anchor: &str, elsew
   Ok(gone.len())
 }
 
+/// Forgets the photos in none of these folders, nor in a folder inside them, other than those to keep. The indexer
+/// mustn't be running.
+pub fn forget_others(folders: &HashSet<String>, keep: &HashSet<String>) -> Result<()> {
+  let mut facts = FactsDb::open(&engine::facts_file()?)?;
+  forget(&open_index()?, &mut facts, folders, keep)
+}
+
+fn forget(db: &Db, facts: &mut FactsDb, folders: &HashSet<String>, keep: &HashSet<String>) -> Result<()> {
+  let is_known = |photo: &String| {
+    let mut around = Path::new(photo).ancestors().skip(1);
+    keep.contains(photo) || around.any(|folder| folder.to_str().is_some_and(|folder| folders.contains(folder)))
+  };
+  let mut photos = db.filepaths("/")?;
+  photos.extend(db.deleted_filepaths("/")?);
+  let (known, others): (HashSet<String>, HashSet<String>) = photos.into_iter().partition(is_known);
+  for photo in &others {
+    db.forget(photo)?;
+  }
+  db.commit()?;
+  facts.keep_only("/", &known)?;
+  if !others.is_empty() {
+    db.compact();
+    facts.compact();
+  }
+  Ok(())
+}
+
 /// The drive a photo is on, or the top of the startup disk.
 fn photo_drive(photo: &str) -> &str {
   let Some(rest) = photo.strip_prefix("/Volumes/") else {
@@ -235,6 +262,17 @@ mod tests {
     assert!(has_some(&photos, &from, &to));
     assert!(!has_some(&photos, &from, &kept.path("ä2")));
     assert!(has_some(&[], &from, &kept.path("ä2")));
+  }
+
+  #[test]
+  fn forgets_what_no_source_has() {
+    let mut kept = Kept::new(&["a/1.jpg", "a/in/2.jpg", "ab/3.jpg", "b/4.jpg", "b/5.jpg", "b/in/6.jpg"]);
+    kept.db.mark_deleted(&kept.path("b/5.jpg")).unwrap();
+    kept.db.commit().unwrap();
+    let folders = HashSet::from([kept.path("a"), kept.path("b/in")]);
+    let keep = HashSet::from([kept.path("b/4.jpg")]);
+    forget(&kept.db, &mut kept.facts, &folders, &keep).unwrap();
+    assert_eq!(kept.known(), ["a/1.jpg", "a/in/2.jpg", "b/4.jpg", "b/in/6.jpg"]);
   }
 
   #[test]

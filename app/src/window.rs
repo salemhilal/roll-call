@@ -25,6 +25,7 @@ use crate::engine::Query;
 use crate::folders::Place;
 use crate::layout::Layout;
 use crate::library::{Library, ROW_HEIGHTS, Settings};
+use crate::order::Order;
 use crate::style::{self, AMBER, BACK, BLUE, BLUE_BACK, DIM, EDGE, HOVER, INK, LINE, PANEL, TEXT, button, check, key};
 use crate::{folders, native, upkeep};
 
@@ -86,6 +87,19 @@ struct ExportGallery(usize);
 #[action(namespace = photos, no_json)]
 struct DeleteGallery(usize);
 
+/// Asks where this missing folder or catalog is now.
+#[derive(Clone, PartialEq, Debug, Action)]
+#[action(namespace = photos, no_json)]
+struct LocateSource(String);
+
+#[derive(Clone, PartialEq, Debug, Action)]
+#[action(namespace = photos, no_json)]
+struct RemoveSource(String);
+
+#[derive(Clone, PartialEq, Debug, Action)]
+#[action(namespace = photos, no_json)]
+struct SetOrder(Order);
+
 /// Sets how many photos searches find.
 #[derive(Clone, PartialEq, Debug, Action)]
 #[action(namespace = photos, no_json)]
@@ -145,6 +159,9 @@ pub struct SearchWindow {
   /// The search view shows only results in this folder, if there is one. See `shown_folder`.
   folder: Option<Place>,
   collapsed: HashSet<Place>,
+  sidebar_scroll: ScrollHandle,
+  /// Someone chose other photos, and the sidebar should show where they are.
+  locate: bool,
   /// The current photo. The grid and the viewer share it, so moving in one moves the other.
   selected: usize,
   grid: Grid,
@@ -196,6 +213,8 @@ impl SearchWindow {
       selected: 0,
       folder: None,
       collapsed: HashSet::new(),
+      sidebar_scroll: ScrollHandle::new(),
+      locate: false,
       grid: Grid::default(),
       slider: Rc::default(),
       sliding: false,
@@ -236,6 +255,8 @@ impl SearchWindow {
     self.view = view;
     self.naming = None;
     self.select(0, cx);
+    // What was clicked in the sidebar stays where it is.
+    self.locate = false;
   }
 
   /// Shows the results in one folder, or in all of them.
@@ -386,9 +407,8 @@ impl SearchWindow {
     .detach();
   }
 
-  /// Asks for folders, or for Lightroom catalogs, which are files.
   /// Asks where a missing folder or catalog is now.
-  fn locate(&mut self, source: String, window: &mut Window, cx: &mut Context<Self>) {
+  fn locate_source(&mut self, source: String, window: &mut Window, cx: &mut Context<Self>) {
     let is_file = is_catalog(&source);
     let chosen = cx.prompt_for_paths(PathPromptOptions {
       files: is_file,
@@ -447,6 +467,36 @@ impl SearchWindow {
     .detach();
   }
 
+  /// What can be done with an added folder or catalog.
+  fn show_source_menu(&self, source: String, position: Point<Pixels>, window: &mut Window, cx: &mut Context<Self>) {
+    let mut menu = NativeMenu::new();
+    if self.library.read(cx).can_locate(&source) {
+      menu = menu.menu("Locate…", Box::new(LocateSource(source.clone())));
+    }
+    window.focus(&self.photos_focus, cx);
+    menu
+      .menu("Remove…", Box::new(RemoveSource(source)))
+      .show(position, window, cx);
+  }
+
+  fn remove_source(&mut self, source: String, window: &mut Window, cx: &mut Context<Self>) {
+    let answer = window.prompt(
+      PromptLevel::Warning,
+      &format!("Remove “{}”?", file_name(&source)),
+      Some("Its photos stay where they are, and in your galleries. Adding it again means indexing it again."),
+      &["Remove", "Cancel"],
+      cx,
+    );
+    let library = self.library.clone();
+    cx.spawn(async move |_, cx| {
+      if answer.await == Ok(0) {
+        library.update(cx, |library, cx| library.remove(&source, cx));
+      }
+    })
+    .detach();
+  }
+
+  /// Asks for folders, or for Lightroom catalogs, which are files.
   fn add(&mut self, catalogs: bool, cx: &mut Context<Self>) {
     let chosen = cx.prompt_for_paths(PathPromptOptions {
       files: catalogs,
@@ -489,6 +539,13 @@ impl SearchWindow {
       );
     }
     menu
+  }
+
+  fn order_menu(&self, cx: &App) -> NativeMenu {
+    let current = self.library.read(cx).settings().order;
+    Order::ALL.into_iter().fold(NativeMenu::new(), |menu, order| {
+      menu.menu_with_check(order.names().0, order == current, Box::new(SetOrder(order)))
+    })
   }
 
   fn change_search(&mut self, cx: &mut Context<Self>, change: impl FnOnce(&mut Settings)) {
@@ -686,11 +743,15 @@ impl SearchWindow {
       .cloned();
     let is_missing = library.is_missing(&row.place.source);
     let can_locate = is_missing && row.depth == 0 && library.can_locate(&row.place.source);
-    let arrow = match (row.has_children, self.collapsed.contains(&row.place)) {
-      (false, _) => "",
-      (true, true) => "▸",
-      (true, false) => "▾",
-    };
+    let arrow = row.has_children.then(|| {
+      let is_collapsed = self.collapsed.contains(&row.place);
+      icon(if is_collapsed {
+        "icons/chevron-right.svg"
+      } else {
+        "icons/chevron-down.svg"
+      })
+      .size(px(11.0))
+    });
     // A line for each folder it's in.
     let guides = (0..row.depth).map(|_| {
       div()
@@ -708,7 +769,7 @@ impl SearchWindow {
       .flex()
       .items_center()
       .text_color(rgb(DIM))
-      .child(arrow)
+      .children(arrow)
       .when(row.has_children, |arrow| {
         let place = row.place.clone();
         // Its click isn't also a click on the folder.
@@ -759,6 +820,20 @@ impl SearchWindow {
     let count = (!is_missing).then_some(row.count);
     Self::sidebar_row(("folder", index).into(), before, row.name, count, current)
       .when(row.count == 0, |row| row.text_color(rgb(DIM)))
+      // Where the selected photos are looks like their names do, and nothing like the folder that was chosen.
+      .when(row.is_located, |line| {
+        let dot = div().absolute().left(px(5.0)).top(px(9.0)).size(px(4.0)).bg(rgb(BLUE));
+        line.text_color(rgb(BLUE)).child(dot)
+      })
+      .when(row.depth == 0, |line| {
+        let source = place.source.clone();
+        line.on_mouse_down(
+          MouseButton::Right,
+          cx.listener(move |this, event: &MouseDownEvent, window, cx| {
+            this.show_source_menu(source.clone(), event.position, window, cx)
+          }),
+        )
+      })
       .when(missing.is_some() && !is_missing, |row| {
         row.child(div().pl(px(6.0)).child(missing_drive()))
       })
@@ -772,22 +847,37 @@ impl SearchWindow {
       })
       .when(can_locate, |row| {
         let source = place.source.clone();
-        row.on_click(cx.listener(move |this, _, window, cx| this.locate(source.clone(), window, cx)))
+        row.on_click(cx.listener(move |this, _, window, cx| this.locate_source(source.clone(), window, cx)))
       })
       .when(!is_missing, |row| {
         row.on_click(cx.listener(move |this, _, window, cx| this.show_folder(Some(place.clone()), window, cx)))
       })
   }
 
-  fn sidebar(&self, cx: &mut Context<Self>) -> impl IntoElement + use<> {
+  fn sidebar(&mut self, cx: &mut Context<Self>) -> impl IntoElement + use<> {
+    let selected = self.targets(cx);
+    let current = self.selected_photo(cx);
     let library = self.library.read(cx);
+    let condensed = library.settings().condensed;
     let tree = folders::tree(
       &library.sources,
       &library.settings().unchecked,
       &library.results,
-      &self.collapsed,
+      &selected,
+      (!condensed).then_some(&self.collapsed),
     );
     let galleries = library.collections.galleries.len();
+    if std::mem::take(&mut self.locate)
+      && let Some(photo) = current
+    {
+      // Search, Selects, and two headings are above the sources, besides the galleries.
+      let above = 4 + galleries;
+      let rows = tree.iter().enumerate().rev();
+      let located = rows.filter(|(_, row)| row.is_located && row.place.contains(&library.sources, &photo));
+      if let Some((index, _)) = located.max_by_key(|(_, row)| row.depth) {
+        self.sidebar_scroll.scroll_to_item(above + index);
+      }
+    }
     let results = library.results.len();
     let folders: Vec<_> = tree
       .into_iter()
@@ -826,6 +916,25 @@ impl SearchWindow {
         .hover(|plus| plus.bg(rgb(HOVER)).text_color(rgb(INK)))
         .child("+")
     };
+    let condense = div()
+      .id("condense")
+      .size(px(20.0))
+      .flex()
+      .items_center()
+      .justify_center()
+      .hover(|button| button.bg(rgb(HOVER)))
+      .child(icon("icons/list-tree.svg").text_color(rgb(if condensed { BLUE } else { DIM })))
+      .tooltip(label(if condensed {
+        "show all folders"
+      } else {
+        "show only the selected photos' folders"
+      }))
+      .on_click(cx.listener(move |this, _, _, cx| {
+        this.locate = true;
+        this
+          .library
+          .update(cx, |library, cx| library.set_condensed(!condensed, cx));
+      }));
     let search = Self::sidebar_row(
       "search".into(),
       div().w(px(16.0)).flex_none(),
@@ -858,6 +967,7 @@ impl SearchWindow {
           .flex_1()
           .min_h_0()
           .overflow_y_scroll()
+          .track_scroll(&self.sidebar_scroll)
           .py(px(8.0))
           .child(search)
           .child(self.collection_row(None, cx))
@@ -875,14 +985,18 @@ impl SearchWindow {
             )),
           )
           .children(galleries)
-          .child(heading("sources").child(
-            plus("add").on_click(cx.listener(|this, event: &ClickEvent, window, cx| {
-              let menu = NativeMenu::new()
-                .menu("Folder…", Box::new(AddFolder))
-                .menu("Lightroom Catalog…", Box::new(AddCatalog));
-              this.show_header_menu(menu, event, window, cx);
-            })),
-          ))
+          .child(
+            heading("sources").child(div().flex().child(condense).child(
+              plus("add").tooltip(label("add a source")).on_click(cx.listener(
+                |this, event: &ClickEvent, window, cx| {
+                  let menu = NativeMenu::new()
+                    .menu("Folder…", Box::new(AddFolder))
+                    .menu("Lightroom Catalog…", Box::new(AddCatalog));
+                  this.show_header_menu(menu, event, window, cx);
+                },
+              )),
+            )),
+          )
           .children(folders),
       )
   }
@@ -992,7 +1106,8 @@ impl SearchWindow {
       .border_color(rgb(LINE));
     let title = |name: String| div().flex_1().min_w_0().truncate().child(name);
     let settings = self.library.read(cx).settings();
-    let (results, hide_black, hide_duplicates) = (settings.results, settings.hide_black, settings.hide_duplicates);
+    let (results, order) = (settings.results, settings.order);
+    let (hide_black, hide_duplicates) = (settings.hide_black, settings.hide_duplicates);
     let header = match (self.view, &self.naming) {
       (View::Search, _) => header
         .child(Self::control(self.search_field(window, cx)).flex_1().min_w_0())
@@ -1001,6 +1116,11 @@ impl SearchWindow {
             this.show_header_menu(this.results_menu(cx), event, window, cx)
           }),
         )))
+        .child(Self::control(
+          button("order", format!("sort: {} ▾", order.names().1)).on_click(cx.listener(
+            |this, event: &ClickEvent, window, cx| this.show_header_menu(this.order_menu(cx), event, window, cx),
+          )),
+        ))
         .child(Self::control(
           switch("hide-black", "hide black", hide_black)
             .on_click(cx.listener(|this, _, _, cx| this.toggle_hide_black(cx))),
@@ -1451,6 +1571,10 @@ fn switch(id: &'static str, label: &'static str, on: bool) -> Stateful<Div> {
   button(id, label).flex_row_reverse().child(check(on))
 }
 
+fn icon(path: &'static str) -> Svg {
+  svg().path(path).flex_none().size(px(13.0)).text_color(rgb(DIM))
+}
+
 /// A drive, crossed out.
 fn missing_drive() -> Div {
   let slash = canvas(
@@ -1517,6 +1641,15 @@ impl Render for SearchWindow {
       }))
       .on_action(cx.listener(|this, &SetResults(count): &SetResults, _, cx| {
         this.change_search(cx, |settings| settings.results = count);
+      }))
+      .on_action(cx.listener(|this, &SetOrder(order): &SetOrder, _, cx| {
+        this.change_search(cx, |settings| settings.order = order);
+      }))
+      .on_action(cx.listener(|this, LocateSource(source): &LocateSource, window, cx| {
+        this.locate_source(source.clone(), window, cx)
+      }))
+      .on_action(cx.listener(|this, RemoveSource(source): &RemoveSource, window, cx| {
+        this.remove_source(source.clone(), window, cx)
       }))
       .on_action(cx.listener(|this, _: &NewGallery, window, cx| {
         this.show(View::Selects, cx);
@@ -1591,6 +1724,67 @@ mod tests {
     window.update_in(cx, |this, window, cx| window.focus(&this.photos_focus, cx));
     cx.run_until_parked();
     (window, directory, cx)
+  }
+
+  #[::gpui::test]
+  fn the_sidebar_scrolls_to_the_selected_photos_folder(cx: &mut ::gpui::TestAppContext) {
+    let (window, _directory, cx) = open(cx);
+    window.update(cx, |this, cx| {
+      this.library.update(cx, |library, cx| {
+        library.results = (100..300).map(|n| format!("/photos/{n}/a.jpg")).collect();
+        cx.notify();
+      })
+    });
+    cx.run_until_parked();
+    let scrolled = |cx: &mut ::gpui::VisualTestContext| {
+      cx.run_until_parked();
+      window.read_with(cx, |this, _| f32::from(-this.sidebar_scroll.offset().y))
+    };
+    assert_eq!(scrolled(cx), 0.0);
+    window.update(cx, |this, cx| this.select(150, cx));
+    let there = scrolled(cx);
+    // It's the 151st folder, at 22 points each, and somewhere in view.
+    let height = window.read_with(cx, |this, _| f32::from(this.sidebar_scroll.bounds().size.height));
+    assert!(there < 151.0 * 22.0 + 150.0 && there + height > 151.0 * 22.0, "{there}");
+    // Choosing a folder selects a photo too, but doesn't move what was clicked.
+    window.update_in(cx, |this, window, cx| {
+      this.show_folder(Some(place("/photos/240")), window, cx)
+    });
+    assert_eq!(scrolled(cx), there);
+    window.update(cx, |this, cx| {
+      this.library.update(cx, |library, cx| library.set_condensed(true, cx));
+    });
+    // Two added folders, and the one that's chosen.
+    assert_eq!(scrolled(cx), 0.0);
+  }
+
+  #[::gpui::test]
+  fn another_order_keeps_the_selection_in_view(cx: &mut ::gpui::TestAppContext) {
+    let (window, _directory, cx) = open(cx);
+    let set_results = |order: Order, count: std::ops::RangeInclusive<usize>, cx: &mut ::gpui::VisualTestContext| {
+      let mut results: Vec<String> = count.map(|n| format!("/photos/{n}.jpg")).collect();
+      if order == Order::Folder {
+        results.reverse();
+      }
+      window.update(cx, |this, cx| {
+        this.library.update(cx, |library, cx| {
+          library.results = results;
+          library.results_order = order;
+          cx.notify();
+        })
+      });
+      cx.run_until_parked();
+    };
+    set_results(Order::Match, 1..=200, cx);
+    window.update(cx, |this, cx| this.select(2, cx));
+    cx.run_until_parked();
+    assert_eq!(window.read_with(cx, |this, _| this.grid.scroll.offset().y), px(0.0));
+    set_results(Order::Folder, 1..=200, cx);
+    window.read_with(cx, |this, cx| {
+      assert_eq!(this.selected_photo(cx).as_deref(), Some("/photos/3.jpg"));
+      assert_eq!(this.selected, 197);
+      assert!(this.grid.scroll.offset().y < px(-500.0));
+    });
   }
 
   fn place(folder: &str) -> Place {

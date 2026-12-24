@@ -21,6 +21,7 @@ use crate::indexer::Message;
 use crate::missing;
 use crate::missing::Missing;
 use crate::native;
+use crate::order::{self, Order};
 use crate::thumbs::{self, Images};
 use crate::watch::Watch;
 use crate::{export, store, upkeep};
@@ -58,8 +59,11 @@ pub struct Settings {
   pub unchecked: Vec<String>,
   /// How many photos a search finds, at most.
   pub results: usize,
+  pub order: Order,
   pub hide_black: bool,
   pub hide_duplicates: bool,
+  /// The sidebar shows only the folders of the selected photos.
+  pub condensed: bool,
   pub export: export::Options,
   /// Check a folder again when its photos change.
   pub watch: bool,
@@ -75,6 +79,8 @@ impl Default for Settings {
       row_height: 150.0,
       unchecked: Vec::new(),
       results: 500,
+      order: Order::default(),
+      condensed: false,
       hide_black: false,
       hide_duplicates: false,
       export: export::Options::default(),
@@ -95,6 +101,7 @@ pub struct Request {
   /// Folders that aren't there. Their photos are in the index, but can't be shown.
   missing: Vec<String>,
   limit: usize,
+  order: Order,
   hide_black: bool,
   hide_duplicates: bool,
 }
@@ -143,6 +150,8 @@ pub enum Update {
   Missing(HashMap<String, Missing>),
   /// What was kept about the first folder or catalog is now about the second.
   Moved(String, String, anyhow::Result<()>),
+  /// What was known about removed sources isn't anymore.
+  Forgotten(anyhow::Result<()>),
   /// Low Power Mode was turned on or off.
   Power,
   Index(Message),
@@ -158,9 +167,12 @@ pub struct Library {
   pub sources: Vec<Source>,
   queue: VecDeque<String>,
   indexing: Option<(String, Child)>,
-  /// Folders and catalogs that are somewhere else now, and where. The indexer mustn't run while they're changed.
+  /// Folders and catalogs that are somewhere else now, and where.
   moves: VecDeque<(String, String)>,
-  is_moving: bool,
+  /// Sources were removed, and what's known about their photos should be.
+  is_forgetting_due: bool,
+  /// The indexer mustn't run meanwhile.
+  is_changing_index: bool,
   is_low_power: bool,
   /// Someone asked for what's in the queue, so nothing pauses it.
   is_asked_for: bool,
@@ -175,6 +187,8 @@ pub struct Library {
   pub results: Vec<String>,
   /// The search that found them.
   pub results_query: Query,
+  /// The order they're in.
+  pub results_order: Order,
   pub collections: Collections,
   collections_file: PathBuf,
   folders_file: PathBuf,
@@ -246,13 +260,26 @@ fn search(
   let is_missing = |photo: &str| request.missing.iter().any(|folder| folders::contains(folder, photo));
   let wanted = |photo: &str| folders::is_wanted(photo, &request.checked, &request.unchecked) && !is_missing(photo);
   let scores = engine.search(&request.query, &wanted, ranked)?;
-  let ranked: Vec<String> = scores.iter().map(|(photo, _)| photo.clone()).collect();
+  let mut ranked: Vec<String> = scores.iter().map(|(photo, _)| photo.clone()).collect();
   updates.unbounded_send(Update::Scores(request.number, scores.into_iter().collect()))?;
   let report = |photos: Vec<String>| -> anyhow::Result<()> {
     Ok(updates.unbounded_send(Update::Results(request.number, Ok(photos)))?)
   };
+  // Then they're shown by how well they match until they're in order.
+  let is_slow = |photos: &[String]| request.order == Order::Similar && photos.len() > order::MANY;
+  // Which photos are found is up to how well they match, whatever order they're in then.
+  if !filtering {
+    if is_slow(&ranked) {
+      report(ranked.clone())?;
+    }
+    ranked = match put_in_order(engine, ranked, request.order, searches)? {
+      Ok(ranked) => ranked,
+      Err(newer) => return Ok(Some(newer)),
+    };
+  }
   let mut picker = Picker::new(request.hide_black, request.hide_duplicates);
-  let mut shown = false;
+  // In another order, the first ones aren't known before all are.
+  let mut shown = request.order != Order::Match;
   for (index, photos) in ranked.chunks(FIRST_SHOWN).enumerate() {
     if index > 0
       && let Ok(newer) = searches.try_recv()
@@ -293,9 +320,41 @@ fn search(
   }
   if filtering || ranked.is_empty() {
     picker.photos.truncate(request.limit);
-    report(picker.photos)?;
+    if is_slow(&picker.photos) {
+      report(picker.photos.clone())?;
+    }
+    match put_in_order(engine, picker.photos, request.order, searches)? {
+      Ok(photos) => report(photos)?,
+      Err(newer) => return Ok(Some(newer)),
+    }
   }
   Ok(None)
+}
+
+/// The photos, best match first, in another order, or a newer search if one was asked for in the meantime.
+fn put_in_order(
+  engine: &Engine,
+  photos: Vec<String>,
+  order: Order,
+  searches: &mpsc::Receiver<Request>,
+) -> anyhow::Result<Result<Vec<String>, Request>> {
+  Ok(match order {
+    Order::Match => Ok(photos),
+    Order::Folder => Ok(order::by_folder(photos)),
+    Order::Similar => {
+      let mut newer = None;
+      let stop = || {
+        newer = searches.try_recv().ok();
+        newer.is_some()
+      };
+      let order = order::by_likeness(engine.features(&photos)?, stop);
+      match (order, newer) {
+        (Some(order), _) => Ok(order.into_iter().map(|index| photos[index].clone()).collect()),
+        (None, Some(newer)) => Err(newer),
+        (None, None) => Ok(photos),
+      }
+    }
+  })
 }
 
 /// Removes the photos that earlier runs copied to the clipboard and couldn't clean up, because the app was quit.
@@ -369,7 +428,8 @@ impl Library {
       queue: VecDeque::new(),
       indexing: None,
       moves: VecDeque::new(),
-      is_moving: false,
+      is_forgetting_due: false,
+      is_changing_index: false,
       is_low_power: false,
       is_asked_for: false,
       missing: HashMap::new(),
@@ -388,6 +448,7 @@ impl Library {
       search_number: 0,
       results: Vec::new(),
       results_query: Query::default(),
+      results_order: settings.order,
       collections: store::load(&collections_file)?,
       collections_file,
       folders_file,
@@ -740,6 +801,7 @@ impl Library {
             *source = Source::Catalog(catalog);
             self.watch();
             self.search(self.query.clone(), cx);
+            self.index_next();
           }
         }
         Err(error) => self.index_status = format!("{error:#}"),
@@ -755,6 +817,7 @@ impl Library {
           match results {
             Ok(results) => {
               self.results = results;
+              self.results_order = self.settings.order;
               self.results_query = self.query.clone();
             }
             Err(error) => {
@@ -768,11 +831,19 @@ impl Library {
       Update::Changed(source) => self.recheck(source),
       Update::Missing(missing) => self.set_missing(missing, cx),
       Update::Moved(from, to, moved) => {
-        self.is_moving = false;
+        self.is_changing_index = false;
         match moved {
           Ok(()) => self.finish_move(&from, &to, cx),
           Err(error) => self.index_status = format!("Couldn't change where {from} is: {error:#}"),
         }
+        self.index_next();
+      }
+      Update::Forgotten(forgotten) => {
+        self.is_changing_index = false;
+        self.index_status = match forgotten {
+          Ok(()) => UP_TO_DATE.into(),
+          Err(error) => format!("Couldn't clean up the index: {error:#}"),
+        };
         self.index_next();
       }
       Update::Power => {
@@ -828,6 +899,7 @@ impl Library {
       unchecked,
       missing: missing.collect(),
       limit: self.settings.results,
+      order: self.settings.order,
       hide_black: self.settings.hide_black,
       hide_duplicates: self.settings.hide_duplicates,
     }
@@ -976,6 +1048,32 @@ impl Library {
       .is_some_and(|missing| missing.folders.iter().any(|folder| folder == source))
   }
 
+  /// Takes a folder or catalog out of the app, and forgets what's known about its photos.
+  pub fn remove(&mut self, source: &str, cx: &mut Context<Self>) {
+    self.interrupt();
+    self.folders.retain(|folder| folder != source);
+    self.sources.retain(|other| other.path() != source);
+    self.settings.unchecked.retain(|other| other != source);
+    self.queue.retain(|other| other != source);
+    self.moves.retain(|(from, _)| from != source);
+    self.missing.remove(source);
+    self.is_forgetting_due = true;
+    let saved =
+      store::save(&self.folders, &self.folders_file).and_then(|()| store::save(&self.settings, &self.settings_file));
+    self.watch();
+    self.index_next();
+    if let Err(error) = saved {
+      self.index_status = format!("Couldn't save the folders: {error:#}");
+    }
+    self.search(self.query.clone(), cx);
+  }
+
+  pub fn set_condensed(&mut self, condensed: bool, cx: &mut Context<Self>) {
+    self.settings.condensed = condensed;
+    self.save_settings();
+    cx.notify();
+  }
+
   /// Has a source that's somewhere else now, or whose drive has another name, keep what's known about its photos.
   pub fn relocate(&mut self, from: String, to: String, cx: &mut Context<Self>) {
     if from == to || !self.folders.contains(&from) || self.moves.iter().any(|(other, _)| *other == from) {
@@ -1095,16 +1193,33 @@ impl Library {
 
   /// Starts the indexer on the next folder, unless it's running.
   fn index_next(&mut self) {
-    if self.indexing.is_some() || self.engine_status.is_some() || self.is_moving {
+    if self.indexing.is_some() || self.engine_status.is_some() || self.is_changing_index {
       return;
     }
     if let Some((from, to)) = self.moves.pop_front() {
-      self.is_moving = true;
+      self.is_changing_index = true;
       self.index_status = "updating the location".into();
       let updates = self.updates.clone();
       std::thread::spawn(move || {
         let moved = upkeep::move_folder(&from, &to);
         let _ = updates.unbounded_send(Update::Moved(from, to, moved));
+      });
+      return;
+    }
+    if self.is_forgetting_due
+      // Otherwise this waits until all catalogs have been read, so as not to forget their photos.
+      && let Some(folders) = self.sources.iter().map(Source::indexed).collect::<Option<Vec<_>>>()
+    {
+      self.is_forgetting_due = false;
+      self.is_changing_index = true;
+      self.index_status = "cleaning up".into();
+      let folders = folders.into_iter().flatten().collect();
+      // Searches for photos like a gallery's need to know those.
+      let galleries = self.collections.galleries.iter().flat_map(|gallery| &gallery.photos);
+      let keep = galleries.chain(&self.collections.selects).cloned().collect();
+      let updates = self.updates.clone();
+      std::thread::spawn(move || {
+        let _ = updates.unbounded_send(Update::Forgotten(upkeep::forget_others(&folders, &keep)));
       });
       return;
     }
@@ -1262,7 +1377,7 @@ mod tests {
       let indexer = Command::new("/bin/cat").stdin(Stdio::piped()).spawn().unwrap();
       library.indexing = Some(("/b".into(), indexer));
       library.relocate("/old".into(), "/new".into(), cx);
-      assert!(!library.is_moving && library.moves.len() == 1);
+      assert!(!library.is_changing_index && library.moves.len() == 1);
       assert_eq!(library.queue, ["/b"]);
       assert!(library.indexing.as_mut().unwrap().1.wait().unwrap().success());
 
@@ -1276,6 +1391,30 @@ mod tests {
     assert_eq!(saved.collections.galleries[0].photos, ["/new/in/3.jpg"]);
     assert_eq!((saved.turns("/new/1.jpg"), saved.turns("/b/2.jpg")), (1, 2));
     assert_eq!(saved.turns.len(), 2);
+  }
+
+  #[::gpui::test]
+  fn a_removed_source_is_gone_for_good(cx: &mut ::gpui::TestAppContext) {
+    let directory = tempfile::tempdir().unwrap();
+    std::fs::write(directory.path().join("folders.json"), r#"["/a", "/b", "/c.lrcat"]"#).unwrap();
+    std::fs::write(directory.path().join("settings.json"), r#"{"unchecked": ["/a", "/b"]}"#).unwrap();
+    let load = || Library::load(directory.path(), mpsc::channel().0, unbounded().0).unwrap();
+    let library = cx.new(|_| load());
+    library.update(cx, |library, cx| {
+      let indexer = Command::new("/bin/cat").stdin(Stdio::piped()).spawn().unwrap();
+      library.indexing = Some(("/a".into(), indexer));
+      library.queue.push_back("/b".into());
+      library.engine_status = None;
+      library.remove("/a", cx);
+      // It was being indexed, which stops, and doesn't start again.
+      assert!(library.indexing.take().unwrap().1.wait().unwrap().success());
+      assert_eq!(library.queue, ["/b"]);
+      // Nothing is forgotten before it's known what the catalog has.
+      assert!(library.is_forgetting_due && !library.is_changing_index);
+    });
+    let saved = load();
+    assert_eq!(saved.folders, ["/b", "/c.lrcat"]);
+    assert_eq!(saved.settings.unchecked, ["/b"]);
   }
 
   #[::gpui::test]

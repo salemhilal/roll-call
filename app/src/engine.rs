@@ -114,6 +114,17 @@ impl Engine {
     )
   }
 
+  /// What each photo looks like, as features of length 1, or zeros if it isn't in the index.
+  pub fn features(&self, photos: &[String]) -> Result<Vec<Vec<f32>>> {
+    let features = |photo: &String| -> Result<Vec<f32>> {
+      let vector = self.db.vector(photo)?;
+      Ok(vector.map_or(vec![0.0; VECTOR_SIZE], |vector| {
+        rclip::vector::decode(&vector).map(|feature| feature as f32).collect()
+      }))
+    };
+    photos.iter().map(features).collect()
+  }
+
   /// What the photos have in common, as features of length 1.
   fn average(&self, photos: &HashSet<&str>) -> Result<Vec<f64>> {
     let sums = self.db.scan_vectors(

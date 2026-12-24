@@ -261,6 +261,11 @@ impl FactsDb {
     Ok(transaction.commit()?)
   }
 
+  /// Returns the space of forgotten photos, unless something else is using it.
+  pub fn compact(&self) {
+    let _ = self.0.execute_batch("VACUUM");
+  }
+
   /// Changes the paths of the photos in `from` to the same ones in `to`.
   pub fn move_photos(&self, from: &str, to: &str) -> Result<()> {
     let ((start, end), (to, _)) = (dirpath_range(from), dirpath_range(to));

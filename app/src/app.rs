@@ -1,5 +1,7 @@
 //! The app: its window, menus, and menu bar item.
 
+use std::borrow::Cow;
+
 use futures::StreamExt;
 use futures::channel::mpsc::unbounded;
 use gpui_kit::*;
@@ -71,10 +73,27 @@ fn demo(cx: &mut App) {
   .detach();
 }
 
+assets::icon_assets!(OwnIcons, [ListTree]);
+
+/// The components' icons, such as a checkbox's tick, and those that only this app uses.
+struct Icons;
+
+impl AssetSource for Icons {
+  fn load(&self, path: &str) -> Result<Option<Cow<'static, [u8]>>> {
+    match OwnIcons.load(path)? {
+      Some(icon) => Ok(Some(icon)),
+      None => assets::Assets.load(path),
+    }
+  }
+
+  fn list(&self, path: &str) -> Result<Vec<SharedString>> {
+    Ok([OwnIcons.list(path)?, assets::Assets.list(path)?].concat())
+  }
+}
+
 /// Runs the app, at login without its window.
 pub fn run(in_background: bool) {
-  // The assets are the components' icons, such as a checkbox's tick.
-  let app = application().with_assets(assets::Assets);
+  let app = application().with_assets(Icons);
   let (commands, mut received) = unbounded();
   let reopen = commands.clone();
   app.on_reopen(move |_| {

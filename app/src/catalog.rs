@@ -101,6 +101,11 @@ impl Catalog {
     self.photos.contains(&key(photo))
   }
 
+  /// The folders that hold its photos. None until it has been read.
+  pub fn folders(&self) -> &[String] {
+    &self.folders
+  }
+
   pub fn len(&self) -> usize {
     self.photos.len()
   }

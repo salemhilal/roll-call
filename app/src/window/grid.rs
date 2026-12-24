@@ -66,6 +66,7 @@ pub struct Grid {
   /// The photos in `layout`, and the search and the view they're from.
   shown: Vec<String>,
   query: Query,
+  order: Order,
   view: Option<View>,
   pub layout: Layout,
   width: f32,
@@ -153,7 +154,12 @@ impl SearchWindow {
       let selected = grid.shown.get(self.selected);
       if let Some(index) = photos.iter().position(|photo| Some(photo) == selected) {
         self.selected = index;
+        // In another order, it may be anywhere.
+        grid.reveal = self.view == View::Search && grid.order != library.results_order;
       }
+    }
+    if self.view == View::Search {
+      grid.order = library.results_order;
     }
     self.selected = self.selected.min(photos.len().saturating_sub(1));
     if !same_photos && !grid.group.is_empty() {
@@ -288,6 +294,7 @@ impl SearchWindow {
     self.grid.group.clear();
     self.grid.anchor = None;
     self.grid.reveal = true;
+    self.locate = true;
     cx.notify();
   }
 
@@ -310,6 +317,7 @@ impl SearchWindow {
       .group
       .extend(photos[from.min(index)..=from.max(index)].iter().cloned());
     self.selected = index;
+    self.locate = true;
     cx.notify();
   }
 
@@ -333,6 +341,7 @@ impl SearchWindow {
       self.selected = selected.min_by_key(|other| other.abs_diff(index)).unwrap_or(0);
     }
     self.grid.anchor = Some(photo.clone());
+    self.locate = true;
     cx.notify();
   }
 
@@ -359,6 +368,7 @@ impl SearchWindow {
         }
       });
       self.selected = next.unwrap_or(self.selected);
+      self.locate = true;
       self.grid.reveal = true;
       cx.notify();
     } else {
@@ -454,6 +464,7 @@ impl SearchWindow {
     };
     self.grid.anchor = Some(near.1.clone());
     self.selected = far.0;
+    self.locate = true;
     cx.notify();
   }
 
@@ -625,6 +636,7 @@ impl SearchWindow {
           }
           // The keyboard carries on from here.
           this.selected = index;
+          this.locate = true;
           window.focus(&this.photos_focus, cx);
           this.pick(&photos, window, cx);
         }
