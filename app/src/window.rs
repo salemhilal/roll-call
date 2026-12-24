@@ -617,7 +617,13 @@ impl SearchWindow {
 
   fn folder_row(&self, index: usize, row: folders::Row, cx: &mut Context<Self>) -> impl IntoElement + use<> {
     let current = self.view == View::Search && self.shown_folder(cx).as_ref() == Some(&row.place);
-    let checked = self.library.read(cx).is_checked(&row.place.source);
+    let library = self.library.read(cx);
+    let checked = library.is_checked(&row.place.source);
+    let missing = library
+      .missing(&row.place.source)
+      .filter(|missing| row.depth == 0 && missing.is_notable())
+      .cloned();
+    let is_missing = library.is_missing(&row.place.source);
     let arrow = match (row.has_children, self.collapsed.contains(&row.place)) {
       (false, _) => "",
       (true, true) => "▸",
@@ -654,7 +660,7 @@ impl SearchWindow {
             cx.notify();
           }))
       });
-    let checkbox = (row.depth == 0).then(|| {
+    let checkbox = (row.depth == 0 && !is_missing).then(|| {
       let path = row.place.source.clone();
       div()
         .id(("search-in", index))
@@ -682,11 +688,22 @@ impl SearchWindow {
       // As wide as the checkbox above it, so that names go in with each folder.
       .when(row.depth > 0, |before| before.child(div().w(px(18.0))))
       .child(toggle)
-      .children(checkbox);
+      .children(checkbox)
+      // In the checkbox's place: there's nothing to search.
+      .when(is_missing && row.depth == 0, |before| {
+        before.child(div().pr(px(5.0)).child(missing_drive()))
+      });
     let place = row.place;
-    Self::sidebar_row(("folder", index).into(), before, row.name, Some(row.count), current)
+    let count = (!is_missing).then_some(row.count);
+    Self::sidebar_row(("folder", index).into(), before, row.name, count, current)
       .when(row.count == 0, |row| row.text_color(rgb(DIM)))
-      .on_click(cx.listener(move |this, _, window, cx| this.show_folder(Some(place.clone()), window, cx)))
+      .when(missing.is_some() && !is_missing, |row| {
+        row.child(div().pl(px(6.0)).child(missing_drive()))
+      })
+      .when_some(missing, |row, missing| row.tooltip(label(missing.explain())))
+      .when(!is_missing, |row| {
+        row.on_click(cx.listener(move |this, _, window, cx| this.show_folder(Some(place.clone()), window, cx)))
+      })
   }
 
   fn sidebar(&self, cx: &mut Context<Self>) -> impl IntoElement + use<> {
@@ -994,6 +1011,14 @@ impl SearchWindow {
       View::Search if library.query.is_empty() || library.results_query != library.query => line,
       View::Search if library.folders.iter().all(|folder| !library.is_checked(folder)) => {
         line.child("no sources checked")
+      }
+      View::Search
+        if library
+          .folders
+          .iter()
+          .all(|folder| !library.is_checked(folder) || library.is_missing(folder)) =>
+      {
+        line.child(missing_drive()).child("the checked sources are missing")
       }
       View::Search => line.child("no results"),
       View::Selects => line.child(check(true)).child("or").child(key("B")).child("on a photo"),
@@ -1316,9 +1341,11 @@ impl SearchWindow {
   }
 }
 
-fn label(text: &'static str) -> impl Fn(&mut Window, &mut App) -> AnyView + 'static {
+/// A tooltip.
+fn label(text: impl Into<SharedString>) -> impl Fn(&mut Window, &mut App) -> AnyView + 'static {
+  let text = text.into();
   move |window, cx| {
-    Tooltip::new(text)
+    Tooltip::new(text.clone())
       .font_family(style::FONT)
       .text_size(TEXT)
       .build(window, cx)
@@ -1349,6 +1376,30 @@ fn tip(text: &'static str, action: &dyn Action) -> impl Fn(&mut Window, &mut App
 /// A button that's on or off.
 fn switch(id: &'static str, label: &'static str, on: bool) -> Stateful<Div> {
   button(id, label).flex_row_reverse().child(check(on))
+}
+
+/// A drive, crossed out.
+fn missing_drive() -> Div {
+  let slash = canvas(
+    |_, _, _| (),
+    |bounds, _, window, _| {
+      // With a gap around it.
+      for (width, color) in [(3.5, PANEL), (1.2, AMBER)] {
+        let mut path = PathBuilder::stroke(px(width));
+        path.move_to(bounds.origin + point(px(1.5), px(1.5)));
+        path.line_to(bounds.origin + point(bounds.size.width - px(1.5), bounds.size.height - px(1.5)));
+        if let Ok(path) = path.build() {
+          window.paint_path(path, rgb(color));
+        }
+      }
+    },
+  );
+  div()
+    .relative()
+    .flex_none()
+    .size(px(13.0))
+    .child(svg().path("icons/hard-drive.svg").size_full().text_color(rgb(AMBER)))
+    .child(slash.absolute().inset_0().size_full())
 }
 
 fn turn_button(id: &'static str, label: &'static str) -> Stateful<Div> {

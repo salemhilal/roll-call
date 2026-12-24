@@ -12,6 +12,7 @@ mod indexer;
 mod layout;
 mod library;
 mod login;
+mod missing;
 mod native;
 mod store;
 mod style;

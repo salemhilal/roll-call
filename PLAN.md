@@ -73,14 +73,16 @@ images, a progress callback, and cancellation.
 ### Background indexing
 
 - Folders are watched with FSEvents, and checked again 10 seconds after their photos stop changing (a minute for a
-  Lightroom catalog itself), at most 5 minutes after they began to, and at most once a minute. A drive that's plugged in
-  is noticed within 30 seconds. All folders are checked at launch and every 6 hours, for changes that were missed.
+  Lightroom catalog itself), at most 5 minutes after they began to, and at most once a minute. Drives that
+  come and go are noticed right away, and other missing folders within 30 seconds. All folders are checked at launch and every 6 hours, for changes that were missed.
   Settings (Command-,) turn watching off and set the hours.
 - One folder at a time. Low Power Mode pauses indexing, unless it's asked for or Settings say otherwise. Still to do:
   pause on heat, and optionally on battery.
 - At login, if Settings say so, the app starts without its window. A launch agent does that. Once the app is a signed
   bundle, `SMAppService` should.
-- Skip unplugged drives and keep their results.
+- Unplugged drives are skipped, and their photos stay in the index but out of the results. The sidebar shows such a
+  source with a crossed-out drive in place of its checkbox, and says which drive to plug in. A catalog that only misses
+  some of its folders stays usable. When a drive is back, its sources are searched as before and checked for changes.
 - Skip iCloud files that aren't downloaded. rclip has no handling for them, so indexing
   would probably download them.
 

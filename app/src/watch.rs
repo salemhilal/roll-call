@@ -1,5 +1,5 @@
-//! Notices when photos in the added folders change, through macOS's FSEvents. It only says which folder to check
-//! again: what changed is for the indexer to find out.
+//! Notices when photos in the added folders change, through macOS's FSEvents, and when the folders themselves come and
+//! go with their drives. It only says which folder to check again: what changed is for the indexer to find out.
 
 use std::collections::{BTreeSet, HashMap};
 use std::path::{Path, PathBuf};
@@ -13,6 +13,7 @@ use rclip::walk::{PathFilter, is_image};
 
 use crate::folders::Source;
 use crate::library::Update;
+use crate::{missing, native};
 
 /// How long nothing has to happen before a folder is checked, so that copying a card's photos leads to one check.
 const QUIET: Duration = Duration::from_secs(10);
@@ -22,12 +23,14 @@ const CATALOG_QUIET: Duration = Duration::from_secs(60);
 const LONGEST: Duration = Duration::from_secs(300);
 /// Between two checks of a folder.
 const APART: Duration = Duration::from_secs(60);
-/// How often to look for folders that came or went, such as an external drive's.
+/// How often to look for folders that came or went. When a drive does, macOS says so.
 const LOOK: Duration = Duration::from_secs(30);
 
 enum Message {
-  /// What to watch from now on.
-  Watch(Vec<Source>),
+  /// What there is from now on, and whether to watch for changes in it.
+  Watch(Vec<Source>, bool),
+  /// Look which are there right away.
+  Look,
   Event(notify::Result<Event>),
 }
 
@@ -39,20 +42,24 @@ impl Watch {
   pub fn start(ignored: PathBuf, updates: UnboundedSender<Update>) -> Self {
     let (messages, received) = mpsc::channel();
     let events = messages.clone();
+    let look = messages.clone();
+    native::on_drives_change(move || {
+      let _ = look.send(Message::Look);
+    });
     std::thread::spawn(move || run(&ignored, &received, &events, &updates));
     Watch(messages)
   }
 
-  /// Watches these from now on.
-  pub fn set(&self, sources: Vec<Source>) {
-    let _ = self.0.send(Message::Watch(sources));
+  /// Reports which of these are missing from now on and, with `changes`, when photos in them change.
+  pub fn set(&self, sources: Vec<Source>, changes: bool) {
+    let _ = self.0.send(Message::Watch(sources, changes));
   }
 }
 
 impl Drop for Watch {
   fn drop(&mut self) {
     // The thread's own sender keeps the channel open.
-    self.set(Vec::new());
+    self.set(Vec::new(), false);
   }
 }
 
@@ -204,20 +211,20 @@ fn run(
 ) {
   let Ok(filter) = PathFilter::new(&[]) else { return };
   let ignored = std::fs::canonicalize(ignored).unwrap_or_else(|_| ignored.to_path_buf());
-  let (mut sources, mut watched) = (Vec::new(), BTreeSet::new());
+  let (mut sources, mut changes, mut watched) = (Vec::new(), false, BTreeSet::new());
+  let mut missed = None;
   // It works for as long as it's kept.
   let mut _watcher = None;
   let mut pending = Pending::default();
   let mut look = Instant::now() + LOOK;
   loop {
     let next = pending.next().map_or(look, |due| due.min(look));
-    let mut is_new = false;
     match messages.recv_timeout(next.saturating_duration_since(Instant::now())) {
-      Ok(Message::Watch(new)) => {
-        sources = new;
-        is_new = true;
+      Ok(Message::Watch(new, new_changes)) => {
+        (sources, changes) = (new, new_changes);
         look = Instant::now();
       }
+      Ok(Message::Look) => look = Instant::now(),
       Ok(Message::Event(Ok(event))) => {
         let now = Instant::now();
         for place in &watched {
@@ -242,14 +249,17 @@ fn run(
     }
     if look <= Instant::now() {
       look = Instant::now() + LOOK;
-      let now = places(&sources, &filter);
+      let missing = missing::missing(&sources);
+      if missed.as_ref() != Some(&missing) {
+        let _ = updates.unbounded_send(Update::Missing(missing.clone()));
+        missed = Some(missing);
+      }
+      let now = if changes {
+        places(&sources, &filter)
+      } else {
+        BTreeSet::new()
+      };
       if now != watched {
-        // The app checks what it has just added by itself. Otherwise, a drive was plugged in.
-        if !is_new {
-          for place in now.difference(&watched) {
-            pending.add(&place.source, QUIET, Instant::now());
-          }
-        }
         _watcher = watcher(&now, events).unwrap_or_else(|error| {
           let _ = updates.unbounded_send(Update::CannotWatch(error.to_string()));
           None
@@ -257,7 +267,7 @@ fn run(
         watched = now;
         pending
           .changed
-          .retain(|source, _| sources.iter().any(|other| other.path() == source));
+          .retain(|source, _| changes && sources.iter().any(|other| other.path() == source));
       }
     }
     for source in pending.take(Instant::now()) {

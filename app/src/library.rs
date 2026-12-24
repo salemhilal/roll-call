@@ -18,6 +18,8 @@ use crate::engine::{self, Engine, Query};
 use crate::facts::{FactsDb, Picker};
 use crate::folders::{self, Source};
 use crate::indexer::Message;
+use crate::missing;
+use crate::missing::Missing;
 use crate::native;
 use crate::thumbs::{self, Images};
 use crate::watch::Watch;
@@ -87,6 +89,8 @@ pub struct Request {
   query: Query,
   checked: Vec<Source>,
   unchecked: Vec<Source>,
+  /// Folders that aren't there. Their photos are in the index, but can't be shown.
+  missing: Vec<String>,
   limit: usize,
   hide_black: bool,
   hide_duplicates: bool,
@@ -132,6 +136,8 @@ pub enum Update {
   /// Photos in this folder or catalog did.
   Changed(String),
   CannotWatch(String),
+  /// What's missing of the sources now, by their paths.
+  Missing(HashMap<String, Missing>),
   /// Low Power Mode was turned on or off.
   Power,
   Index(Message),
@@ -150,6 +156,7 @@ pub struct Library {
   is_low_power: bool,
   /// Someone asked for what's in the queue, so nothing pauses it.
   is_asked_for: bool,
+  missing: HashMap<String, Missing>,
   watcher: Option<Watch>,
   /// When all folders were last checked, or began to be.
   pub checked: Option<SystemTime>,
@@ -228,7 +235,8 @@ fn search(
   let filtering = request.hide_black || request.hide_duplicates;
   // More, to have enough left once some are hidden.
   let ranked = if filtering { request.limit * 3 } else { request.limit };
-  let wanted = |photo: &str| folders::is_wanted(photo, &request.checked, &request.unchecked);
+  let is_missing = |photo: &str| request.missing.iter().any(|folder| folders::contains(folder, photo));
+  let wanted = |photo: &str| folders::is_wanted(photo, &request.checked, &request.unchecked) && !is_missing(photo);
   let scores = engine.search(&request.query, &wanted, ranked)?;
   let ranked: Vec<String> = scores.iter().map(|(photo, _)| photo.clone()).collect();
   updates.unbounded_send(Update::Scores(request.number, scores.into_iter().collect()))?;
@@ -340,6 +348,7 @@ impl Library {
       indexing: None,
       is_low_power: false,
       is_asked_for: false,
+      missing: HashMap::new(),
       watcher: None,
       checked: None,
       index_status: UP_TO_DATE.into(),
@@ -732,6 +741,7 @@ impl Library {
         }
       }
       Update::Changed(source) => self.recheck(source),
+      Update::Missing(missing) => self.set_missing(missing, cx),
       Update::Power => {
         self.is_low_power = native::is_low_power();
         self.pause_or_go_on();
@@ -753,7 +763,15 @@ impl Library {
         if let Some((folder, mut child)) = self.indexing.take()
           && !child.wait().is_ok_and(|status| status.success())
         {
-          self.index_status = format!("Couldn't index {folder}");
+          // Unless its drive was just unplugged, which the sidebar shows.
+          let source = self.sources.iter().find(|source| source.path() == folder);
+          let is_there =
+            source.is_some_and(|source| !missing::missing(std::slice::from_ref(source)).contains_key(&folder));
+          self.index_status = if is_there {
+            format!("Couldn't index {folder}")
+          } else {
+            UP_TO_DATE.into()
+          };
         }
         self.index_next();
         self.search(self.query.clone(), cx);
@@ -766,13 +784,16 @@ impl Library {
     let (checked, unchecked) = self
       .sources
       .iter()
+      .filter(|source| !self.is_missing(source.path()))
       .cloned()
       .partition(|source| self.is_checked(source.path()));
+    let missing = self.missing.values().flat_map(|missing| missing.folders.clone());
     Request {
       number: self.search_number,
       query: self.query.clone(),
       checked,
       unchecked,
+      missing: missing.collect(),
       limit: self.settings.results,
       hide_black: self.settings.hide_black,
       hide_duplicates: self.settings.hide_duplicates,
@@ -830,11 +851,7 @@ impl Library {
   /// Has the watcher watch what the settings say.
   fn watch(&self) {
     if let Some(watcher) = &self.watcher {
-      watcher.set(if self.settings.watch {
-        self.sources.clone()
-      } else {
-        Vec::new()
-      });
+      watcher.set(self.sources.clone(), self.settings.watch);
     }
   }
 
@@ -883,6 +900,40 @@ impl Library {
     let is_idle = self.indexing.is_none() && self.queue.is_empty();
     let every = Duration::from_secs(3600) * hours.max(1);
     is_idle && now.duration_since(checked).is_ok_and(|time| time >= every)
+  }
+
+  /// What's missing of a source, if anything is.
+  pub fn missing(&self, source: &str) -> Option<&Missing> {
+    self.missing.get(source)
+  }
+
+  /// Whether nothing of a source is there.
+  pub fn is_missing(&self, source: &str) -> bool {
+    self.missing(source).is_some_and(|missing| missing.is_all)
+  }
+
+  fn set_missing(&mut self, missing: HashMap<String, Missing>, cx: &mut Context<Self>) {
+    let old = std::mem::replace(&mut self.missing, missing);
+    // A drive that's back may have changed elsewhere.
+    let is_back = |source: &String, old: &Missing| {
+      let still = self.missing.get(source).map_or(&[][..], |missing| &missing.folders);
+      old.folders.iter().any(|folder| !still.contains(folder))
+    };
+    let back: Vec<String> = old
+      .iter()
+      .filter(|(source, old)| is_back(source, old))
+      .map(|(source, _)| source.clone())
+      .collect();
+    if !back.is_empty() {
+      for images in [&mut self.thumbs, &mut self.large, &mut self.full] {
+        images.retry();
+      }
+      self.measuring.clear();
+    }
+    for source in back {
+      self.recheck(source);
+    }
+    self.search(self.query.clone(), cx);
   }
 
   fn is_paused(&self) -> bool {
@@ -954,6 +1005,9 @@ impl Library {
       return;
     }
     let Some(folder) = self.queue.pop_front() else { return };
+    if self.is_missing(&folder) {
+      return self.index_next();
+    }
     match self.spawn_indexer(&folder) {
       Ok(child) => {
         self.index_status = "checking for changes".into();
@@ -1058,5 +1112,42 @@ mod tests {
     library.queue.clear();
     library.index_next();
     assert_eq!(library.index_status, UP_TO_DATE);
+  }
+
+  #[::gpui::test]
+  fn a_missing_drive_is_left_out_until_its_back(cx: &mut ::gpui::TestAppContext) {
+    let directory = tempfile::tempdir().unwrap();
+    std::fs::write(
+      directory.path().join("folders.json"),
+      r#"["/a", "/Volumes/Gone/b", "/Volumes/Gone/c"]"#,
+    )
+    .unwrap();
+    std::fs::write(
+      directory.path().join("settings.json"),
+      r#"{"unchecked": ["/Volumes/Gone/c"]}"#,
+    )
+    .unwrap();
+    let library = Library::load(directory.path(), mpsc::channel().0, unbounded().0).unwrap();
+    let library = cx.new(|_| library);
+    library.update(cx, |library, cx| {
+      let paths = |sources: &[Source]| -> Vec<String> { sources.iter().map(|source| source.path().into()).collect() };
+      library.apply(Update::Missing(missing::missing(&library.sources)), cx);
+      // "/a" is missing too, but on no drive.
+      assert!(library.is_missing("/a") && library.missing("/a").unwrap().drives.is_empty());
+      assert!(library.is_missing("/Volumes/Gone/b"));
+      let request = library.request();
+      assert!(request.checked.is_empty() && request.unchecked.is_empty());
+      assert_eq!(request.missing.len(), 3);
+      assert!(library.queue.is_empty());
+
+      library.apply(Update::Missing(HashMap::new()), cx);
+      let request = library.request();
+      assert_eq!(paths(&request.checked), ["/a", "/Volumes/Gone/b"]);
+      // It's as it was before.
+      assert_eq!(paths(&request.unchecked), ["/Volumes/Gone/c"]);
+      assert!(request.missing.is_empty());
+      // And they're checked for changes.
+      assert_eq!(library.queue.len(), 3);
+    });
   }
 }

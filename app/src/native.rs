@@ -12,7 +12,8 @@ use objc2::runtime::{AnyObject, NSObject};
 use objc2::{DefinedClass, MainThreadMarker, MainThreadOnly, define_class, msg_send, sel};
 use objc2_app_kit::{
   NSImage, NSMenu, NSMenuItem, NSPasteboard, NSPasteboardItem, NSPasteboardWriting, NSStatusBar, NSStatusItem,
-  NSVariableStatusItemLength, NSWorkspace,
+  NSVariableStatusItemLength, NSWorkspace, NSWorkspaceDidMountNotification, NSWorkspaceDidRenameVolumeNotification,
+  NSWorkspaceDidUnmountNotification,
 };
 use objc2_foundation::{
   NSArray, NSData, NSNotification, NSNotificationCenter, NSProcessInfo, NSProcessInfoPowerStateDidChangeNotification,
@@ -161,16 +162,34 @@ pub fn is_low_power() -> bool {
 
 /// Calls this whenever Low Power Mode is turned on or off, on any thread, for as long as the app runs.
 pub fn on_low_power_change(changed: impl Fn() + Send + Sync + 'static) {
-  let block = RcBlock::new(move |_: NonNull<NSNotification>| changed());
-  // SAFETY: the block may be called on any thread, and the name is the system's.
-  let observer = unsafe {
-    NSNotificationCenter::defaultCenter().addObserverForName_object_queue_usingBlock(
-      Some(NSProcessInfoPowerStateDidChangeNotification),
-      None,
-      None,
-      &block,
-    )
+  // SAFETY: a constant string.
+  let name = unsafe { NSProcessInfoPowerStateDidChangeNotification };
+  observe(&NSNotificationCenter::defaultCenter(), name, changed);
+}
+
+/// Calls this whenever a drive is plugged in, ejected or renamed, for as long as the app runs.
+pub fn on_drives_change(changed: impl Fn() + Send + Sync + Clone + 'static) {
+  // SAFETY: constant strings.
+  let names = unsafe {
+    [
+      NSWorkspaceDidMountNotification,
+      NSWorkspaceDidUnmountNotification,
+      NSWorkspaceDidRenameVolumeNotification,
+    ]
   };
+  for name in names {
+    observe(
+      &NSWorkspace::sharedWorkspace().notificationCenter(),
+      name,
+      changed.clone(),
+    );
+  }
+}
+
+fn observe(center: &NSNotificationCenter, name: &NSString, changed: impl Fn() + Send + Sync + 'static) {
+  let block = RcBlock::new(move |_: NonNull<NSNotification>| changed());
+  // SAFETY: the block may be called on any thread.
+  let observer = unsafe { center.addObserverForName_object_queue_usingBlock(Some(name), None, None, &block) };
   // Dropping it would leave the notification center with it anyway: only removing it ends it.
   drop(observer);
 }

@@ -94,6 +94,11 @@ impl Images {
     None
   }
 
+  /// Forgets the photos that couldn't be read, so that they're tried again.
+  pub fn retry(&mut self) {
+    self.entries.retain(|_, entry| entry.image.is_some());
+  }
+
   /// Turns the photo, if it's here, and returns the image that is no longer drawn.
   pub fn turn(&mut self, path: &str, turns: u8) -> Option<Arc<RenderImage>> {
     let entry = self.entries.get_mut(path)?;
