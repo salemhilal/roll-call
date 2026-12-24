@@ -92,6 +92,19 @@ impl Search<'_> {
     top_k: usize,
     cancel: Option<&AtomicBool>,
   ) -> Result<Vec<SearchResult>, SearchError> {
+    let wanted =
+      |filepath: &str| !self.filter.is_excluded(filepath, self.directory) && !excluded.contains(filepath);
+    self.rank_wanted(features, &wanted, top_k, cancel)
+  }
+
+  /// The best matches for these features among the images that `wanted` accepts, whatever `filter` excludes.
+  pub fn rank_wanted(
+    &self,
+    features: &[f64],
+    wanted: &(dyn Fn(&str) -> bool + Sync),
+    top_k: usize,
+    cancel: Option<&AtomicBool>,
+  ) -> Result<Vec<SearchResult>, SearchError> {
     let query = crate::vector::Query::new(features);
     let rankings = self
       .db
@@ -105,10 +118,7 @@ impl Search<'_> {
           }
           let score = query.score(vector);
           // Matching the exclusions is slow next to scoring, so only images that would be ranked are matched.
-          if ranking.admits(score, filepath)
-            && !self.filter.is_excluded(filepath, self.directory)
-            && !excluded.contains(filepath)
-          {
+          if ranking.admits(score, filepath) && wanted(filepath) {
             ranking.push(score, filepath);
           }
           Ok(())

@@ -103,7 +103,7 @@ pub fn run() {
       }
     };
     if let Ok(query) = std::env::var("RCLIP_MAC_QUERY") {
-      library.update(cx, |library, _| library.query = query);
+      library.update(cx, |library, _| library.query.text = query);
     }
     let menu_bar = MenuBarItem::new(commands);
     if let Err(error) = &menu_bar {

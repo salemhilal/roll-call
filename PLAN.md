@@ -55,8 +55,12 @@ images, a progress callback, and cancellation.
 | Results grid, search, settings | GPUI | Low |
 | Thumbnails | ImageIO, adapted from Sequence's `imageio.rs`. RAW files show the preview their camera saved, which has the look they were shot with and reads over ten times faster | Low |
 | Selects and galleries | Lists of paths in `collections.json`; no photos are copied or moved | Low, but a photo moved on disk shows up blank in its gallery |
-| Folder tree | Built from the best 500 results: each folder counts those in it, and clicking one shows them. Folders inside the added ones appear only with results | Low |
+| Folder tree | Built from the best results (500 unless set otherwise): each folder counts those in it, and clicking one shows them. Folders inside the added ones appear only with results | Low |
 | Rows of one height | Photos keep their shape, read from each file's header before the first results show | Low |
+| Lightroom catalogs | Added like a folder. SQLite reads a copy of the catalog, never the catalog itself. The folders that hold its photos are indexed, and only the catalog's photos are found. A RAW and the JPEG beside it count as one, as in Lightroom | Low, but Lightroom could change its format |
+| Hiding black photos and duplicates | A 32 by 32 miniature, the brightness and the size of each photo, kept in `facts.sqlite3`. The cutoffs were measured on 1,700 real photos: shots a moment apart stay, and of the same picture the one with the most pixels does | Low. Working it out takes a few minutes for 14,000 photos, once |
+| More like a gallery | The average of its photos' vectors, plus twice the words' if there are any | Low, but a gallery of very different photos has little in common to find |
+| Rotation | Only how the app shows a photo, in `turns.json`. Files and exports stay as they are | Low |
 | Export | Copies a gallery to a new folder. It never writes over anything: names already taken get a number | Low |
 | Folder picker | GPUI | Low |
 | Reveal in Finder, launch at login | `NSWorkspace`, `SMAppService` | Low |
@@ -142,12 +146,14 @@ if that's set. `rclip-mac bench` times searches.
 | B, or the circle on a photo | Adds the photo to Selects, or takes it out |
 | Command-C | Copies the photo's path |
 | Command-R | Shows the photo in Finder |
+| Command-[ and Command-] | Turn the photo left and right |
 
-Right-clicking a photo offers the last three. Right-clicking a gallery in the sidebar deletes it,
+Right-clicking a photo offers Selects, copying the path, and Finder. Right-clicking a gallery in the sidebar deletes it,
 after asking.
 
 Photos can be dragged to Selects or a gallery in the sidebar. The checkbox beside an added folder
 sets whether searches look in it, even when it's inside another one that's checked. The slider sets how tall photos are; both are saved in
-`settings.json`.
+`settings.json`. The "Best 500" button sets how many photos a search finds and what it hides. Any
+other number can be set as `results` in that file.
 
 `cargo test --profile quick -p rclip-mac` runs the app's tests, with simulated windows and keys.

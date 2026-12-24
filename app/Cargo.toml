@@ -22,8 +22,10 @@ objc2-core-foundation = "0.3"
 objc2-core-graphics = "0.3"
 objc2-foundation = "0.3"
 objc2-image-io = "0.3"
+# As rclip has it, so that SQLite is built in once.
+rusqlite = { version = "0.44", features = ["bundled"] }
+tempfile = "3"
 
 [dev-dependencies]
 # GPUI itself, for its simulated windows: gpui-kit's own test feature conflicts with its other dependencies.
 gpui-pre = { version = "=0.3.11", features = ["test-support"] }
-tempfile = "3"

@@ -12,6 +12,12 @@ pub fn encode(embedding: &[f32]) -> Vec<u8> {
   (scale as f32).to_le_bytes().into_iter().chain(values.into_iter().flat_map(i8::to_le_bytes)).collect()
 }
 
+/// The embedding that [`encode`] stored, but for the rounding.
+pub fn decode(embedding: &[u8]) -> impl Iterator<Item = f64> + '_ {
+  let scale = f32::from_le_bytes(embedding[..4].try_into().expect("four bytes"));
+  embedding[4..].iter().map(move |value| f64::from(i8::from_le_bytes([*value])) * f64::from(scale))
+}
+
 /// A query quantized like the embeddings it scores.
 pub struct Query {
   scale: f64,
@@ -55,6 +61,13 @@ mod tests {
     let values: Vec<f64> = (0..VECTOR_SIZE).map(|i| (i as f64 * seed).sin()).collect();
     let norm = values.iter().map(|value| value * value).sum::<f64>().sqrt();
     values.iter().map(|value| value / norm).collect()
+  }
+
+  #[test]
+  fn decodes_what_it_encodes() {
+    let vector = unit_vector(0.7);
+    let encoded = encode(&vector.iter().map(|value| *value as f32).collect::<Vec<_>>());
+    assert!(decode(&encoded).zip(&vector).all(|(a, b)| (a - b).abs() < 0.001));
   }
 
   #[test]

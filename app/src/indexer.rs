@@ -1,11 +1,11 @@
-//! The indexer process: indexes one folder and reports in JSON lines on stdout. The app starts it at a lower
+//! The indexer process: indexes one folder or Lightroom catalog and reports in JSON lines on stdout. The app starts it at a lower
 //! priority than its own.
 //!
 //! It stops when its stdin closes, so it never outlives the app.
 
 use std::io::{Read, Write};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 use anyhow::{Result, bail};
 use rclip::imaging;
@@ -14,7 +14,9 @@ use rclip::search::Cancelled;
 use rclip::walk::PathFilter;
 use serde::{Deserialize, Serialize};
 
-use crate::engine::Engine;
+use crate::catalog::{Catalog, is_catalog};
+use crate::engine::{self, Engine};
+use crate::facts::FactsDb;
 
 /// What the indexer tells the app.
 #[derive(Debug, Serialize, Deserialize)]
@@ -24,6 +26,11 @@ pub enum Message {
     scanned: u64,
     indexed: u64,
     total: Option<u64>,
+  },
+  /// How many photos the filters know about.
+  Facts {
+    done: usize,
+    total: usize,
   },
   Warning {
     message: String,
@@ -40,18 +47,16 @@ fn send(message: &Message) {
   }
 }
 
-/// `options`: `--workers=N` sets the decoding threads.
-pub fn run(folder: &str, options: &[&str]) -> Result<()> {
-  let mut workers = 4;
+/// Indexes a folder, or the photos of a Lightroom catalog. `options`: `--workers=N` sets the decoding threads, and
+/// `--facts` also works out what the filters need to know about each photo, so that searches don't have to.
+pub fn run(source: &str, options: &[&str]) -> Result<()> {
+  let (mut workers, mut facts) = (4, false);
   for option in options {
     match option.split_once('=') {
       Some(("--workers", count)) => workers = count.parse()?,
+      None if *option == "--facts" => facts = true,
       _ => bail!("unknown option {option}"),
     }
-  }
-  // An unplugged drive's folder is missing: its images stay in the index.
-  if !std::path::Path::new(folder).is_dir() {
-    bail!("{folder} isn't available");
   }
 
   let cancel = Arc::new(AtomicBool::new(false));
@@ -61,17 +66,41 @@ pub fn run(folder: &str, options: &[&str]) -> Result<()> {
     stop.store(true, Ordering::Relaxed);
   });
 
+  let filter = PathFilter::new(&[])?;
+  let catalog = is_catalog(source)
+    .then(|| Catalog::load(source, &engine::scratch()?))
+    .transpose()?;
+  let mut folders = match &catalog {
+    Some(catalog) => catalog.folders_to_index(&filter),
+    None => vec![source.to_string()],
+  };
+  // An unplugged drive's folder is missing: its images stay in the index.
+  folders.retain(|folder| std::path::Path::new(folder).is_dir());
+  if folders.is_empty() {
+    bail!("{source} isn't available");
+  }
+
   let engine = Engine::open()?;
-  let on_event = |event: Event<'_>| match event {
+  // Counted over all of a catalog's folders.
+  let catalog_photos = catalog.as_ref().map(|catalog| catalog.len() as u64);
+  let before = Arc::new(AtomicU64::new(0));
+  let last = Arc::new(AtomicU64::new(0));
+  let (earlier, latest) = (Arc::clone(&before), Arc::clone(&last));
+  let on_event = move |event: Event<'_>| match event {
     Event::Progress {
       scanned,
       indexed,
       total,
-    } => send(&Message::Progress {
-      scanned,
-      indexed,
-      total,
-    }),
+    } => {
+      latest.store(scanned, Ordering::Relaxed);
+      let scanned = scanned + earlier.load(Ordering::Relaxed);
+      let total = catalog_photos.map(|photos| photos.max(scanned)).or(total);
+      send(&Message::Progress {
+        scanned,
+        indexed,
+        total,
+      });
+    }
     Event::Warning(message) => send(&Message::Warning {
       message: message.to_string(),
     }),
@@ -81,19 +110,53 @@ pub fn run(folder: &str, options: &[&str]) -> Result<()> {
     max_pixels: Some(imaging::default_max_image_pixels(workers)),
     workers,
     hooks: Hooks {
-      cancel: Some(cancel),
+      cancel: Some(Arc::clone(&cancel)),
       on_event: Some(Box::new(on_event)),
       ..Hooks::default()
     },
   };
-  let encoder = || -> Result<Encoder> {
-    let encoder = engine.model.index_encoder()?;
-    Ok(Box::new(move |batch| encoder.encode(batch)))
-  };
-  match index::ensure_index(&engine.db, encoder, &PathFilter::new(&[])?, folder, &options) {
-    Ok(()) => send(&Message::Done),
-    Err(error) if error.is::<Cancelled>() => send(&Message::Cancelled),
-    Err(error) => return Err(error),
+  let mut failed = None;
+  for folder in &folders {
+    let encoder = || -> Result<Encoder> {
+      let encoder = engine.model.index_encoder()?;
+      Ok(Box::new(move |batch| encoder.encode(batch)))
+    };
+    match index::ensure_index(&engine.db, encoder, &filter, folder, &options) {
+      Ok(()) => {}
+      Err(error) if error.is::<Cancelled>() => {
+        send(&Message::Cancelled);
+        return Ok(());
+      }
+      // One of a catalog's folders shouldn't keep the others from being indexed.
+      Err(error) => failed = Some(error.context(format!("cannot index {folder}"))),
+    }
+    before.fetch_add(last.swap(0, Ordering::Relaxed), Ordering::Relaxed);
   }
+
+  if facts {
+    let mut photos = Vec::new();
+    for folder in &folders {
+      photos.extend(engine.db.filepaths(folder)?);
+    }
+    photos.retain(|photo| catalog.as_ref().is_none_or(|catalog| catalog.contains(photo)));
+    let mut db = FactsDb::open(&engine::facts_file()?)?;
+    let mut done = 0;
+    for some in photos.chunks(64) {
+      if cancel.load(Ordering::Relaxed) {
+        send(&Message::Cancelled);
+        return Ok(());
+      }
+      db.facts(some, workers)?;
+      done += some.len();
+      send(&Message::Facts {
+        done,
+        total: photos.len(),
+      });
+    }
+  }
+  if let Some(error) = failed {
+    return Err(error);
+  }
+  send(&Message::Done);
   Ok(())
 }

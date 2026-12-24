@@ -5,7 +5,7 @@ use std::time::{Duration, Instant};
 
 use anyhow::Result;
 
-use crate::engine::Engine;
+use crate::engine::{Engine, Query};
 
 /// This process's memory in MB, as Activity Monitor counts it.
 fn footprint_mb() -> u64 {
@@ -14,6 +14,13 @@ fn footprint_mb() -> u64 {
     let mut usage: libc::rusage_info_v4 = std::mem::zeroed();
     libc::proc_pid_rusage(libc::getpid(), libc::RUSAGE_INFO_V4, (&raw mut usage).cast());
     usage.ri_phys_footprint / 1_000_000
+  }
+}
+
+fn query(text: &str) -> Query {
+  Query {
+    text: text.to_string(),
+    like: None,
   }
 }
 
@@ -39,7 +46,7 @@ pub fn run(options: &[&str]) -> Result<()> {
     while start.elapsed() < Duration::from_secs(seconds) {
       let searched = Instant::now();
       if engine
-        .search(queries[times.len() % queries.len()], &["/".into()], &[], 100)
+        .search(&query(queries[times.len() % queries.len()]), &|_| true, 100)
         .is_err()
       {
         errors += 1;
@@ -62,12 +69,12 @@ pub fn run(options: &[&str]) -> Result<()> {
     return Ok(());
   }
   println!("{} images indexed", engine.db.filepaths("/")?.len());
-  for query in queries {
+  for text in queries {
     let start = Instant::now();
-    let results = engine.search(query, &["/".into()], &[], 100)?;
-    println!("{query:?}: {:?}, {} MB", start.elapsed(), footprint_mb());
+    let results = engine.search(&query(text), &|_| true, 100)?;
+    println!("{text:?}: {:?}, {} MB", start.elapsed(), footprint_mb());
     for result in results.iter().take(3) {
-      println!("  {:.3} {}", result.score, result.filepath);
+      println!("  {result}");
     }
   }
   Ok(())

@@ -2,9 +2,11 @@
 
 mod app;
 mod bench;
+mod catalog;
 mod collections;
 mod engine;
 mod export;
+mod facts;
 mod folders;
 mod indexer;
 mod layout;

@@ -1,15 +1,16 @@
 //! What the app and the indexer share: where the data is, and opening the index and the models.
 
+use std::collections::HashSet;
 use std::path::PathBuf;
 
-use anyhow::{Context, Result};
+use anyhow::{Context, Result, bail};
 use rclip::db::{Db, VectorCacheReset};
 use rclip::model::download::ModelFiles;
-use rclip::model::{Model, TextQueries};
-use rclip::search::{Query, Search, SearchError, SearchResult};
+use rclip::model::{Model, TextQueries, VECTOR_SIZE};
+use rclip::search::Search;
 use rclip::walk::PathFilter;
 
-use crate::folders::contains;
+use crate::collections::Gallery;
 
 /// The app's own data directory, apart from the rclip command's. `RCLIP_MAC_DATADIR` overrides it for tests.
 pub fn datadir() -> Result<PathBuf> {
@@ -23,16 +24,30 @@ pub fn datadir() -> Result<PathBuf> {
   Ok(datadir)
 }
 
-/// Whether the innermost of these folders around the photo is one to search.
-fn wanted(photo: &str, folders: &[String], skipped: &[String]) -> bool {
-  let innermost = |folders: &[String]| {
-    folders
-      .iter()
-      .filter(|folder| contains(folder, photo))
-      .map(String::len)
-      .max()
-  };
-  innermost(folders) > innermost(skipped)
+pub fn facts_file() -> Result<PathBuf> {
+  Ok(datadir()?.join("facts.sqlite3"))
+}
+
+/// Where Lightroom catalogs are copied to be read. The copies are removed right after, or if the app was stopped before
+/// that, when it next opens.
+pub fn scratch() -> Result<PathBuf> {
+  Ok(datadir()?.join("scratch"))
+}
+
+/// How much words count next to a gallery's photos.
+const TEXT_WEIGHT: f64 = 2.0;
+
+/// What to search for: photos that fit the words, photos like a gallery's, or both.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Query {
+  pub text: String,
+  pub like: Option<Gallery>,
+}
+
+impl Query {
+  pub fn is_empty(&self) -> bool {
+    self.text.trim().is_empty() && self.like.is_none()
+  }
 }
 
 /// The index and models, kept loaded between searches.
@@ -56,62 +71,55 @@ impl Engine {
     })
   }
 
-  /// The best matches in these folders, best first. The index is the app's own, so "/" is everything wanted.
-  /// `skipped` folders inside them are left out, except for any of the `folders` inside those.
-  pub fn search(
-    &self,
-    text: &str,
-    folders: &[String],
-    skipped: &[String],
-    limit: usize,
-  ) -> Result<Vec<SearchResult>, SearchError> {
-    let mut results = Vec::new();
-    for folder in folders {
-      // Enough to have the limit left without the skipped ones.
-      let mut enough = limit;
-      for inside in skipped.iter().filter(|inside| contains(folder, inside)) {
-        enough += self.db.filepaths(inside)?.len();
-      }
-      results.extend(self.search_folder(text, folder, enough)?);
+  /// The best matches among the photos that `wanted` accepts, best first.
+  pub fn search(&self, query: &Query, wanted: &(dyn Fn(&str) -> bool + Sync), limit: usize) -> Result<Vec<String>> {
+    let mut features = vec![0.0; VECTOR_SIZE];
+    if !query.text.trim().is_empty() {
+      features = self.model.query_features(std::slice::from_ref(&query.text))?;
     }
-    results.retain(|result| wanted(&result.filepath, folders, skipped));
-    results.sort();
-    // A folder and one inside it both find the same photo, with the same score.
-    results.dedup();
-    results.truncate(limit);
-    Ok(results)
-  }
-
-  fn search_folder(&self, text: &str, directory: &str, limit: usize) -> Result<Vec<SearchResult>, SearchError> {
+    let mut like = HashSet::new();
+    if let Some(gallery) = &query.like {
+      like = gallery.photos.iter().map(String::as_str).collect();
+      for (feature, average) in features.iter_mut().zip(self.average(&like)?) {
+        // Photos are far more like each other than like any words, so words need a head start to count at all.
+        *feature = *feature * TEXT_WEIGHT + average;
+      }
+    }
     let search = Search {
       db: &self.db,
       model: &self.model,
       filter: &self.filter,
-      directory,
+      directory: "/",
     };
-    search.search(
-      &Query {
-        query: text,
-        add: &[],
-        subtract: &[],
-      },
-      limit,
-      None,
-    )
+    let wanted = |photo: &str| !like.contains(photo) && wanted(photo);
+    let results = search.rank_wanted(&features, &wanted, limit, None)?;
+    Ok(results.into_iter().map(|result| result.filepath).collect())
   }
-}
 
-#[cfg(test)]
-mod tests {
-  use super::*;
-
-  #[test]
-  fn an_unchecked_folder_is_left_out_of_a_checked_one_around_it() {
-    let strings = |strings: &[&str]| strings.iter().map(|string| string.to_string()).collect::<Vec<_>>();
-    let (folders, skipped) = (strings(&["/a", "/a/b/c"]), strings(&["/a/b"]));
-    assert!(wanted("/a/1.jpg", &folders, &skipped));
-    assert!(!wanted("/a/b/1.jpg", &folders, &skipped));
-    assert!(wanted("/a/b/c/1.jpg", &folders, &skipped));
-    assert!(wanted("/a/1.jpg", &strings(&["/"]), &[]));
+  /// What the photos have in common, as features of length 1.
+  fn average(&self, photos: &HashSet<&str>) -> Result<Vec<f64>> {
+    let sums = self.db.scan_vectors(
+      "/",
+      || vec![0.0; VECTOR_SIZE],
+      |sum, photo, vector| {
+        if photos.contains(photo) {
+          for (total, value) in sum.iter_mut().zip(rclip::vector::decode(vector)) {
+            *total += value;
+          }
+        }
+        Ok(())
+      },
+    )?;
+    let mut average = vec![0.0; VECTOR_SIZE];
+    for sum in sums {
+      for (total, value) in average.iter_mut().zip(sum) {
+        *total += value;
+      }
+    }
+    let length = average.iter().map(|value| value * value).sum::<f64>().sqrt();
+    if length == 0.0 {
+      bail!("None of this gallery's photos have been indexed");
+    }
+    Ok(average.into_iter().map(|value| value / length).collect())
   }
 }

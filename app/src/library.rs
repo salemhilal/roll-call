@@ -5,21 +5,28 @@ use std::io::BufRead;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::sync::{Arc, mpsc};
+use std::time::{Duration, Instant};
 
 use futures::StreamExt;
 use futures::channel::mpsc::{UnboundedReceiver, UnboundedSender, unbounded};
 use gpui_kit::*;
 use serde::{Deserialize, Serialize};
 
+use crate::catalog::{Catalog, is_catalog};
 use crate::collections::{Collections, Gallery};
-use crate::engine::{self, Engine};
+use crate::engine::{self, Engine, Query};
+use crate::facts::{FactsDb, Picker};
+use crate::folders::{self, Source};
 use crate::indexer::Message;
 use crate::thumbs::{self, Images};
 use crate::{export, store};
 
-const RESULTS: usize = 500;
+/// The most photos a search can be set to find.
+const MOST_RESULTS: usize = 20_000;
 /// About how many photos a window shows at first. Their shapes are read before showing any results.
 const FIRST_SHOWN: usize = 60;
+/// Searches that take longer than this show their first results early.
+const SOON: Duration = Duration::from_millis(400);
 /// Twice the size they're drawn at, for Retina screens.
 const THUMB_PIXELS: usize = 480;
 const LARGE_PIXELS: usize = 960;
@@ -36,8 +43,12 @@ const USUAL_ASPECT: f32 = 1.5;
 #[serde(default)]
 pub struct Settings {
   pub row_height: f32,
-  /// The added folders that searches skip.
+  /// The added folders and catalogs that searches skip.
   pub unchecked: Vec<String>,
+  /// How many photos a search finds, at most.
+  pub results: usize,
+  pub hide_black: bool,
+  pub hide_duplicates: bool,
 }
 
 impl Default for Settings {
@@ -45,24 +56,32 @@ impl Default for Settings {
     Settings {
       row_height: 150.0,
       unchecked: Vec::new(),
+      results: 500,
+      hide_black: false,
+      hide_duplicates: false,
     }
   }
 }
 
 /// A search for the search thread to run.
-#[derive(Clone, Debug, PartialEq)]
 pub struct Request {
-  text: String,
-  folders: Vec<String>,
-  /// Added folders to leave out, which may be inside those.
-  skipped: Vec<String>,
+  /// Later searches have higher numbers.
+  number: u64,
+  query: Query,
+  checked: Vec<Source>,
+  unchecked: Vec<Source>,
+  limit: usize,
+  hide_black: bool,
+  hide_duplicates: bool,
 }
 
 /// What the search thread and the indexer process report.
 pub enum Update {
   Ready,
   Failed(String),
-  Results(Request, Result<Vec<String>, String>),
+  /// For the search with this number.
+  Results(u64, Result<Vec<String>, String>),
+  Catalog(String, anyhow::Result<Arc<Catalog>>),
   /// Width over height, for photos measured since the last ones.
   Aspects(Vec<(String, f32)>),
   Exporting(String),
@@ -73,15 +92,19 @@ pub enum Update {
 
 /// The state that outlives the window.
 pub struct Library {
+  /// The paths of the folders and Lightroom catalogs added.
   pub folders: Vec<String>,
+  /// The same. A catalog is empty until it has been read.
+  pub sources: Vec<Source>,
   queue: VecDeque<String>,
   indexing: Option<(String, Child)>,
   pub index_status: String,
   pub engine_status: Option<String>,
-  pub query: String,
+  pub query: Query,
+  search_number: u64,
   pub results: Vec<String>,
   /// The search that found them.
-  pub results_query: String,
+  pub results_query: Query,
   pub collections: Collections,
   collections_file: PathBuf,
   folders_file: PathBuf,
@@ -89,6 +112,9 @@ pub struct Library {
   settings_file: PathBuf,
   pub export_status: String,
   aspects: HashMap<String, f32>,
+  /// Quarter turns clockwise that photos are shown at. The files stay as they are.
+  turns: HashMap<String, u8>,
+  turns_file: PathBuf,
   /// Photos being measured, or that can't be.
   measuring: HashSet<String>,
   /// Photos at the grid's two sizes, and at the window's.
@@ -101,8 +127,12 @@ pub struct Library {
 
 /// Keeps the models loaded, and runs the newest search asked for.
 fn search_thread(searches: mpsc::Receiver<Request>, updates: UnboundedSender<Update>) {
-  let engine = match Engine::open().and_then(|engine| engine.model.load_text().map(|()| engine)) {
-    Ok(engine) => engine,
+  let opened = Engine::open().and_then(|engine| {
+    engine.model.load_text()?;
+    Ok((engine, FactsDb::open(&engine::facts_file()?)?))
+  });
+  let (engine, mut facts) = match opened {
+    Ok(opened) => opened,
     Err(error) => {
       let _ = updates.unbounded_send(Update::Failed(format!("{error:#}")));
       return;
@@ -115,32 +145,86 @@ fn search_thread(searches: mpsc::Receiver<Request>, updates: UnboundedSender<Upd
     while let Ok(newer) = searches.try_recv() {
       request = newer;
     }
-    let results = engine
-      .search(&request.text, &request.folders, &request.skipped, RESULTS)
-      .map(|results| results.into_iter().map(|result| result.filepath).collect::<Vec<_>>())
-      .map_err(|error| error.to_string());
-    let mut measure = |photos: &[String]| {
-      let new: Vec<String> = photos
-        .iter()
-        .filter(|photo| !measured.contains(*photo))
-        .cloned()
-        .collect();
-      measured.extend(new.iter().cloned());
-      updates.unbounded_send(Update::Aspects(thumbs::aspects(&new)))
-    };
-    // The shapes come first, so that what's on screen doesn't shift once it's there.
-    let photos = results.clone().unwrap_or_default();
-    let (first, rest) = photos.split_at(photos.len().min(FIRST_SHOWN));
-    if measure(first).is_err() || updates.unbounded_send(Update::Results(request, results)).is_err() {
-      return;
+    match search(&engine, &mut facts, &request, &searches, &updates, &mut measured) {
+      Ok(interrupted) => newer = interrupted,
+      Err(error) => {
+        let _ = updates.unbounded_send(Update::Results(request.number, Err(format!("{error:#}"))));
+      }
     }
-    for photos in rest.chunks(FIRST_SHOWN) {
-      newer = searches.try_recv().ok();
-      if newer.is_some() {
+  }
+}
+
+/// Runs a search and reports the results: first those a window shows, then all of them. Returns a newer search if one
+/// was asked for in the meantime, and leaves this one unfinished.
+fn search(
+  engine: &Engine,
+  facts: &mut FactsDb,
+  request: &Request,
+  searches: &mpsc::Receiver<Request>,
+  updates: &UnboundedSender<Update>,
+  measured: &mut HashSet<String>,
+) -> anyhow::Result<Option<Request>> {
+  let start = Instant::now();
+  let filtering = request.hide_black || request.hide_duplicates;
+  // More, to have enough left once some are hidden.
+  let ranked = if filtering { request.limit * 3 } else { request.limit };
+  let wanted = |photo: &str| folders::is_wanted(photo, &request.checked, &request.unchecked);
+  let ranked = engine.search(&request.query, &wanted, ranked)?;
+  let report = |photos: Vec<String>| -> anyhow::Result<()> {
+    Ok(updates.unbounded_send(Update::Results(request.number, Ok(photos)))?)
+  };
+  let mut picker = Picker::new(request.hide_black, request.hide_duplicates);
+  let mut shown = false;
+  for (index, photos) in ranked.chunks(FIRST_SHOWN).enumerate() {
+    if index > 0
+      && let Ok(newer) = searches.try_recv()
+    {
+      return Ok(Some(newer));
+    }
+    // The shapes come first, so that what's on screen doesn't shift once it's there.
+    let new: Vec<String> = photos
+      .iter()
+      .filter(|photo| !measured.contains(*photo))
+      .cloned()
+      .collect();
+    if filtering {
+      let facts = facts.facts(photos, 8)?;
+      let known = photos
+        .iter()
+        .zip(&facts)
+        .filter_map(|(photo, facts)| Some((photo.clone(), facts.as_ref()?.aspect())));
+      updates.unbounded_send(Update::Aspects(known.collect()))?;
+      for (photo, facts) in photos.iter().zip(&facts) {
+        picker.add(photo.clone(), facts.as_ref());
+      }
+      if picker.photos.len() >= request.limit {
         break;
       }
-      let _ = measure(photos);
+      // Not if the rest will be there in no time: a short list would only flash by.
+      if !shown && picker.photos.len() >= FIRST_SHOWN && start.elapsed() > SOON {
+        shown = true;
+        report(picker.photos.clone())?;
+      }
+    } else {
+      updates.unbounded_send(Update::Aspects(thumbs::aspects(&new)))?;
+      if index == 0 {
+        report(ranked.clone())?;
+      }
     }
+    measured.extend(new);
+  }
+  if filtering || ranked.is_empty() {
+    picker.photos.truncate(request.limit);
+    report(picker.photos)?;
+  }
+  Ok(None)
+}
+
+fn source(path: &str) -> Source {
+  if is_catalog(path) {
+    Source::Catalog(Catalog::unread(path).into())
+  } else {
+    Source::Folder(path.to_string())
   }
 }
 
@@ -149,6 +233,7 @@ impl Library {
   pub fn open(cx: &mut App) -> anyhow::Result<Entity<Self>> {
     let (updates, received) = unbounded();
     let (searches, searches_rx) = mpsc::channel();
+    let _ = std::fs::remove_dir_all(engine::scratch()?);
     let library = Self::load(&engine::datadir()?, searches, updates.clone())?;
     std::thread::spawn(move || search_thread(searches_rx, updates));
     Ok(cx.new(|cx| {
@@ -172,16 +257,23 @@ impl Library {
       let _ = std::fs::rename(&settings_file, settings_file.with_extension("damaged"));
       Settings::default()
     });
+    settings.results = settings.results.clamp(1, MOST_RESULTS);
     settings.row_height = settings.row_height.clamp(*ROW_HEIGHTS.start(), *ROW_HEIGHTS.end());
+    let folders: Vec<String> = store::load(&folders_file)?;
+    let turns_file = datadir.join("turns.json");
     Ok(Library {
-      folders: store::load(&folders_file)?,
+      sources: folders.iter().map(|path| source(path)).collect(),
+      folders,
+      turns: store::load(&turns_file)?,
+      turns_file,
       queue: VecDeque::new(),
       indexing: None,
       index_status: String::new(),
       engine_status: Some("Getting ready… (the first time, this downloads about 1 GB)".into()),
-      query: String::new(),
+      query: Query::default(),
+      search_number: 0,
       results: Vec::new(),
-      results_query: String::new(),
+      results_query: Query::default(),
       collections: store::load(&collections_file)?,
       collections_file,
       folders_file,
@@ -250,14 +342,55 @@ impl Library {
     self.search(self.query.clone(), cx);
   }
 
+  /// Changes how searches work, and searches again.
+  pub fn change_search(&mut self, cx: &mut Context<Self>, change: impl FnOnce(&mut Settings)) {
+    let filtered = self.settings.hide_black || self.settings.hide_duplicates;
+    change(&mut self.settings);
+    self.save_settings();
+    if !filtered && (self.settings.hide_black || self.settings.hide_duplicates) {
+      // The indexer hasn't been working out what the filters need.
+      self.reindex();
+    }
+    self.search(self.query.clone(), cx);
+  }
+
+  fn turns(&self, photo: &str) -> u8 {
+    self.turns.get(photo).copied().unwrap_or(0)
+  }
+
+  /// Shows the photo turned further, by quarter turns clockwise. Returns the images that are no longer drawn.
+  pub fn turn(&mut self, photo: &str, turns: u8, cx: &mut Context<Self>) -> Vec<Arc<RenderImage>> {
+    match (self.turns(photo) + turns) % 4 {
+      0 => self.turns.remove(photo),
+      turns => self.turns.insert(photo.to_string(), turns),
+    };
+    if let Err(error) = store::save(&self.turns, &self.turns_file) {
+      self.index_status = format!("Couldn't save the rotation: {error:#}");
+    }
+    cx.notify();
+    let sizes = [&mut self.thumbs, &mut self.large, &mut self.full];
+    sizes
+      .into_iter()
+      .filter_map(|images| images.turn(photo, turns))
+      .collect()
+  }
+
+  /// The photo at the size the window draws it, once it has been read.
+  pub fn full_image(&mut self, photo: &str, cx: &mut Context<Self>) -> Option<Arc<RenderImage>> {
+    self.full.get(photo, self.turns(photo), |library| &mut library.full, cx)
+  }
+
   /// The photo at the size the grid draws it, once it has been read.
   pub fn tile_image(&mut self, photo: &str, cx: &mut Context<Self>) -> Option<Arc<RenderImage>> {
+    let turns = self.turns(photo);
     if self.settings.row_height <= THUMB_HEIGHT {
-      return self.thumbs.get(photo, |library| &mut library.thumbs, cx);
+      return self
+        .thumbs
+        .get(photo, self.turns(photo), |library| &mut library.thumbs, cx);
     }
     self
       .large
-      .get(photo, |library| &mut library.large, cx)
+      .get(photo, turns, |library| &mut library.large, cx)
       .or_else(|| self.thumbs.peek(photo))
   }
 
@@ -269,7 +402,12 @@ impl Library {
 
   /// Width over height.
   pub fn aspect(&self, photo: &str) -> f32 {
-    self.aspects.get(photo).copied().unwrap_or(USUAL_ASPECT)
+    let aspect = self.aspects.get(photo).copied().unwrap_or(USUAL_ASPECT);
+    if self.turns(photo) % 2 == 1 {
+      1.0 / aspect
+    } else {
+      aspect
+    }
   }
 
   /// Reads the shapes that aren't known yet, in the background.
@@ -281,7 +419,9 @@ impl Library {
     }
     self.measuring.extend(new.iter().cloned());
     let updates = self.updates.clone();
-    std::thread::spawn(move || updates.unbounded_send(Update::Aspects(thumbs::aspects(&new))));
+    std::thread::spawn(move || {
+      let _ = updates.unbounded_send(Update::Aspects(thumbs::aspects(&new)));
+    });
   }
 
   /// Copies the gallery's photos to a new folder, in the background.
@@ -327,15 +467,28 @@ impl Library {
       Update::Failed(error) => self.engine_status = Some(error),
       Update::Aspects(aspects) => self.aspects.extend(aspects),
       Update::Exporting(status) => self.export_status = status,
-      Update::Results(request, results) => {
-        // An older search may finish after the query or the folders have changed.
-        if request == self.request() {
+      Update::Catalog(path, catalog) => match catalog {
+        Ok(catalog) => {
+          if let Some(source) = self.sources.iter_mut().find(|source| source.path() == path) {
+            *source = Source::Catalog(catalog);
+            self.search(self.query.clone(), cx);
+          }
+        }
+        Err(error) => self.index_status = format!("{error:#}"),
+      },
+      Update::Results(number, results) => {
+        // An older search may finish after something has changed.
+        if number == self.search_number {
           match results {
             Ok(results) => {
               self.results = results;
-              self.results_query = request.text;
+              self.results_query = self.query.clone();
             }
-            Err(error) => self.index_status = error,
+            Err(error) => {
+              self.results.clear();
+              self.results_query = self.query.clone();
+              self.index_status = error;
+            }
           }
         }
       }
@@ -344,6 +497,9 @@ impl Library {
           Some(total) => format!("Indexing: {scanned} of {total}"),
           None => format!("Indexing: {scanned}"),
         };
+      }
+      Update::Index(Message::Facts { done, total }) => {
+        self.index_status = format!("Checking for black photos and duplicates: {done} of {total}");
       }
       Update::Index(Message::Warning { message }) => eprintln!("{message}"),
       Update::Index(Message::Done) => self.index_status = "Up to date".into(),
@@ -362,27 +518,29 @@ impl Library {
   }
 
   fn request(&self) -> Request {
-    let (checked, skipped): (Vec<String>, Vec<String>) =
-      self.folders.iter().cloned().partition(|folder| self.is_checked(folder));
-    // One search is faster than one for each folder.
-    let folders = if skipped.is_empty() && !checked.is_empty() {
-      vec!["/".into()]
-    } else {
-      checked
-    };
+    let (checked, unchecked) = self
+      .sources
+      .iter()
+      .cloned()
+      .partition(|source| self.is_checked(source.path()));
     Request {
-      text: self.query.clone(),
-      folders,
-      skipped,
+      number: self.search_number,
+      query: self.query.clone(),
+      checked,
+      unchecked,
+      limit: self.settings.results,
+      hide_black: self.settings.hide_black,
+      hide_duplicates: self.settings.hide_duplicates,
     }
   }
 
-  pub fn search(&mut self, query: String, cx: &mut Context<Self>) {
+  pub fn search(&mut self, query: Query, cx: &mut Context<Self>) {
     self.query = query;
+    self.search_number += 1;
     let request = self.request();
-    if request.text.trim().is_empty() || request.folders.is_empty() {
+    if request.query.is_empty() || request.checked.is_empty() {
       self.results.clear();
-      self.results_query = request.text;
+      self.results_query = request.query;
     } else {
       let _ = self.searches.send(request);
     }
@@ -394,17 +552,33 @@ impl Library {
       let folder = folder.to_string_lossy().into_owned();
       if !self.folders.contains(&folder) {
         self.folders.push(folder.clone());
+        self.sources.push(source(&folder));
         self.queue.push_back(folder);
       }
     }
     if let Err(error) = store::save(&self.folders, &self.folders_file) {
       self.index_status = format!("Couldn't save the folders: {error:#}");
     }
+    self.read_catalogs();
     self.index_next();
     cx.notify();
   }
 
+  /// Reads which photos the catalogs hold now, in the background.
+  fn read_catalogs(&self) {
+    for path in self.folders.iter().filter(|path| is_catalog(path)).cloned() {
+      let updates = self.updates.clone();
+      std::thread::spawn(move || {
+        let catalog = engine::scratch()
+          .and_then(|scratch| Catalog::load(&path, &scratch))
+          .map(Arc::new);
+        let _ = updates.unbounded_send(Update::Catalog(path, catalog));
+      });
+    }
+  }
+
   pub fn reindex(&mut self) {
+    self.read_catalogs();
     self.queue = self.folders.iter().cloned().collect();
     self.index_next();
   }
@@ -430,6 +604,7 @@ impl Library {
       .args(["-c", "utility"])
       .arg(std::env::current_exe()?)
       .args(["index", folder])
+      .args((self.settings.hide_black || self.settings.hide_duplicates).then_some("--facts"))
       // It stops once this closes, which happens when the app quits, however it quits.
       .stdin(Stdio::piped())
       .stdout(Stdio::piped())
@@ -457,18 +632,28 @@ mod tests {
   use super::*;
 
   #[test]
-  fn searches_everywhere_or_only_in_the_checked_folders() {
+  fn searches_only_in_what_is_checked() {
     let directory = tempfile::tempdir().unwrap();
     std::fs::write(directory.path().join("folders.json"), r#"["/a", "/b"]"#).unwrap();
-    let load = || Library::load(directory.path(), mpsc::channel().0, unbounded().0).unwrap();
-    let mut library = load();
-    assert_eq!(library.request().folders, ["/"]);
-    library.settings.unchecked.push("/a".into());
-    library.save_settings();
-    let mut library = load();
-    assert_eq!(library.request().folders, ["/b"]);
-    library.settings.unchecked.push("/b".into());
-    assert!(library.request().folders.is_empty());
+    // As saved before there were filters.
+    std::fs::write(
+      directory.path().join("settings.json"),
+      r#"{"row_height": 200.0, "unchecked": ["/a"]}"#,
+    )
+    .unwrap();
+    let library = Library::load(directory.path(), mpsc::channel().0, unbounded().0).unwrap();
+    let paths = |sources: &[Source]| {
+      sources
+        .iter()
+        .map(|source| source.path().to_string())
+        .collect::<Vec<_>>()
+    };
+    let request = library.request();
+    assert_eq!(
+      (paths(&request.checked), paths(&request.unchecked)),
+      (vec!["/b".into()], vec!["/a".into()])
+    );
+    assert_eq!((request.limit, library.settings.row_height), (500, 200.0));
   }
 
   #[test]

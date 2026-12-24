@@ -30,6 +30,8 @@ pub struct Images {
 struct Entry {
   /// Nothing while it's being read, or if it can't be.
   image: Option<Arc<RenderImage>>,
+  /// Quarter turns clockwise it's shown at.
+  turns: u8,
   used: u64,
 }
 
@@ -49,6 +51,7 @@ impl Images {
   pub fn get<T: 'static>(
     &mut self,
     path: &str,
+    turns: u8,
     images: fn(&mut T) -> &mut Images,
     cx: &mut Context<T>,
   ) -> Option<Arc<RenderImage>> {
@@ -61,6 +64,7 @@ impl Images {
       path.to_string(),
       Entry {
         image: None,
+        turns,
         used: self.uses,
       },
     );
@@ -68,13 +72,14 @@ impl Images {
     let file = path.clone();
     let reading = cx
       .background_executor()
-      .spawn(async move { load(Path::new(&file), pixels) });
+      .spawn(async move { Some(turned(load(Path::new(&file), pixels)?, turns)) });
     cx.spawn(async move |owner, cx| {
       let image = reading.await;
       let _ = owner.update(cx, |owner, cx| {
         let cache = images(owner);
         if let Some(entry) = cache.entries.get_mut(&path) {
-          entry.image = image;
+          // It may have been turned further in the meantime.
+          entry.image = image.map(|image| turned(image, (entry.turns + 4 - turns) % 4));
         }
         // The window keeps its own copy of what it has drawn until told otherwise.
         for image in cache.evict() {
@@ -85,6 +90,15 @@ impl Images {
     })
     .detach();
     None
+  }
+
+  /// Turns the photo, if it's here, and returns the image that is no longer drawn.
+  pub fn turn(&mut self, path: &str, turns: u8) -> Option<Arc<RenderImage>> {
+    let entry = self.entries.get_mut(path)?;
+    entry.turns = (entry.turns + turns) % 4;
+    let old = entry.image.take()?;
+    entry.image = Some(turned(old.clone(), turns));
+    Some(old)
   }
 
   /// Called as the window begins drawing: what it uses from here on isn't forgotten before the next time, however many
@@ -117,6 +131,23 @@ impl Images {
   }
 }
 
+/// The image after this many quarter turns clockwise.
+fn turned(image: Arc<RenderImage>, turns: u8) -> Arc<RenderImage> {
+  let size = image.size(0);
+  let (width, height) = (size.width.0 as u32, size.height.0 as u32);
+  let pixels = || image::RgbaImage::from_raw(width, height, image.as_bytes(0)?.to_vec());
+  let turned = match turns % 4 {
+    1 => pixels().map(|pixels| image::imageops::rotate90(&pixels)),
+    2 => pixels().map(|pixels| image::imageops::rotate180(&pixels)),
+    3 => pixels().map(|pixels| image::imageops::rotate270(&pixels)),
+    _ => None,
+  };
+  match turned {
+    Some(pixels) => Arc::new(RenderImage::new(vec![image::Frame::new(pixels)])),
+    None => image,
+  }
+}
+
 /// The RAW formats rclip indexes.
 const RAW: &[&str] = &[
   "3fr", "arw", "cr2", "cr3", "dng", "erf", "iiq", "mos", "mrw", "nef", "nrw", "orf", "pef", "raf", "rw2", "srw",
@@ -129,6 +160,11 @@ const PREVIEW_ENOUGH: usize = 1000;
 /// A RAW file is shown as the preview its camera saved in it, which has the look the photo was taken with (such as
 /// black and white). macOS's own rendering ignores that look, and takes over ten times as long.
 pub fn load(path: &Path, max: usize) -> Option<Arc<RenderImage>> {
+  Some(Arc::new(RenderImage::new(vec![image::Frame::new(pixels(path, max)?)])))
+}
+
+/// The same, as pixels: blue, green, red, alpha in memory, as GPUI draws them.
+pub fn pixels(path: &Path, max: usize) -> Option<image::RgbaImage> {
   let url = CFURL::from_file_path(path)?;
   // SAFETY: no options.
   let source = unsafe { CGImageSource::with_url(&url, None) }?;
@@ -144,7 +180,7 @@ pub fn load(path: &Path, max: usize) -> Option<Arc<RenderImage>> {
     return None;
   }
   let mut pixels = vec![0u8; w * h * 4];
-  // Alpha first in a little-endian word: blue, green, red, alpha in memory, as GPUI draws it.
+  // Alpha first in a little-endian word.
   let info = CGImageAlphaInfo::PremultipliedFirst.0 | CGImageByteOrderInfo::Order32Little.0;
   // SAFETY: the buffer holds w × h × 4 bytes and outlives the context, and the color space name is a documented one.
   let context = unsafe {
@@ -154,12 +190,11 @@ pub fn load(path: &Path, max: usize) -> Option<Arc<RenderImage>> {
   let bounds = CGRect::new(CGPoint::new(0.0, 0.0), CGSize::new(w as f64, h as f64));
   CGContext::draw_image(Some(&context), bounds, Some(&image));
   drop(context);
-  let buffer = image::RgbaImage::from_raw(w as u32, h as u32, pixels)?;
-  Some(Arc::new(RenderImage::new(vec![image::Frame::new(buffer)])))
+  image::RgbaImage::from_raw(w as u32, h as u32, pixels)
 }
 
-/// Width over height, upright, from the file's header.
-pub fn aspect(path: &Path) -> Option<f32> {
+/// Width and height, upright, from the file's header.
+pub fn size(path: &Path) -> Option<(u32, u32)> {
   let url = CFURL::from_file_path(path)?;
   // SAFETY: no options, and index 0 is the first image.
   let properties = unsafe { CGImageSource::with_url(&url, None)?.properties_at_index(0, None) }?;
@@ -178,11 +213,12 @@ pub fn aspect(path: &Path) -> Option<f32> {
     return None;
   }
   // From 5 up, the photo is stored on its side.
-  Some(if orientation >= 5.0 {
-    height / width
+  let (width, height) = if orientation >= 5.0 {
+    (height, width)
   } else {
-    width / height
-  } as f32)
+    (width, height)
+  };
+  Some((width as u32, height as u32))
 }
 
 /// The shape of each photo that can be read, on several threads: most of the time goes to waiting for the disk.
@@ -190,7 +226,10 @@ pub fn aspects(photos: &[String]) -> Vec<(String, f32)> {
   let measure = |photos: &[String]| -> Vec<(String, f32)> {
     photos
       .iter()
-      .filter_map(|photo| Some((photo.clone(), aspect(Path::new(photo))?)))
+      .filter_map(|photo| {
+        let (width, height) = size(Path::new(photo))?;
+        Some((photo.clone(), width as f32 / height as f32))
+      })
       .collect()
   };
   std::thread::scope(|scope| {
@@ -244,5 +283,18 @@ mod tests {
       let mean = pixels.as_chunks::<4>().0.iter().map(spread).sum::<u64>() as f64 / (pixels.len() / 4) as f64;
       println!("{max}: {:?}, mean color spread {mean:.2}", image.size(0));
     }
+  }
+
+  #[test]
+  fn turns_clockwise() {
+    let pixels = image::RgbaImage::from_fn(3, 2, |x, y| image::Rgba([x as u8, y as u8, 0, 255]));
+    let image = Arc::new(RenderImage::new(vec![image::Frame::new(pixels)]));
+    let first = |image: &RenderImage| image.as_bytes(0).unwrap()[..2].to_vec();
+    let once = turned(image.clone(), 1);
+    assert_eq!((once.size(0).width.0, once.size(0).height.0), (2, 3));
+    // What was at the bottom left is now at the top left.
+    assert_eq!(first(&once), [0, 1]);
+    assert_eq!(first(&turned(image.clone(), 3)), [2, 0]);
+    assert_eq!(turned(once, 3).as_bytes(0), image.as_bytes(0));
   }
 }

@@ -12,8 +12,12 @@ use gpui_kit::component::{ActiveTheme, Sizable};
 use gpui_kit::prelude::FluentBuilder;
 use gpui_kit::*;
 
+use crate::catalog::is_catalog;
+use crate::collections::Gallery;
+use crate::engine::Query;
+use crate::folders::Place;
 use crate::layout::Layout;
-use crate::library::{Library, ROW_HEIGHTS};
+use crate::library::{Library, ROW_HEIGHTS, Settings};
 use crate::{folders, native};
 
 const SIDEBAR: f32 = 230.0;
@@ -41,6 +45,12 @@ actions!(
     SelectDown,
     ToggleViewer,
     CloseViewer,
+    TurnLeft,
+    TurnRight,
+    AddFolder,
+    AddCatalog,
+    ToggleHideBlack,
+    ToggleHideDuplicates,
     ToggleSelect,
     RemoveFromGallery,
     CopyPath,
@@ -53,6 +63,14 @@ actions!(
 #[action(namespace = photos, no_json)]
 struct AddSelectsTo(usize);
 
+/// Sets how many photos searches find.
+#[derive(Clone, PartialEq, Debug, Action)]
+#[action(namespace = photos, no_json)]
+struct SetResults(usize);
+
+/// The numbers offered for that. Any other can be set in settings.json.
+const RESULTS: [usize; 8] = [50, 100, 250, 500, 1000, 2500, 5000, 10_000];
+
 /// The keys for photos, which the grid and the viewer share.
 pub fn key_bindings() -> Vec<KeyBinding> {
   let photos = Some("Photos");
@@ -64,6 +82,8 @@ pub fn key_bindings() -> Vec<KeyBinding> {
     KeyBinding::new("down", SelectDown, photos),
     KeyBinding::new("space", ToggleViewer, photos),
     KeyBinding::new("escape", CloseViewer, photos),
+    KeyBinding::new("cmd-[", TurnLeft, photos),
+    KeyBinding::new("cmd-]", TurnRight, photos),
     // As Lightroom's Quick Collection.
     KeyBinding::new("b", ToggleSelect, photos),
     KeyBinding::new("cmd-c", CopyPath, photos),
@@ -89,13 +109,13 @@ pub struct SearchWindow {
   viewing: bool,
   view: View,
   /// The search view shows only results in this folder, if there is one. See `shown_folder`.
-  folder: Option<String>,
-  collapsed: HashSet<String>,
+  folder: Option<Place>,
+  collapsed: HashSet<Place>,
   /// The grid and the viewer share it, so moving in one moves the other.
   selected: usize,
   /// The photos in `layout`, and the search they were found by.
   shown: Vec<String>,
-  shown_query: String,
+  shown_query: Query,
   layout: Layout,
   /// The width and row height that `layout` is for.
   laid_out: (f32, f32),
@@ -115,16 +135,19 @@ impl SearchWindow {
     let input = cx.new(|cx| {
       InputState::new(window, cx)
         .placeholder("Describe a photo")
-        .default_value(query)
+        .default_value(query.text)
     });
     cx.subscribe_in(
       &input,
       window,
       |this, input, event: &InputEvent, window, cx| match event {
         InputEvent::Change => {
-          let query = input.read(cx).value().to_string();
+          let text = input.read(cx).value().to_string();
           this.show(View::Search, cx);
-          this.library.update(cx, |library, cx| library.search(query, cx));
+          this.library.update(cx, |library, cx| {
+            let like = library.query.like.clone();
+            library.search(Query { text, like }, cx);
+          });
         }
         InputEvent::PressEnter { .. } => window.focus(&this.grid, cx),
         _ => {}
@@ -160,7 +183,7 @@ impl SearchWindow {
       folder: None,
       collapsed: HashSet::new(),
       shown: Vec::new(),
-      shown_query: String::new(),
+      shown_query: Query::default(),
       layout: Layout::default(),
       laid_out: (0.0, 0.0),
       top: 0,
@@ -173,9 +196,9 @@ impl SearchWindow {
 
   /// The folder chosen or, while that has no results, the nearest around it in the tree. The choice is kept, for when
   /// a later search finds something there.
-  fn shown_folder(&self, cx: &App) -> Option<String> {
+  fn shown_folder(&self, cx: &App) -> Option<Place> {
     let library = self.library.read(cx);
-    folders::nearest_shown(self.folder.as_ref()?, &library.folders, &library.results)
+    folders::nearest_shown(self.folder.as_ref()?, &library.sources, &library.results)
   }
 
   fn photos<'a>(&self, cx: &'a App) -> Vec<&'a String> {
@@ -184,7 +207,7 @@ impl SearchWindow {
       (View::Search, Some(folder)) => library
         .results
         .iter()
-        .filter(|photo| folders::contains(folder, photo))
+        .filter(|photo| folder.contains(&library.sources, photo))
         .collect(),
       (View::Search, None) => library.results.iter().collect(),
       (View::Selects, _) => library.collections.selects.iter().collect(),
@@ -207,7 +230,7 @@ impl SearchWindow {
   }
 
   /// Shows the results in one folder, or in all of them.
-  fn show_folder(&mut self, folder: Option<String>, window: &mut Window, cx: &mut Context<Self>) {
+  fn show_folder(&mut self, folder: Option<Place>, window: &mut Window, cx: &mut Context<Self>) {
     self.folder = folder;
     self.show(View::Search, cx);
     window.focus(&self.grid, cx);
@@ -401,20 +424,82 @@ impl SearchWindow {
     .detach();
   }
 
-  fn add_folder(&mut self, cx: &mut Context<Self>) {
+  /// Asks for folders, or for Lightroom catalogs, which are files.
+  fn add(&mut self, catalogs: bool, cx: &mut Context<Self>) {
     let chosen = cx.prompt_for_paths(PathPromptOptions {
-      files: false,
-      directories: true,
+      files: catalogs,
+      directories: !catalogs,
       multiple: true,
       prompt: Some("Add".into()),
     });
     let library = self.library.clone();
     cx.spawn(async move |_, cx| {
-      if let Ok(Ok(Some(folders))) = chosen.await {
-        library.update(cx, |library, cx| library.add_folders(folders, cx));
+      if let Ok(Ok(Some(paths))) = chosen.await {
+        library.update(cx, |library, cx| {
+          if catalogs && !paths.iter().all(|path| is_catalog(&path.to_string_lossy())) {
+            library.index_status = "That isn't a Lightroom Classic catalog, whose name ends in .lrcat".into();
+            cx.notify();
+          } else {
+            library.add_folders(paths, cx);
+          }
+        });
       }
     })
     .detach();
+  }
+
+  /// Shows a menu whose choice goes to whatever has the focus.
+  fn show_header_menu(&self, menu: NativeMenu, event: &ClickEvent, window: &mut Window, cx: &mut Context<Self>) {
+    if window.focused(cx).is_none() {
+      window.focus(&self.grid, cx);
+    }
+    menu.show(event.position(), window, cx);
+  }
+
+  fn results_menu(&self, cx: &App) -> NativeMenu {
+    let settings = self.library.read(cx).settings();
+    let mut menu = NativeMenu::new();
+    for count in RESULTS {
+      menu = menu.menu_with_check(
+        format!("Best {count} photos"),
+        settings.results == count,
+        Box::new(SetResults(count)),
+      );
+    }
+    menu
+      .separator()
+      .menu_with_check("Hide black photos", settings.hide_black, Box::new(ToggleHideBlack))
+      .menu_with_check(
+        "Hide duplicates",
+        settings.hide_duplicates,
+        Box::new(ToggleHideDuplicates),
+      )
+  }
+
+  fn change_search(&mut self, cx: &mut Context<Self>, change: impl FnOnce(&mut Settings)) {
+    self.library.update(cx, |library, cx| library.change_search(cx, change));
+  }
+
+  /// Searches for photos like a gallery's, or no longer does.
+  fn search_like(&mut self, like: Option<Gallery>, window: &mut Window, cx: &mut Context<Self>) {
+    // A gallery starts a new search. Without one, what was typed stays.
+    if like.is_some() {
+      self.input.update(cx, |input, cx| input.set_value("", window, cx));
+      self.folder = None;
+    }
+    let text = self.input.read(cx).value().to_string();
+    self.show(View::Search, cx);
+    self
+      .library
+      .update(cx, |library, cx| library.search(Query { text, like }, cx));
+  }
+
+  /// Turns the selected photo by quarter turns clockwise.
+  fn turn(&mut self, turns: u8, window: &mut Window, cx: &mut Context<Self>) {
+    let Some(photo) = self.selected_photo(cx) else { return };
+    for image in self.library.update(cx, |library, cx| library.turn(&photo, turns, cx)) {
+      let _ = window.drop_image(image);
+    }
   }
 
   fn show_menu(&mut self, position: Point<Pixels>, window: &mut Window, cx: &mut Context<Self>) {
@@ -464,6 +549,8 @@ impl SearchWindow {
           this.close_viewer(window, cx);
         }
       }))
+      .on_action(cx.listener(|this, _: &TurnLeft, window, cx| this.turn(3, window, cx)))
+      .on_action(cx.listener(|this, _: &TurnRight, window, cx| this.turn(1, window, cx)))
       .on_action(cx.listener(|this, _: &ToggleSelect, window, cx| {
         if let Some(photo) = this.selected_photo(cx) {
           this.toggle_select(&photo, window, cx);
@@ -538,9 +625,9 @@ impl SearchWindow {
   }
 
   fn folder_row(&self, index: usize, row: folders::Row, cx: &mut Context<Self>) -> impl IntoElement + use<> {
-    let current = self.view == View::Search && self.shown_folder(cx).as_ref() == Some(&row.path);
-    let checked = self.library.read(cx).is_checked(&row.path);
-    let arrow = match (row.has_children, self.collapsed.contains(&row.path)) {
+    let current = self.view == View::Search && self.shown_folder(cx).as_ref() == Some(&row.place);
+    let checked = self.library.read(cx).is_checked(&row.place.source);
+    let arrow = match (row.has_children, self.collapsed.contains(&row.place)) {
       (false, _) => "",
       (true, true) => "▸",
       (true, false) => "▾",
@@ -553,19 +640,19 @@ impl SearchWindow {
       .text_color(cx.theme().muted_foreground)
       .child(arrow)
       .when(row.has_children, |arrow| {
-        let path = row.path.clone();
+        let place = row.place.clone();
         // Its click isn't also a click on the folder.
         arrow
           .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
           .on_click(cx.listener(move |this, _, _, cx| {
-            if !this.collapsed.remove(&path) {
-              this.collapsed.insert(path.clone());
+            if !this.collapsed.remove(&place) {
+              this.collapsed.insert(place.clone());
             }
             cx.notify();
           }))
       });
     let checkbox = (row.depth == 0 && self.view == View::Search).then(|| {
-      let path = row.path.clone();
+      let path = row.place.source.clone();
       div()
         .id(("search-in", index))
         .flex_none()
@@ -583,7 +670,7 @@ impl SearchWindow {
             })),
         )
     });
-    let path = row.path;
+    let place = row.place;
     div()
       .flex()
       .items_center()
@@ -596,13 +683,18 @@ impl SearchWindow {
           .flex_1()
           .min_w_0()
           .when(row.count == 0, |row| row.text_color(cx.theme().muted_foreground))
-          .on_click(cx.listener(move |this, _, window, cx| this.show_folder(Some(path.clone()), window, cx))),
+          .on_click(cx.listener(move |this, _, window, cx| this.show_folder(Some(place.clone()), window, cx))),
       )
   }
 
   fn sidebar(&self, cx: &mut Context<Self>) -> impl IntoElement + use<> {
     let library = self.library.read(cx);
-    let tree = folders::tree(&library.folders, &library.results, &self.collapsed);
+    let tree = folders::tree(
+      &library.sources,
+      &library.settings().unchecked,
+      &library.results,
+      &self.collapsed,
+    );
     let galleries = library.collections.galleries.len();
     let folders: Vec<_> = tree
       .into_iter()
@@ -695,7 +787,7 @@ impl SearchWindow {
       .child(control)
   }
 
-  fn button(id: &'static str, label: &'static str, cx: &App) -> Stateful<Div> {
+  fn button(id: &'static str, label: impl Into<SharedString>, cx: &App) -> Stateful<Div> {
     div()
       .id(id)
       .flex_none()
@@ -705,7 +797,55 @@ impl SearchWindow {
       .bg(cx.theme().secondary)
       .hover(|button| button.bg(cx.theme().secondary_hover))
       .text_sm()
-      .child(label)
+      .child(label.into())
+  }
+
+  fn results_label(&self, cx: &App) -> String {
+    let settings = self.library.read(cx).settings();
+    let filtered = if settings.hide_black || settings.hide_duplicates {
+      ", filtered"
+    } else {
+      ""
+    };
+    format!("Best {}{filtered}", settings.results)
+  }
+
+  /// The search field. A search for photos like a gallery's shows as a badge in it, and words beside it narrow that.
+  fn search_field(&self, cx: &mut Context<Self>) -> Div {
+    let Some(like) = self.library.read(cx).query.like.clone() else {
+      return div().child(Input::new(&self.input));
+    };
+    let badge = div()
+      .flex_none()
+      .flex()
+      .items_center()
+      .gap_1()
+      .max_w(px(260.0))
+      .pl_2()
+      .rounded_md()
+      .bg(rgb(BLUE))
+      .text_color(rgb(0xffffff))
+      .text_sm()
+      .child(div().min_w_0().truncate().child(format!("Like {}", like.name)))
+      .child(
+        div()
+          .id("no-like")
+          .flex_none()
+          .px_2()
+          .child("×")
+          .on_click(cx.listener(|this, _, window, cx| {
+            this.search_like(None, window, cx);
+            this.input.update(cx, |input, cx| input.focus(window, cx));
+          })),
+      );
+    div()
+      // Deleting back past the start of the words deletes the badge.
+      .capture_key_down(cx.listener(|this, event: &KeyDownEvent, window, cx| {
+        if event.keystroke.key == "backspace" && this.input.read(cx).value().is_empty() {
+          this.search_like(None, window, cx);
+        }
+      }))
+      .child(Input::new(&self.input).prefix(badge))
   }
 
   /// What's above the photos: the search field, or the name of what's shown and what can be done with it.
@@ -721,10 +861,20 @@ impl SearchWindow {
     let title = |name: String| div().flex_1().min_w_0().truncate().child(name);
     let header = match (self.view, &self.naming) {
       (View::Search, _) => header
-        .child(Self::control(Input::new(&self.input)).flex_1())
+        .child(Self::control(self.search_field(cx)).flex_1().min_w_0())
         .child(Self::control(
-          Self::button("add", "Add folder…", cx).on_click(cx.listener(|this, _, _, cx| this.add_folder(cx))),
-        )),
+          Self::button("results", self.results_label(cx), cx).on_click(cx.listener(
+            |this, event: &ClickEvent, window, cx| this.show_header_menu(this.results_menu(cx), event, window, cx),
+          )),
+        ))
+        .child(Self::control(Self::button("add", "Add…", cx).on_click(cx.listener(
+          |this, event: &ClickEvent, window, cx| {
+            let menu = NativeMenu::new()
+              .menu("Folder…", Box::new(AddFolder))
+              .menu("Lightroom Catalog…", Box::new(AddCatalog));
+            this.show_header_menu(menu, event, window, cx);
+          },
+        )))),
       (View::Selects, Some(input)) => header
         .capture_key_down(cx.listener(|this, event: &KeyDownEvent, window, cx| {
           if event.keystroke.key == "escape" {
@@ -765,10 +915,18 @@ impl SearchWindow {
         header
           .child(title(gallery.map(|gallery| gallery.name.clone()).unwrap_or_default()))
           .when(gallery.is_some_and(|gallery| !gallery.photos.is_empty()), |header| {
-            header.child(Self::control(
-              Self::button("export", "Export…", cx)
-                .on_click(cx.listener(move |this, _, _, cx| this.export_gallery(index, cx))),
-            ))
+            header
+              .child(Self::control(Self::button("like", "More like this", cx).on_click(
+                cx.listener(move |this, _, window, cx| {
+                  let gallery = this.library.read(cx).collections.galleries.get(index).cloned();
+                  this.search_like(gallery, window, cx);
+                  window.focus(&this.grid, cx);
+                }),
+              )))
+              .child(Self::control(
+                Self::button("export", "Export…", cx)
+                  .on_click(cx.listener(move |this, _, _, cx| this.export_gallery(index, cx))),
+              ))
           })
       }
     };
@@ -779,9 +937,9 @@ impl SearchWindow {
   fn empty_text(&self, cx: &App) -> &'static str {
     let library = self.library.read(cx);
     match self.view {
-      View::Search if library.folders.is_empty() => "Add a folder of photos to search it.",
+      View::Search if library.folders.is_empty() => "Add a folder of photos, or a Lightroom catalog, to search it.",
       // Nothing asked for, or not answered yet.
-      View::Search if library.query.trim().is_empty() || library.results_query != library.query => "",
+      View::Search if library.query.is_empty() || library.results_query != library.query => "",
       View::Search => "No results here.",
       View::Selects => "Press B on a photo, click its circle, or drag it to Selects to pick it. Picks collect here.",
       View::Gallery(_) => "Drag photos to the gallery's name to add them.",
@@ -912,9 +1070,9 @@ impl SearchWindow {
       .collect();
     // Until the photo has been read, its thumbnail stands in. Never another photo.
     let image = self.library.update(cx, |library, cx| {
-      let full = library.full.get(&photo, |library| &mut library.full, cx);
+      let full = library.full_image(&photo, cx);
       for photo in near {
-        library.full.get(&photo, |library| &mut library.full, cx);
+        library.full_image(&photo, cx);
       }
       full.or_else(|| library.tile_image(&photo, cx))
     });
@@ -964,10 +1122,37 @@ impl SearchWindow {
               .flex_none()
               .child(if picked { "✓ In Selects" } else { "B adds to Selects" }),
           )
-          .child(div().flex_none().child(place)),
+          .child(
+            div()
+              .flex_none()
+              .flex()
+              .gap_4()
+              .child(
+                turn_button("turn-left", "↺").on_click(cx.listener(|this, _, window, cx| {
+                  cx.stop_propagation();
+                  this.turn(3, window, cx);
+                })),
+              )
+              .child(
+                turn_button("turn-right", "↻").on_click(cx.listener(|this, _, window, cx| {
+                  cx.stop_propagation();
+                  this.turn(1, window, cx);
+                })),
+              )
+              .child(place),
+          ),
       );
     Some(Self::photo_actions(viewer, cx))
   }
+}
+
+fn turn_button(id: &'static str, label: &'static str) -> Stateful<Div> {
+  div()
+    .id(id)
+    .px_1()
+    .text_sm()
+    .hover(|button| button.text_color(rgb(0xffffff)))
+    .child(label)
 }
 
 fn file_name(path: &std::path::Path) -> String {
@@ -1007,10 +1192,15 @@ impl Render for SearchWindow {
       "" => String::new(),
       status => format!("{status}   "),
     };
-    let folders = match library.folders.len() {
-      1 => "1 folder".to_string(),
-      count => format!("{count} folders"),
+    let some = |count: usize, name: &str| match count {
+      1 => format!("1 {name}"),
+      count => format!("{count} {name}s"),
     };
+    let catalogs = library.folders.iter().filter(|path| is_catalog(path)).count();
+    let mut folders = some(library.folders.len() - catalogs, "folder");
+    if catalogs > 0 {
+      folders += &format!(", {}", some(catalogs, "catalog"));
+    }
     let grid = div().id("grid").track_focus(&self.grid).flex_1().min_h_0().child(
       uniform_list(
         "photos",
@@ -1050,6 +1240,17 @@ impl Render for SearchWindow {
         });
         this.show(View::Gallery(index), cx);
       }))
+      .on_action(cx.listener(|this, &SetResults(count): &SetResults, _, cx| {
+        this.change_search(cx, |settings| settings.results = count);
+      }))
+      .on_action(cx.listener(|this, _: &ToggleHideBlack, _, cx| {
+        this.change_search(cx, |settings| settings.hide_black = !settings.hide_black);
+      }))
+      .on_action(cx.listener(|this, _: &ToggleHideDuplicates, _, cx| {
+        this.change_search(cx, |settings| settings.hide_duplicates = !settings.hide_duplicates);
+      }))
+      .on_action(cx.listener(|this, _: &AddFolder, _, cx| this.add(false, cx)))
+      .on_action(cx.listener(|this, _: &AddCatalog, _, cx| this.add(true, cx)))
       .on_action(cx.listener(|this, _: &FocusGrid, window, cx| window.focus(&this.grid, cx)))
       .relative()
       .size_full()
@@ -1126,6 +1327,13 @@ mod tests {
     (window, directory, cx)
   }
 
+  fn place(folder: &str) -> Place {
+    Place {
+      source: "/photos".into(),
+      folder: folder.into(),
+    }
+  }
+
   #[::gpui::test]
   fn moving_in_the_viewer_moves_the_selection(cx: &mut ::gpui::TestAppContext) {
     let (window, _directory, cx) = open(cx);
@@ -1199,7 +1407,7 @@ mod tests {
     cx.simulate_keystrokes("cmd-f");
     cx.simulate_input("b b");
     window.read_with(cx, |window, cx| {
-      assert_eq!(window.library.read(cx).query, "b b");
+      assert_eq!(window.library.read(cx).query.text, "b b");
       assert!(window.library.read(cx).collections.selects.is_empty() && !window.viewing);
     });
   }
@@ -1286,7 +1494,7 @@ mod tests {
           .to_vec();
         cx.notify();
       });
-      this.show_folder(Some("/photos/a".into()), window, cx);
+      this.show_folder(Some(place("/photos/a")), window, cx);
       assert_eq!(this.photos(cx), ["/photos/a/1.jpg", "/photos/a/c/3.jpg"]);
     });
     cx.simulate_keystrokes("right b");
@@ -1298,9 +1506,7 @@ mod tests {
       });
     });
     cx.run_until_parked();
-    window.read_with(cx, |this, cx| {
-      assert_eq!(this.shown_folder(cx).as_deref(), Some("/photos"))
-    });
+    window.read_with(cx, |this, cx| assert_eq!(this.shown_folder(cx), Some(place("/photos"))));
     // Once there are results in it again, it's back.
     window.update(cx, |this, cx| {
       this
@@ -1411,7 +1617,10 @@ mod tests {
       window.update(cx, |this, cx| {
         this.library.update(cx, |library, cx| {
           library.results = photos.iter().map(|photo| photo.to_string()).collect();
-          library.results_query = query.into();
+          library.results_query = Query {
+            text: query.into(),
+            like: None,
+          };
           cx.notify();
         });
       });
@@ -1511,5 +1720,78 @@ mod tests {
       });
     }
     window.read_with(cx, |this, _| assert!(this.viewing && !this.moving_window));
+  }
+
+  #[::gpui::test]
+  fn a_gallery_search_is_a_badge_that_words_narrow(cx: &mut ::gpui::TestAppContext) {
+    let (window, _directory, cx) = open(cx);
+    let gallery = Gallery {
+      name: "Taxis".into(),
+      photos: vec!["/photos/1.jpg".into()],
+    };
+    window.update_in(cx, |this, window, cx| {
+      this.show(View::Selects, cx);
+      this.search_like(Some(gallery.clone()), window, cx);
+      assert_eq!(this.view, View::Search);
+      this.input.update(cx, |input, cx| input.focus(window, cx));
+    });
+    let query = |cx: &mut ::gpui::VisualTestContext| {
+      cx.run_until_parked();
+      window.read_with(cx, |this, cx| this.library.read(cx).query.clone())
+    };
+    assert_eq!(
+      query(cx),
+      Query {
+        text: "".into(),
+        like: Some(gallery.clone())
+      }
+    );
+    cx.simulate_input("at");
+    assert_eq!(
+      query(cx),
+      Query {
+        text: "at".into(),
+        like: Some(gallery.clone())
+      }
+    );
+    // Backspace takes out the words first, and then the badge.
+    cx.simulate_keystrokes("backspace backspace");
+    assert_eq!(
+      query(cx),
+      Query {
+        text: "".into(),
+        like: Some(gallery)
+      }
+    );
+    cx.simulate_keystrokes("backspace");
+    assert_eq!(query(cx), Query::default());
+  }
+
+  #[::gpui::test]
+  fn turning_a_photo_is_remembered_and_changes_its_shape(cx: &mut ::gpui::TestAppContext) {
+    let (window, directory, cx) = open(cx);
+    let turns =
+      || -> std::collections::HashMap<String, u8> { crate::store::load(&directory.path().join("turns.json")).unwrap() };
+    cx.simulate_keystrokes("right space cmd-[");
+    assert_eq!(turns(), [("/photos/2.jpg".to_string(), 3)].into());
+    window.read_with(cx, |this, cx| {
+      assert_eq!(this.library.read(cx).aspect("/photos/2.jpg"), 1.0 / 1.5);
+      assert_eq!(this.library.read(cx).aspect("/photos/1.jpg"), 1.5);
+    });
+    cx.simulate_keystrokes("cmd-]");
+    assert!(turns().is_empty());
+  }
+
+  #[::gpui::test]
+  fn the_menu_sets_how_searches_work(cx: &mut ::gpui::TestAppContext) {
+    let (window, directory, cx) = open(cx);
+    cx.dispatch_action(SetResults(250));
+    cx.dispatch_action(ToggleHideDuplicates);
+    let saved: Settings = crate::store::load(&directory.path().join("settings.json")).unwrap();
+    assert_eq!(
+      (saved.results, saved.hide_black, saved.hide_duplicates),
+      (250, false, true)
+    );
+    window.read_with(cx, |this, cx| assert_eq!(this.results_label(cx), "Best 250, filtered"));
   }
 }
