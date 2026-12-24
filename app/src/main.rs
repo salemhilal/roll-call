@@ -2,10 +2,13 @@
 
 mod app;
 mod bench;
+mod collections;
 mod engine;
 mod indexer;
+mod library;
 mod native;
 mod thumbs;
+mod window;
 
 use std::process::ExitCode;
 

@@ -5,6 +5,7 @@ images by what they show. You choose folders, the app keeps them indexed in the 
 and you search them by text or by example. Everything runs on the Mac.
 
 Status: phase 1, the spike, works, except that dragging photos out still needs a try by hand.
+Phase 2 has begun: a dark window, Selects and galleries, a viewer, and a right-click menu.
 See [Spike results](#spike-results).
 
 ## Decisions
@@ -51,12 +52,13 @@ images, a progress callback, and cancellation.
 | Feature | Approach | Risk |
 | --- | --- | --- |
 | Results grid, search, settings | GPUI | Low |
-| Thumbnails | ImageIO, adapted from Sequence's `imageio.rs` | Low |
+| Thumbnails | ImageIO, adapted from Sequence's `imageio.rs`. RAW files show the preview their camera saved, which has the look they were shot with and reads over ten times faster | Low |
+| Selects and galleries | Lists of paths in `collections.json`; no photos are copied or moved | Low, but a photo moved on disk shows up blank in its gallery |
 | Folder picker | GPUI | Low |
 | Reveal in Finder, launch at login | `NSWorkspace`, `SMAppService` | Low |
 | Folder watching | FSEvents | Low |
 | Menu bar item | `NSStatusItem` with a native menu | Low: GPUI apps keep running with no windows |
-| Quick Look | `QLPreviewPanel`, with its three controller methods added to GPUI's window class | Low: works |
+| Full-size viewer | GPUI. It replaced Quick Look, which renders RAW files its own way, briefly shows the previous photo, and keeps its own selection | Low: works |
 | Dragging files out | GPUI's `external_drag_payload` | Low: GPUI does it, but not yet tried by hand |
 | Apple Photos | PhotoKit | Medium: permissions and iCloud originals |
 
@@ -106,7 +108,7 @@ Sequence's eight sample photos. Real libraries, with bigger files and RAW, will 
 | Force-quitting the app mid-index | The indexer stops, what it had committed is kept, and the index passes SQLite's integrity check |
 | Menu bar item | Shows. Choosing its commands hasn't been tried |
 | Closing and reopening the window | Works; the app keeps running |
-| Quick Look | Works, sent as an action. Its space bar shortcut hasn't been tried |
+| Quick Look | Worked, but since replaced by the app's own viewer |
 | Dragging photos out | Built, not tried |
 
 What changed because of it:
@@ -126,5 +128,18 @@ cargo run --profile quick
 ```
 
 Its data is in `~/Library/Application Support/io.salem.rclip-mac`, or in `RCLIP_MAC_DATADIR`
-if that's set. Space previews the selected photo, Command-click shows it in Finder, and
-Command-F goes back to the search field. `rclip-mac bench` times searches.
+if that's set. `rclip-mac bench` times searches.
+
+| Key | Does |
+| --- | --- |
+| Command-F | Goes to the search field; Return goes to the photos |
+| Arrows | Move the selection, in the grid and in the viewer |
+| Space, or double-click | Opens and closes the viewer; Escape closes it too |
+| B, or the circle on a photo | Adds the photo to Selects, or takes it out |
+| Command-C | Copies the photo's path |
+| Command-R | Shows the photo in Finder |
+
+Right-clicking a photo offers the last three. Right-clicking a gallery in the sidebar deletes it,
+after asking.
+
+`cargo test --profile quick -p rclip-mac` runs the app's tests, with simulated windows and keys.
