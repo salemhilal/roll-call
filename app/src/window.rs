@@ -26,7 +26,7 @@ use crate::folders::Place;
 use crate::layout::Layout;
 use crate::library::{Library, ROW_HEIGHTS, Settings};
 use crate::style::{self, AMBER, BACK, BLUE, BLUE_BACK, DIM, EDGE, HOVER, INK, LINE, PANEL, TEXT, button, check, key};
-use crate::{folders, native};
+use crate::{folders, native, upkeep};
 
 const SIDEBAR: f32 = 232.0;
 /// The top of the window, where the title bar would be: the close, minimize and zoom buttons are here, and dragging it
@@ -36,6 +36,7 @@ pub const TRAFFIC_LIGHTS: Point<Pixels> = Point {
   x: px(12.0),
   y: px(12.0),
 };
+const NOT_A_CATALOG: &str = "That isn't a Lightroom Classic catalog, whose name ends in .lrcat";
 /// The size control's width.
 const SLIDER: f32 = 84.0;
 
@@ -386,6 +387,66 @@ impl SearchWindow {
   }
 
   /// Asks for folders, or for Lightroom catalogs, which are files.
+  /// Asks where a missing folder or catalog is now.
+  fn locate(&mut self, source: String, window: &mut Window, cx: &mut Context<Self>) {
+    let is_file = is_catalog(&source);
+    let chosen = cx.prompt_for_paths(PathPromptOptions {
+      files: is_file,
+      directories: !is_file,
+      multiple: false,
+      prompt: Some("Choose".into()),
+    });
+    let library = self.library.clone();
+    cx.spawn_in(window, async move |_, cx| {
+      let Ok(Ok(Some(paths))) = chosen.await else { return };
+      let Some(to) = paths.first().map(|path| path.to_string_lossy().into_owned()) else {
+        return;
+      };
+      if is_file && !is_catalog(&to) {
+        library.update(cx, |library, cx| {
+          library.index_status = NOT_A_CATALOG.into();
+          cx.notify();
+        });
+        return;
+      }
+      let (from, there) = (source.clone(), to.clone());
+      let is_same = cx
+        .background_executor()
+        .spawn(async move {
+          if is_file {
+            Ok(true)
+          } else {
+            upkeep::is_same_folder(&from, &there)
+          }
+        })
+        .await;
+      let is_same = match is_same {
+        Ok(is_same) => is_same,
+        Err(error) => {
+          library.update(cx, |library, cx| {
+            library.index_status = format!("Couldn't look in {to}: {error:#}");
+            cx.notify();
+          });
+          return;
+        }
+      };
+      if !is_same {
+        let name = |path: &str| path.rsplit('/').next().unwrap_or_default().to_string();
+        let answer = cx.prompt(
+          PromptLevel::Warning,
+          &format!("Use “{}” for “{}”?", name(&to), name(&source)),
+          Some("None of its photos were found there, so they would be dropped and the folder indexed from scratch."),
+          &["Use It Anyway", "Cancel"],
+        );
+        if answer.await != Ok(0) {
+          return;
+        }
+      }
+      library.update(cx, |library, cx| library.relocate(source, to, cx));
+    })
+    .detach();
+  }
+
   fn add(&mut self, catalogs: bool, cx: &mut Context<Self>) {
     let chosen = cx.prompt_for_paths(PathPromptOptions {
       files: catalogs,
@@ -398,7 +459,7 @@ impl SearchWindow {
       if let Ok(Ok(Some(paths))) = chosen.await {
         library.update(cx, |library, cx| {
           if catalogs && !paths.iter().all(|path| is_catalog(&path.to_string_lossy())) {
-            library.index_status = "That isn't a Lightroom Classic catalog, whose name ends in .lrcat".into();
+            library.index_status = NOT_A_CATALOG.into();
             cx.notify();
           } else {
             library.add_folders(paths, cx);
@@ -624,6 +685,7 @@ impl SearchWindow {
       .filter(|missing| row.depth == 0 && missing.is_notable())
       .cloned();
     let is_missing = library.is_missing(&row.place.source);
+    let can_locate = is_missing && row.depth == 0 && library.can_locate(&row.place.source);
     let arrow = match (row.has_children, self.collapsed.contains(&row.place)) {
       (false, _) => "",
       (true, true) => "▸",
@@ -700,7 +762,18 @@ impl SearchWindow {
       .when(missing.is_some() && !is_missing, |row| {
         row.child(div().pl(px(6.0)).child(missing_drive()))
       })
-      .when_some(missing, |row, missing| row.tooltip(label(missing.explain())))
+      .when_some(missing, |row, missing| {
+        let hint = if can_locate {
+          " Click if it's somewhere else now."
+        } else {
+          ""
+        };
+        row.tooltip(label(missing.explain() + hint))
+      })
+      .when(can_locate, |row| {
+        let source = place.source.clone();
+        row.on_click(cx.listener(move |this, _, window, cx| this.locate(source.clone(), window, cx)))
+      })
       .when(!is_missing, |row| {
         row.on_click(cx.listener(move |this, _, window, cx| this.show_folder(Some(place.clone()), window, cx)))
       })

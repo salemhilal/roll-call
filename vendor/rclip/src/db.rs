@@ -245,6 +245,32 @@ impl Db {
     self.write("UPDATE images SET deleted = 1, indexing = NULL WHERE filepath = ?", [filepath])
   }
 
+  /// The images under a directory that are marked as deleted.
+  pub fn deleted_filepaths(&self, path: &str) -> Result<Vec<String>> {
+    let (start, end) = dirpath_range(path);
+    let mut statement = self
+      .connection
+      .prepare_cached("SELECT filepath FROM images WHERE filepath >= ? AND filepath < ? AND deleted IS NOT NULL")?;
+    let filepaths = statement.query_map([start, end], |row| row.get(0))?.collect::<rusqlite::Result<_>>()?;
+    Ok(filepaths)
+  }
+
+  /// Removes an image and its vector, rather than marking it as deleted.
+  pub fn forget(&self, filepath: &str) -> Result<()> {
+    self.write("DELETE FROM images WHERE filepath = ?", [filepath])
+  }
+
+  /// Changes the paths of the images under `from` to the same ones under `to`, in place of any that are there.
+  pub fn move_images(&self, from: &str, to: &str) -> Result<()> {
+    let ((start, end), (to, _)) = (dirpath_range(from), dirpath_range(to));
+    self.write(
+      "UPDATE OR REPLACE images SET filepath = ?3 || substr(filepath, length(?1) + 1)
+      WHERE filepath >= ?1 AND filepath < ?2",
+      [start, end, to],
+    )?;
+    self.commit()
+  }
+
   pub fn restore_image(&self, filepath: &str) -> Result<()> {
     self.write("UPDATE images SET deleted = NULL, indexing = NULL WHERE filepath = ?", [filepath])
   }

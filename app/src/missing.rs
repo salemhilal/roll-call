@@ -65,6 +65,11 @@ fn is_there(path: &str) -> bool {
   }
 }
 
+/// Whether the file or folder isn't there, such as because its drive isn't.
+pub fn is_missing(path: &str) -> bool {
+  missing_drive(path, Path::new("/Volumes")).is_some() || !is_there(path)
+}
+
 /// What's missing of each source, by its path. This can take long, if a drive is slow to answer.
 pub fn missing(sources: &[Source]) -> HashMap<String, Missing> {
   let find = |source: &Source| find(source, Path::new("/Volumes"));

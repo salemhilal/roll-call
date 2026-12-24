@@ -163,6 +163,13 @@ pub fn run(in_background: bool) {
     if let Err(error) = followed {
       eprintln!("couldn't update the login item: {error:#}");
     }
+    let shown = library.clone();
+    cx.on_window_closed(move |cx, _| {
+      if cx.windows().is_empty() {
+        shown.update(cx, |library, _| library.release_images());
+      }
+    })
+    .detach();
     let menu_bar = MenuBarItem::new(commands);
     if let Err(error) = &menu_bar {
       eprintln!("no menu bar item: {error:#}");

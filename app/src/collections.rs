@@ -22,6 +22,14 @@ impl Collections {
     self.selects.iter().any(|select| select == photo)
   }
 
+  /// Changes the photos' paths after the folder `from` became `to`.
+  pub fn move_photos(&mut self, from: &str, to: &str) {
+    let galleries = self.galleries.iter_mut().map(|gallery| &mut gallery.photos);
+    for photos in galleries.chain([&mut self.selects]) {
+      crate::upkeep::move_all(photos, from, to);
+    }
+  }
+
   /// Adds the photos to Selects or, if they're all there, takes them out.
   pub fn toggle_selects(&mut self, photos: &[String]) {
     let selects: HashSet<&String> = self.selects.iter().collect();

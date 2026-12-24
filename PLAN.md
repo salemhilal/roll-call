@@ -83,6 +83,10 @@ images, a progress callback, and cancellation.
 - Unplugged drives are skipped, and their photos stay in the index but out of the results. The sidebar shows such a
   source with a crossed-out drive in place of its checkbox, and says which drive to plug in. A catalog that only misses
   some of its folders stays usable. When a drive is back, its sources are searched as before and checked for changes.
+- Each check drops photos that are gone from the index and from what the filters know, but only if the drive and the
+  source's own folder are there to tell. Selects, galleries and rotations keep them. Clicking a missing source asks where
+  it is now, and moves everything known about its photos there without reading them again.
+- Image caches hold a fixed number of photos, and are emptied when the window closes.
 - Skip iCloud files that aren't downloaded. rclip has no handling for them, so indexing
   would probably download them.
 

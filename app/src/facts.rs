@@ -1,11 +1,13 @@
 //! What the filters need to know about each photo: its size, whether it's black, and what it looks like in miniature.
 //! Working that out means reading the photo, so it's kept, in a database of the app's own.
 
+use std::collections::HashSet;
 use std::os::macos::fs::MetadataExt;
 use std::path::Path;
 
 use anyhow::Result;
-use rusqlite::{Connection, OptionalExtension, params};
+use rclip::db::dirpath_range;
+use rusqlite::{Connection, OptionalExtension, Transaction, TransactionBehavior, params};
 
 use crate::thumbs;
 
@@ -190,14 +192,93 @@ impl FactsDb {
     let connection = Connection::open(file)?;
     connection.busy_timeout(std::time::Duration::from_secs(10))?;
     connection.pragma_update(None, "journal_mode", "WAL")?;
+    let facts = FactsDb(connection);
+    facts.make_table("photos")?;
+    facts.shrink()?;
+    Ok(facts)
+  }
+
+  fn make_table(&self, name: &str) -> Result<()> {
     // A width of 0 is for a photo that can't be read.
-    connection.execute_batch(
-      "CREATE TABLE IF NOT EXISTS photos (
+    Ok(self.0.execute_batch(&format!(
+      "CREATE TABLE IF NOT EXISTS {name} (
         path TEXT PRIMARY KEY, modified_at INTEGER NOT NULL, size INTEGER NOT NULL,
         width INTEGER NOT NULL, height INTEGER NOT NULL, brightest INTEGER NOT NULL, miniature BLOB NOT NULL
-      ) WITHOUT ROWID",
+      )"
+    ))?)
+  }
+
+  /// Rebuilds the table as it was made at first, WITHOUT ROWID, where each photo took up over 4 KB for its 1 KB.
+  fn shrink(&self) -> Result<()> {
+    let is_old = || -> Result<bool> {
+      let sql: String = self
+        .0
+        .query_row("SELECT sql FROM sqlite_master WHERE name = 'photos'", [], |row| {
+          row.get(0)
+        })?;
+      Ok(sql.contains("WITHOUT ROWID"))
+    };
+    if !is_old()? {
+      return Ok(());
+    }
+    let transaction = Transaction::new_unchecked(&self.0, TransactionBehavior::Immediate)?;
+    // The indexer may have done it in the meantime.
+    if is_old()? {
+      self.make_table("smaller")?;
+      transaction.execute_batch(
+        "INSERT INTO smaller SELECT * FROM photos; DROP TABLE photos; ALTER TABLE smaller RENAME TO photos;",
+      )?;
+    }
+    transaction.commit()?;
+    // If something else is using it, the space is used again for other photos instead.
+    let _ = self.0.execute_batch("VACUUM");
+    Ok(())
+  }
+
+  /// The photos in the folder that something is kept about.
+  pub fn photos(&self, folder: &str) -> Result<Vec<String>> {
+    let (start, end) = dirpath_range(folder);
+    let mut statement = self
+      .0
+      .prepare_cached("SELECT path FROM photos WHERE path >= ? AND path < ?")?;
+    let photos = statement.query_map([start, end], |row| row.get(0))?;
+    Ok(photos.collect::<rusqlite::Result<_>>()?)
+  }
+
+  /// Forgets the folder's photos other than these.
+  pub fn keep_only(&mut self, folder: &str, photos: &HashSet<String>) -> Result<()> {
+    let mut others = self.photos(folder)?;
+    others.retain(|photo| !photos.contains(photo));
+    if others.is_empty() {
+      return Ok(());
+    }
+    let transaction = self.0.transaction()?;
+    for photo in others {
+      transaction
+        .prepare_cached("DELETE FROM photos WHERE path = ?")?
+        .execute([photo])?;
+    }
+    Ok(transaction.commit()?)
+  }
+
+  /// Changes the paths of the photos in `from` to the same ones in `to`.
+  pub fn move_photos(&self, from: &str, to: &str) -> Result<()> {
+    let ((start, end), (to, _)) = (dirpath_range(from), dirpath_range(to));
+    self.0.execute(
+      "UPDATE OR REPLACE photos SET path = ?3 || substr(path, length(?1) + 1) WHERE path >= ?1 AND path < ?2",
+      [start, end, to],
     )?;
-    Ok(FactsDb(connection))
+    Ok(())
+  }
+
+  #[cfg(test)]
+  pub fn put(&self, photo: &str, facts: &Facts) -> Result<()> {
+    let miniature: Vec<u8> = facts.miniature.iter().map(|cell| *cell as u8).collect();
+    self.0.execute(
+      "INSERT INTO photos VALUES (?, 1, 1, ?, ?, ?, ?)",
+      params![photo, facts.width, facts.height, facts.brightest, miniature],
+    )?;
+    Ok(())
   }
 
   /// What's kept about the photo, unless it has changed since. The inner option is empty if it can't be read.
@@ -280,11 +361,11 @@ impl FactsDb {
 }
 
 #[cfg(test)]
-mod tests {
+pub mod tests {
   use super::*;
 
   /// A picture of waves, which `shift` moves along.
-  fn picture(width: u32, height: u32, shift: f32) -> Facts {
+  pub fn picture(width: u32, height: u32, shift: f32) -> Facts {
     let image = image::RgbaImage::from_fn(320, 320 * height / width, |x, y| {
       let (x, y) = (x as f32 / 320.0, y as f32 * width as f32 / 320.0 / height as f32);
       let bright = 128.0 + 90.0 * ((x * 9.0 + shift).sin() * (y * 7.0).cos());
@@ -304,6 +385,34 @@ mod tests {
         |x, y| if y == 0 && x < dots { dot } else { image::Rgba(color) },
       ),
     )
+  }
+
+  #[test]
+  fn rebuilds_the_wasteful_table_without_losing_anything() {
+    let directory = tempfile::tempdir().unwrap();
+    let file = directory.path().join("facts.sqlite3");
+    let old = Connection::open(&file).unwrap();
+    old
+      .execute_batch(
+        "CREATE TABLE photos (
+          path TEXT PRIMARY KEY, modified_at INTEGER NOT NULL, size INTEGER NOT NULL,
+          width INTEGER NOT NULL, height INTEGER NOT NULL, brightest INTEGER NOT NULL, miniature BLOB NOT NULL
+        ) WITHOUT ROWID",
+      )
+      .unwrap();
+    let old = FactsDb(old);
+    let waves = picture(300, 200, 0.0);
+    for photo in 0..500 {
+      old.put(&format!("/a/{photo}.jpg"), &waves).unwrap();
+    }
+    drop(old);
+    let before = std::fs::metadata(&file).unwrap().len();
+    for _ in 0..2 {
+      let db = FactsDb::open(&file).unwrap();
+      assert_eq!(db.photos("/a").unwrap().len(), 500);
+      assert_eq!(db.get("/a/7.jpg", 1, 1).unwrap(), Some(Some(waves.clone())));
+    }
+    assert!(std::fs::metadata(&file).unwrap().len() < before / 2);
   }
 
   #[test]

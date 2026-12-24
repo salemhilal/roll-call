@@ -17,6 +17,9 @@ use serde::{Deserialize, Serialize};
 use crate::catalog::{Catalog, is_catalog};
 use crate::engine::{self, Engine};
 use crate::facts::FactsDb;
+use crate::folders::contains;
+use crate::missing::is_missing;
+use crate::{store, upkeep};
 
 /// What the indexer tells the app.
 #[derive(Debug, Serialize, Deserialize)]
@@ -75,12 +78,17 @@ pub fn run(source: &str, options: &[&str]) -> Result<()> {
     None => vec![source.to_string()],
   };
   // An unplugged drive's folder is missing: its images stay in the index.
-  folders.retain(|folder| std::path::Path::new(folder).is_dir());
+  let all = folders.clone();
+  folders.retain(|folder| std::path::Path::new(folder).is_dir() && !is_missing(folder));
   if folders.is_empty() {
     bail!("{source} isn't available");
   }
 
   let engine = Engine::open()?;
+  let mut facts_db = FactsDb::open(&engine::facts_file()?)?;
+  // Someone may still tell where these are now.
+  let added: Vec<String> = store::load(&engine::datadir()?.join("folders.json"))?;
+  let elsewhere: Vec<String> = added.into_iter().filter(|source| is_missing(source)).collect();
   // Counted over all of a catalog's folders.
   let catalog_photos = catalog.as_ref().map(|catalog| catalog.len() as u64);
   let before = Arc::new(AtomicU64::new(0));
@@ -122,7 +130,9 @@ pub fn run(source: &str, options: &[&str]) -> Result<()> {
       Ok(Box::new(move |batch| encoder.encode(batch)))
     };
     match index::ensure_index(&engine.db, encoder, &filter, folder, &options) {
-      Ok(()) => {}
+      Ok(()) => {
+        upkeep::drop_gone(&engine.db, &mut facts_db, folder, folder, &elsewhere)?;
+      }
       Err(error) if error.is::<Cancelled>() => {
         send(&Message::Cancelled);
         return Ok(());
@@ -133,20 +143,29 @@ pub fn run(source: &str, options: &[&str]) -> Result<()> {
     before.fetch_add(last.swap(0, Ordering::Relaxed), Ordering::Relaxed);
   }
 
+  // A catalog's folders that were deleted.
+  if let Some(catalog) = &catalog {
+    for folder in all.iter().filter(|folder| !folders.contains(folder)) {
+      let mut roots = catalog.roots.iter().map(|root| &root.path);
+      if let Some(root) = roots.find(|root| contains(root, folder)) {
+        upkeep::drop_gone(&engine.db, &mut facts_db, folder, root, &elsewhere)?;
+      }
+    }
+  }
+
   if facts {
     let mut photos = Vec::new();
     for folder in &folders {
       photos.extend(engine.db.filepaths(folder)?);
     }
     photos.retain(|photo| catalog.as_ref().is_none_or(|catalog| catalog.contains(photo)));
-    let mut db = FactsDb::open(&engine::facts_file()?)?;
     let mut done = 0;
     for some in photos.chunks(64) {
       if cancel.load(Ordering::Relaxed) {
         send(&Message::Cancelled);
         return Ok(());
       }
-      db.facts(some, workers)?;
+      facts_db.facts(some, workers)?;
       done += some.len();
       send(&Message::Facts {
         done,

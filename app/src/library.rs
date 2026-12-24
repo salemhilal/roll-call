@@ -23,10 +23,13 @@ use crate::missing::Missing;
 use crate::native;
 use crate::thumbs::{self, Images};
 use crate::watch::Watch;
-use crate::{export, store};
+use crate::{export, store, upkeep};
 
 /// How long to say that an export is done.
 const EXPORTED: Duration = Duration::from_secs(10);
+/// What an earlier run left of photos copied to the clipboard may still be pasted for this long.
+const COPIES_KEPT: Duration = Duration::from_secs(24 * 3600);
+const COPIES: &str = "rclip-mac-copied-";
 const PAUSED: &str = "paused in low power mode";
 pub const UP_TO_DATE: &str = "index up to date";
 /// The most photos a search can be set to find.
@@ -138,6 +141,8 @@ pub enum Update {
   CannotWatch(String),
   /// What's missing of the sources now, by their paths.
   Missing(HashMap<String, Missing>),
+  /// What was kept about the first folder or catalog is now about the second.
+  Moved(String, String, anyhow::Result<()>),
   /// Low Power Mode was turned on or off.
   Power,
   Index(Message),
@@ -153,6 +158,9 @@ pub struct Library {
   pub sources: Vec<Source>,
   queue: VecDeque<String>,
   indexing: Option<(String, Child)>,
+  /// Folders and catalogs that are somewhere else now, and where. The indexer mustn't run while they're changed.
+  moves: VecDeque<(String, String)>,
+  is_moving: bool,
   is_low_power: bool,
   /// Someone asked for what's in the queue, so nothing pauses it.
   is_asked_for: bool,
@@ -290,6 +298,19 @@ fn search(
   Ok(None)
 }
 
+/// Removes the photos that earlier runs copied to the clipboard and couldn't clean up, because the app was quit.
+fn remove_copies(folder: &Path, now: SystemTime) {
+  for entry in std::fs::read_dir(folder).into_iter().flatten().flatten() {
+    let is_old = || -> std::io::Result<bool> {
+      let made = entry.metadata()?.modified()?;
+      Ok(now.duration_since(made).is_ok_and(|age| age > COPIES_KEPT))
+    };
+    if entry.file_name().to_string_lossy().starts_with(COPIES) && is_old().unwrap_or(false) {
+      let _ = std::fs::remove_dir_all(entry.path());
+    }
+  }
+}
+
 fn source(path: &str) -> Source {
   if is_catalog(path) {
     Source::Catalog(Catalog::unread(path).into())
@@ -304,6 +325,7 @@ impl Library {
     let (updates, received) = unbounded();
     let (searches, searches_rx) = mpsc::channel();
     let _ = std::fs::remove_dir_all(engine::scratch()?);
+    std::thread::spawn(|| remove_copies(&std::env::temp_dir(), SystemTime::now()));
     let mut library = Self::load(&engine::datadir()?, searches, updates.clone())?;
     library.is_low_power = native::is_low_power();
     let power = updates.clone();
@@ -346,6 +368,8 @@ impl Library {
       turns_file,
       queue: VecDeque::new(),
       indexing: None,
+      moves: VecDeque::new(),
+      is_moving: false,
       is_low_power: false,
       is_asked_for: false,
       missing: HashMap::new(),
@@ -375,8 +399,9 @@ impl Library {
       scores: HashMap::new(),
       sizes: HashMap::new(),
       measuring: HashSet::new(),
-      thumbs: Images::new(THUMB_PIXELS, 600),
-      large: Images::new(LARGE_PIXELS, 120),
+      // At up to about 0.6 and 2.5 MB each, and the window keeps a copy of those it has drawn.
+      thumbs: Images::new(THUMB_PIXELS, 300),
+      large: Images::new(LARGE_PIXELS, 80),
       // The photo on screen, its neighbors, and one more, at up to about 25 MB each.
       full: Images::new(FULL_PIXELS, 4),
       searches,
@@ -622,7 +647,7 @@ impl Library {
         longest: None,
       };
       let make = || -> anyhow::Result<Copied> {
-        let folder = tempfile::Builder::new().prefix("rclip-mac-copied-").tempdir()?;
+        let folder = tempfile::Builder::new().prefix(COPIES).tempdir()?;
         let exported = export::export(&photos, &folder.path().join("photos"), options, |done| {
           let _ = updates.unbounded_send(Update::Exporting(progress(done + 1, photos.len())));
         })?;
@@ -742,6 +767,14 @@ impl Library {
       }
       Update::Changed(source) => self.recheck(source),
       Update::Missing(missing) => self.set_missing(missing, cx),
+      Update::Moved(from, to, moved) => {
+        self.is_moving = false;
+        match moved {
+          Ok(()) => self.finish_move(&from, &to, cx),
+          Err(error) => self.index_status = format!("Couldn't change where {from} is: {error:#}"),
+        }
+        self.index_next();
+      }
       Update::Power => {
         self.is_low_power = native::is_low_power();
         self.pause_or_go_on();
@@ -936,19 +969,91 @@ impl Library {
     self.search(self.query.clone(), cx);
   }
 
+  /// Whether a missing source's own folder or catalog is what's missing, rather than all that a catalog lists.
+  pub fn can_locate(&self, source: &str) -> bool {
+    self
+      .missing(source)
+      .is_some_and(|missing| missing.folders.iter().any(|folder| folder == source))
+  }
+
+  /// Has a source that's somewhere else now, or whose drive has another name, keep what's known about its photos.
+  pub fn relocate(&mut self, from: String, to: String, cx: &mut Context<Self>) {
+    if from == to || !self.folders.contains(&from) || self.moves.iter().any(|(other, _)| *other == from) {
+      return;
+    }
+    self.moves.push_back((from, to));
+    self.interrupt();
+    self.index_next();
+    cx.notify();
+  }
+
+  /// Changes the paths in everything that's saved, once they're changed in the index.
+  fn finish_move(&mut self, from: &str, to: &str, cx: &mut Context<Self>) {
+    let old = std::mem::take(&mut self.folders);
+    self.folders = old.clone();
+    upkeep::move_all(&mut self.folders, from, to);
+    let sources = std::mem::take(&mut self.sources);
+    let kept = |path: &String| sources.iter().find(|source| source.path() == path).cloned();
+    self.sources = self
+      .folders
+      .iter()
+      .map(|path| kept(path).unwrap_or_else(|| source(path)))
+      .collect();
+    upkeep::move_all(&mut self.settings.unchecked, from, to);
+    self.collections.move_photos(from, to);
+    self.turns = std::mem::take(&mut self.turns)
+      .into_iter()
+      .map(|(photo, turns)| (upkeep::moved(&photo, from, to).unwrap_or(photo), turns))
+      .collect();
+    self.queue.retain(|path| self.folders.contains(path));
+    self.missing.retain(|path, _| self.folders.contains(path));
+    for images in [&mut self.thumbs, &mut self.large, &mut self.full] {
+      images.retry();
+    }
+    self.measuring.clear();
+    self.index_status = UP_TO_DATE.into();
+    let saved = store::save(&self.folders, &self.folders_file)
+      .and_then(|()| store::save(&self.settings, &self.settings_file))
+      .and_then(|()| store::save(&self.collections, &self.collections_file))
+      .and_then(|()| store::save(&self.turns, &self.turns_file));
+    self.watch();
+    // Also those inside it that were added by themselves.
+    let new = old.iter().filter_map(|path| upkeep::moved(path, from, to));
+    for path in new.collect::<Vec<_>>() {
+      self.recheck(path);
+    }
+    if let Err(error) = saved {
+      self.index_status = format!("Couldn't save where {to} is: {error:#}");
+    }
+    self.search(self.query.clone(), cx);
+  }
+
+  /// Frees the photos' memory while no window shows them.
+  pub fn release_images(&mut self) {
+    for images in [&mut self.thumbs, &mut self.large, &mut self.full] {
+      images.clear();
+    }
+  }
+
+  /// Stops the indexer, and has it go on later. What it has done so far is kept.
+  fn interrupt(&mut self) {
+    if let Some((folder, child)) = &mut self.indexing
+      // It stops once this closes.
+      && child.stdin.take().is_some()
+      && !self.queue.contains(folder)
+    {
+      self.queue.push_front(folder.clone());
+    }
+  }
+
   fn is_paused(&self) -> bool {
     self.is_low_power && self.settings.pause_in_low_power && !self.is_asked_for
   }
 
   /// Stops the indexer if it should pause now, and has it go on if it no longer should.
   fn pause_or_go_on(&mut self) {
-    if self.is_paused()
-      && let Some((folder, child)) = &mut self.indexing
-      // It stops once this closes. What it has done so far is kept.
-      && child.stdin.take().is_some()
-      && !self.queue.contains(folder)
-    {
-      self.queue.push_front(folder.clone());
+    if self.is_paused() {
+      self.interrupt();
     }
     self.index_next();
   }
@@ -990,7 +1095,17 @@ impl Library {
 
   /// Starts the indexer on the next folder, unless it's running.
   fn index_next(&mut self) {
-    if self.indexing.is_some() || self.engine_status.is_some() {
+    if self.indexing.is_some() || self.engine_status.is_some() || self.is_moving {
+      return;
+    }
+    if let Some((from, to)) = self.moves.pop_front() {
+      self.is_moving = true;
+      self.index_status = "updating the location".into();
+      let updates = self.updates.clone();
+      std::thread::spawn(move || {
+        let moved = upkeep::move_folder(&from, &to);
+        let _ = updates.unbounded_send(Update::Moved(from, to, moved));
+      });
       return;
     }
     if self.queue.is_empty() {
@@ -1112,6 +1227,55 @@ mod tests {
     library.queue.clear();
     library.index_next();
     assert_eq!(library.index_status, UP_TO_DATE);
+  }
+
+  #[test]
+  fn removes_only_old_copies() {
+    let directory = tempfile::tempdir().unwrap();
+    for name in ["rclip-mac-copied-x", "other"] {
+      std::fs::create_dir(directory.path().join(name)).unwrap();
+      std::fs::write(directory.path().join(name).join("a.jpg"), "").unwrap();
+    }
+    let left = || std::fs::read_dir(directory.path()).unwrap().count();
+    remove_copies(directory.path(), SystemTime::now());
+    assert_eq!(left(), 2);
+    remove_copies(directory.path(), SystemTime::now() + COPIES_KEPT * 2);
+    assert_eq!(left(), 1);
+    assert!(directory.path().join("other/a.jpg").exists());
+  }
+
+  #[::gpui::test]
+  fn a_moved_source_keeps_everything_about_its_photos(cx: &mut ::gpui::TestAppContext) {
+    let directory = tempfile::tempdir().unwrap();
+    let write = |name: &str, json: &str| std::fs::write(directory.path().join(name), json).unwrap();
+    write("folders.json", r#"["/old", "/b", "/old/in"]"#);
+    write("settings.json", r#"{"unchecked": ["/old"]}"#);
+    write(
+      "collections.json",
+      r#"{"selects": ["/old/1.jpg", "/b/2.jpg"], "galleries": [{"name": "x", "photos": ["/old/in/3.jpg"]}]}"#,
+    );
+    write("turns.json", r#"{"/old/1.jpg": 1, "/b/2.jpg": 2}"#);
+    let load = || Library::load(directory.path(), mpsc::channel().0, unbounded().0).unwrap();
+    let library = cx.new(|_| load());
+    library.update(cx, |library, cx| {
+      // Stands in for the indexer, which has to stop first.
+      let indexer = Command::new("/bin/cat").stdin(Stdio::piped()).spawn().unwrap();
+      library.indexing = Some(("/b".into(), indexer));
+      library.relocate("/old".into(), "/new".into(), cx);
+      assert!(!library.is_moving && library.moves.len() == 1);
+      assert_eq!(library.queue, ["/b"]);
+      assert!(library.indexing.as_mut().unwrap().1.wait().unwrap().success());
+
+      library.apply(Update::Moved("/old".into(), "/new".into(), Ok(())), cx);
+      assert_eq!(library.queue, ["/b", "/new", "/new/in"]);
+    });
+    let saved = load();
+    assert_eq!(saved.folders, ["/new", "/b", "/new/in"]);
+    assert_eq!(saved.settings.unchecked, ["/new"]);
+    assert_eq!(saved.collections.selects, ["/new/1.jpg", "/b/2.jpg"]);
+    assert_eq!(saved.collections.galleries[0].photos, ["/new/in/3.jpg"]);
+    assert_eq!((saved.turns("/new/1.jpg"), saved.turns("/b/2.jpg")), (1, 2));
+    assert_eq!(saved.turns.len(), 2);
   }
 
   #[::gpui::test]

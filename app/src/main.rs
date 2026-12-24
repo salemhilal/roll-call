@@ -17,6 +17,7 @@ mod native;
 mod store;
 mod style;
 mod thumbs;
+mod upkeep;
 mod watch;
 mod window;
 
