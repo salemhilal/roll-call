@@ -10,7 +10,7 @@ use anyhow::Result;
 use rclip::db::dirpath_range;
 use rusqlite::{Connection, OptionalExtension, Transaction, TransactionBehavior, params};
 
-use crate::thumbs;
+use crate::{saliency, thumbs};
 
 /// The miniature is this many cells wide and tall, whatever the photo's shape.
 const CELLS: usize = 32;
@@ -31,8 +31,6 @@ const SPECK: f32 = 4.0;
 const TONES: [usize; 3] = [4, 8, 8];
 /// How far from gray the scales of color go.
 const CHROMA: f32 = 48.0;
-/// Compositions are compared in this many cells each way: the finer ones are too much about details.
-const COARSE: usize = 8;
 /// How alike two photos' miniatures are, at least, if they're the same picture: other sizes, formats and copies are at
 /// 0.9999, but shots a moment apart can reach 0.9995. RAW conversions go down to 0.998, so photos named the same need
 /// less. Measured on 1,700 real photos.
@@ -53,6 +51,17 @@ pub struct Facts {
   miniature: Vec<i8>,
   /// How much there is of each color, as square roots, so that a dot product compares them.
   colors: Vec<u8>,
+  /// See `saliency::saliency`. Empty if that didn't work.
+  saliency: Vec<u8>,
+}
+
+/// How much has to be known about a photo.
+#[derive(Clone, Copy, PartialEq)]
+pub enum Enough {
+  /// What the first version kept: that doesn't tell whether a photo is white.
+  Look,
+  Colors,
+  Everything,
 }
 
 impl Facts {
@@ -64,9 +73,18 @@ impl Facts {
       return None;
     }
     let (width, height) = thumbs::size(path)?;
-    Some(Self::of(width, height, &thumbs::pixels(path, PIXELS)?))
+    let mut pixels = thumbs::pixels(path, PIXELS)?;
+    let mut facts = Self::of(width, height, &pixels);
+    facts.look_at(&mut pixels);
+    Some(facts)
   }
 
+  fn look_at(&mut self, pixels: &mut image::RgbaImage) {
+    let saliency = thumbs::image(pixels).and_then(|image| saliency::saliency(&image));
+    self.saliency = saliency.unwrap_or_default();
+  }
+
+  /// All but the saliency.
   fn of(width: u32, height: u32, pixels: &image::RgbaImage) -> Self {
     let (w, h) = pixels.dimensions();
     let mut histogram = [0u32; 256];
@@ -106,6 +124,7 @@ impl Facts {
       darkest: darkest(&colors),
       miniature,
       colors: count_colors(&colors),
+      saliency: Vec::new(),
     }
   }
 
@@ -121,16 +140,18 @@ impl Facts {
     colors
   }
 
-  /// Where it's light and dark, roughly, as features of length 1. Nothing if it's all the same.
+  /// Where its subjects are and how much space they take up, as features of length 1. Nothing if that isn't known.
   pub fn composition(&self) -> Option<Vec<f32>> {
-    let mut coarse = vec![0.0; COARSE * COARSE];
-    let size = CELLS / COARSE;
-    for (index, cell) in self.miniature.iter().enumerate() {
-      coarse[index / CELLS / size * COARSE + index % CELLS / size] += f32::from(*cell);
+    let mut both = Vec::new();
+    // Each map counts as much as the other, however much stands out.
+    for map in self.saliency.chunks(saliency::CELLS * saliency::CELLS) {
+      let mut map: Vec<f32> = map.iter().map(|cell| f32::from(*cell)).collect();
+      let mean = map.iter().sum::<f32>() / map.len() as f32;
+      map.iter_mut().for_each(|cell| *cell -= mean);
+      normalize(&mut map);
+      both.extend(map);
     }
-    let mean = coarse.iter().sum::<f32>() / coarse.len() as f32;
-    coarse.iter_mut().for_each(|cell| *cell -= mean);
-    normalize(&mut coarse).then_some(coarse)
+    normalize(&mut both).then_some(both)
   }
 
   pub fn aspect(&self) -> f32 {
@@ -341,25 +362,27 @@ impl FactsDb {
       "CREATE TABLE IF NOT EXISTS {name} (
         path TEXT PRIMARY KEY, modified_at INTEGER NOT NULL, size INTEGER NOT NULL,
         width INTEGER NOT NULL, height INTEGER NOT NULL, brightest INTEGER NOT NULL, miniature BLOB NOT NULL,
-        darkest INTEGER, colors BLOB
+        darkest INTEGER, colors BLOB, saliency BLOB
       )"
     ))?)
   }
 
   /// Adds what wasn't kept at first. Photos without it are read again when it's needed.
   fn widen(&self) -> Result<()> {
-    let is_old = || -> Result<bool> {
-      let columns = "SELECT count(*) FROM pragma_table_info('photos') WHERE name = 'colors'";
-      Ok(self.0.query_row(columns, [], |row| row.get::<_, i64>(0))? == 0)
-    };
-    if is_old()? {
-      let transaction = Transaction::new_unchecked(&self.0, TransactionBehavior::Immediate)?;
-      // The indexer may have done it in the meantime.
-      if is_old()? {
-        transaction
-          .execute_batch("ALTER TABLE photos ADD COLUMN darkest INTEGER; ALTER TABLE photos ADD COLUMN colors BLOB;")?;
+    // In the order `make_table` has them.
+    for (column, kind) in [("darkest", "INTEGER"), ("colors", "BLOB"), ("saliency", "BLOB")] {
+      let is_missing = || -> Result<bool> {
+        let columns = "SELECT count(*) FROM pragma_table_info('photos') WHERE name = ?";
+        Ok(self.0.query_row(columns, [column], |row| row.get::<_, i64>(0))? == 0)
+      };
+      if is_missing()? {
+        let transaction = Transaction::new_unchecked(&self.0, TransactionBehavior::Immediate)?;
+        // The indexer may have done it in the meantime.
+        if is_missing()? {
+          transaction.execute_batch(&format!("ALTER TABLE photos ADD COLUMN {column} {kind}"))?;
+        }
+        transaction.commit()?;
       }
-      transaction.commit()?;
     }
     Ok(())
   }
@@ -443,30 +466,40 @@ impl FactsDb {
   }
 
   /// What's kept about the photo, unless it has changed since. The inner option is empty if it can't be read.
-  /// What an earlier version kept has no colors, and doesn't tell whether the photo is white. If `all` is set, that
-  /// isn't enough.
-  fn get(&self, photo: &str, modified_at: i64, size: u64, all: bool) -> Result<Option<Option<Facts>>> {
+  /// Earlier versions kept less, which may not be enough.
+  fn get(&self, photo: &str, modified_at: i64, size: u64, enough: Enough) -> Result<Option<Option<Facts>>> {
     let mut statement = self.0.prepare_cached(
-      "SELECT width, height, brightest, miniature, darkest, colors FROM photos
-        WHERE path = ? AND modified_at = ? AND size = ? AND (width = 0 OR colors IS NOT NULL OR NOT ?)",
+      "SELECT width, height, brightest, miniature, darkest, colors, saliency FROM photos
+        WHERE path = ? AND modified_at = ? AND size = ? AND (width = 0 OR ? OR colors IS NOT NULL) AND (width = 0 OR ? OR saliency IS NOT NULL)",
     )?;
     let facts = statement
-      .query_row(params![photo, modified_at, size as i64, all], |row| {
-        Ok(Facts {
-          width: row.get(0)?,
-          height: row.get(1)?,
-          brightest: row.get(2)?,
-          miniature: row.get::<_, Vec<u8>>(3)?.into_iter().map(|cell| cell as i8).collect(),
-          darkest: row.get::<_, Option<u8>>(4)?.unwrap_or(0),
-          colors: row.get::<_, Option<Vec<u8>>>(5)?.unwrap_or_default(),
-        })
-      })
+      .query_row(
+        params![
+          photo,
+          modified_at,
+          size as i64,
+          enough == Enough::Look,
+          enough != Enough::Everything
+        ],
+        |row| {
+          Ok(Facts {
+            width: row.get(0)?,
+            height: row.get(1)?,
+            brightest: row.get(2)?,
+            miniature: row.get::<_, Vec<u8>>(3)?.into_iter().map(|cell| cell as i8).collect(),
+            darkest: row.get::<_, Option<u8>>(4)?.unwrap_or(0),
+            colors: row.get::<_, Option<Vec<u8>>>(5)?.unwrap_or_default(),
+            saliency: row.get::<_, Option<Vec<u8>>>(6)?.unwrap_or_default(),
+          })
+        },
+      )
       .optional()?;
     Ok(facts.map(|facts| (facts.width > 0).then_some(facts)))
   }
 
-  /// The facts of each photo, reading those that aren't kept yet on this many threads. See `get` for `all`.
-  pub fn facts(&mut self, photos: &[String], threads: usize, all: bool) -> Result<Vec<Option<Facts>>> {
+  /// The facts of each photo, reading those that aren't kept yet on this many threads. Those kept have to
+  /// be `enough`.
+  pub fn facts(&mut self, photos: &[String], threads: usize, enough: Enough) -> Result<Vec<Option<Facts>>> {
     let mut found = vec![None; photos.len()];
     let mut missing = Vec::new();
     for (index, photo) in photos.iter().enumerate() {
@@ -474,7 +507,7 @@ impl FactsDb {
         continue;
       };
       let modified_at = metadata.st_mtime() * 1_000_000_000 + metadata.st_mtime_nsec();
-      match self.get(photo, modified_at, metadata.len(), all)? {
+      match self.get(photo, modified_at, metadata.len(), enough)? {
         Some(facts) => found[index] = facts,
         None => missing.push((index, photo, modified_at, metadata.len())),
       }
@@ -499,7 +532,7 @@ impl FactsDb {
     });
     let transaction = self.0.transaction()?;
     for ((index, photo, modified_at, size), facts) in read.into_inner().unwrap_or_else(|p| p.into_inner()) {
-      let (width, height, brightest, miniature, darkest, colors) = match &facts {
+      let (width, height, brightest, miniature, darkest, colors, saliency) = match &facts {
         Some(facts) => (
           facts.width,
           facts.height,
@@ -507,11 +540,12 @@ impl FactsDb {
           facts.miniature.iter().map(|cell| *cell as u8).collect(),
           facts.darkest,
           facts.colors.clone(),
+          facts.saliency.clone(),
         ),
-        None => (0, 0, 0, Vec::new(), 0, Vec::new()),
+        None => (0, 0, 0, Vec::new(), 0, Vec::new(), Vec::new()),
       };
       transaction
-        .prepare_cached("INSERT OR REPLACE INTO photos VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)")?
+        .prepare_cached("INSERT OR REPLACE INTO photos VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)")?
         .execute(params![
           photo,
           modified_at,
@@ -521,7 +555,8 @@ impl FactsDb {
           brightest,
           miniature,
           darkest,
-          colors
+          colors,
+          saliency
         ])?;
       found[*index] = facts;
     }
@@ -581,8 +616,8 @@ pub mod tests {
       let db = FactsDb::open(&file).unwrap();
       assert_eq!(db.photos("/a").unwrap().len(), 500);
       // It has to be read again for what wasn't kept then.
-      assert_eq!(db.get("/a/7.jpg", 1, 1, true).unwrap(), None);
-      let kept = db.get("/a/7.jpg", 1, 1, false).unwrap().unwrap().unwrap();
+      assert_eq!(db.get("/a/7.jpg", 1, 1, Enough::Colors).unwrap(), None);
+      let kept = db.get("/a/7.jpg", 1, 1, Enough::Look).unwrap().unwrap().unwrap();
       assert_eq!((&kept.miniature, kept.is_blank()), (&waves.miniature, false));
     }
     assert!(std::fs::metadata(&file).unwrap().len() < before / 2);
@@ -649,20 +684,27 @@ pub mod tests {
   }
 
   #[test]
-  fn compositions_are_compared_whatever_the_brightness() {
-    let spot = |x: f32, bright: f32| {
-      let image = image::RgbaImage::from_fn(320, 320, |px, py| {
+  fn compositions_are_compared_by_where_the_subject_is() {
+    // A bright ball on a dark ground.
+    let ball = |x: f32, radius: f32, color: [f32; 3]| {
+      let mut image = image::RgbaImage::from_fn(320, 320, |px, py| {
         let far = ((px as f32 - x).powi(2) + (py as f32 - 160.0).powi(2)).sqrt();
-        let value = (bright * (1.0 - far / 200.0).max(0.1)) as u8;
-        image::Rgba([value, value, value, 255])
+        let light = if far < radius { 1.0 - far / radius * 0.5 } else { 0.1 };
+        let [blue, green, red] = color.map(|value| (value * light) as u8);
+        image::Rgba([blue, green, red, 255])
       });
-      Facts::of(320, 320, &image).composition()
+      let mut facts = Facts::of(320, 320, &image);
+      assert_eq!(facts.composition(), None);
+      facts.look_at(&mut image);
+      facts.composition().unwrap()
     };
-    let alike =
-      |a: &Option<Vec<f32>>, b: &Option<Vec<f32>>| crate::order::dot(a.as_ref().unwrap(), b.as_ref().unwrap());
-    assert!(alike(&spot(80.0, 250.0), &spot(80.0, 100.0)) > 0.99);
-    assert!(alike(&spot(80.0, 250.0), &spot(240.0, 250.0)) < 0.3);
-    assert_eq!(plain([99, 99, 99, 255], 0).composition(), None);
+    let photo = ball(80.0, 40.0, [60.0, 120.0, 250.0]);
+    let like = |other: Vec<f32>| crate::order::dot(&photo, &other);
+    let (same, elsewhere) = (
+      like(ball(80.0, 40.0, [200.0, 200.0, 90.0])),
+      like(ball(240.0, 40.0, [60.0, 120.0, 250.0])),
+    );
+    assert!(same > 0.8 && elsewhere < 0.3, "{same} {elsewhere}");
   }
 
   #[test]
@@ -696,7 +738,7 @@ pub mod tests {
     std::fs::write(&photo, "not a photo").unwrap();
     let photos = [photo.to_string_lossy().into_owned(), "/gone.jpg".to_string()];
     let mut db = FactsDb::open(&directory.path().join("facts.sqlite3")).unwrap();
-    assert_eq!(db.facts(&photos, 2, true).unwrap(), [None, None]);
+    assert_eq!(db.facts(&photos, 2, Enough::Everything).unwrap(), [None, None]);
     let rows = |db: &FactsDb| {
       db.0.query_row("SELECT count(*), max(size) FROM photos", [], |row| {
         Ok((row.get(0)?, row.get(1)?))
@@ -704,7 +746,7 @@ pub mod tests {
     };
     assert_eq!(rows(&db).unwrap(), (1, 11));
     std::fs::write(&photo, "still not").unwrap();
-    db.facts(&photos, 2, true).unwrap();
+    db.facts(&photos, 2, Enough::Everything).unwrap();
     assert_eq!(rows(&db).unwrap(), (1, 9));
   }
 }

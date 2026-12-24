@@ -15,7 +15,7 @@ use serde::{Deserialize, Serialize};
 use crate::catalog::{Catalog, is_catalog};
 use crate::collections::Collections;
 use crate::engine::{self, Engine, Query};
-use crate::facts::{Facts, FactsDb, Picker};
+use crate::facts::{Enough, Facts, FactsDb, Picker};
 use crate::folders::{self, Source};
 use crate::group::{self, Example, Found, LAYERS, Layer, Likeness, Place};
 use crate::indexer::Message;
@@ -310,7 +310,7 @@ fn search(
       .collect();
     if filtering {
       // The indexer sees to what an earlier version didn't keep: reading that much now would take long.
-      let facts = facts.facts(photos, 8, false)?;
+      let facts = facts.facts(photos, 8, Enough::Look)?;
       let known = photos.iter().zip(&facts).filter_map(|(photo, facts)| {
         let facts = facts.as_ref()?;
         Some((photo.clone(), (facts.width, facts.height)))
@@ -439,12 +439,16 @@ fn features(
   if by == Likeness::Anything {
     return Ok(Some(engine.features(photos)?.into_iter().map(Some).collect()));
   }
+  let enough = match by {
+    Likeness::Colors => Enough::Colors,
+    _ => Enough::Everything,
+  };
   let mut features = Vec::new();
   for some in photos.chunks(FIRST_SHOWN) {
     if stop() {
       return Ok(None);
     }
-    features.extend(facts.facts(some, 8, true)?.iter().map(|facts| match by {
+    features.extend(facts.facts(some, 8, enough)?.iter().map(|facts| match by {
       Likeness::Colors => facts.as_ref().map(Facts::colors),
       _ => facts.as_ref().and_then(Facts::composition),
     }));

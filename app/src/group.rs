@@ -103,17 +103,17 @@ impl Layer {
 /// percentages, so that a percentage means about the same whatever photos are compared by. Measured on 3,500 real photos: see `tests::scale`.
 const SCALE: [(f32, f32, f32); 13] = [
   (0.0, 0.0, -1.0),
-  (20.0, 0.342, -0.514),
-  (30.0, 0.642, -0.184),
-  (40.0, 0.806, 0.125),
-  (50.0, 0.889, 0.391),
-  (60.0, 0.942, 0.612),
-  (70.0, 0.981, 0.749),
-  (75.0, 0.990, 0.790),
-  (80.0, 0.9945, 0.825),
-  (85.0, 0.997, 0.857),
-  (90.0, 0.9983, 0.893),
-  (95.0, 0.9992, 0.958),
+  (20.0, 0.342, 0.038),
+  (30.0, 0.642, 0.239),
+  (40.0, 0.806, 0.408),
+  (50.0, 0.889, 0.553),
+  (60.0, 0.942, 0.688),
+  (70.0, 0.981, 0.793),
+  (75.0, 0.99, 0.827),
+  (80.0, 0.9945, 0.855),
+  (85.0, 0.997, 0.877),
+  (90.0, 0.9983, 0.9),
+  (95.0, 0.9992, 0.937),
   (100.0, 1.0, 1.0),
 ];
 
@@ -356,7 +356,7 @@ mod tests {
     // Runs of neighbors, for the few pairs that are nearly the same.
     let runs = all.chunks(20).step_by((all.len() / 20 / 175).max(1));
     let photos: Vec<String> = runs.flatten().cloned().collect();
-    let facts = facts.facts(&photos, 8, true).unwrap();
+    let facts = facts.facts(&photos, 8, crate::facts::Enough::Everything).unwrap();
     let anything = photos.iter().map(|photo| {
       let vector = db.vector(photo).unwrap()?;
       Some(rclip::vector::decode(&vector).map(|value| value as f32).collect())

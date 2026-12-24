@@ -16,7 +16,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::catalog::{Catalog, is_catalog};
 use crate::engine::{self, Engine};
-use crate::facts::FactsDb;
+use crate::facts::{Enough, FactsDb};
 use crate::folders::contains;
 use crate::missing::is_missing;
 use crate::{store, upkeep};
@@ -165,7 +165,7 @@ pub fn run(source: &str, options: &[&str]) -> Result<()> {
         send(&Message::Cancelled);
         return Ok(());
       }
-      facts_db.facts(some, workers, true)?;
+      facts_db.facts(some, workers, Enough::Everything)?;
       done += some.len();
       send(&Message::Facts {
         done,

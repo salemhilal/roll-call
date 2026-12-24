@@ -58,7 +58,7 @@ images, a progress callback, and cancellation.
 | Folder tree | Built from the best results (500 unless set otherwise): each folder counts those in it, and clicking one shows them. Folders inside the added ones appear only with results | Low |
 | Rows of one height | Photos keep their shape, read from each file's header before the first results show | Low |
 | Lightroom catalogs | Added like a folder. SQLite reads a copy of the catalog, never the catalog itself. The folders that hold its photos are indexed, and only the catalog's photos are found. A RAW and the JPEG beside it count as one, as in Lightroom | Low, but Lightroom could change its format |
-| Hiding blank photos and duplicates | A 32 by 32 miniature, the brightness, the colors and the size of each photo, kept in `facts.sqlite3`. The cutoffs were measured on 1,700 real photos: shots a moment apart stay, and of the same picture the one with the most pixels does | Low. Working it out takes a few minutes for 14,000 photos, once |
+| Hiding blank photos and duplicates | A 32 by 32 miniature, the brightness, the colors, the saliency and the size of each photo, kept in `facts.sqlite3`. The cutoffs were measured on 1,700 real photos: shots a moment apart stay, and of the same picture the one with the most pixels does | Low. Working it out takes a few minutes for 14,000 photos, once |
 | More like a gallery | The average of its photos' vectors, plus twice the words' if there are any | Low, but a gallery of very different photos has little in common to find |
 | Rotation | Only how the app shows a photo, in `turns.json`. The files stay as they are. Exported JPEGs are turned, exported originals aren't | Low |
 | Export | Copies a gallery or Selects to a new folder, as the original files or as JPEGs with the same longest side (2048 pixels unless changed; smaller photos aren't enlarged). The JPEGs are in sRGB and have no metadata, so no locations. It never writes over anything: names already taken get a number | Low |
@@ -173,8 +173,9 @@ more like it, exporting it, and deleting it, after asking.
 The "group" button has up to two layers. The first makes stacks of photos that are alike by an amount in its range,
 such as 90 to 100%, and the second makes groups of those stacks, such as at 60 to 75%. Every two photos in a group are
 in the range, so nothing in it is more alike than that either. A closed stack counts as all of its photos for Selects,
-exporting, copying and dragging. Photos are compared by what the model sees, by their colors, or by where they're light
-and dark; the last two are scaled so that a percentage is about as rare as the model's (`group.rs`). Grouping takes
+exporting, copying and dragging. Photos are compared by what the model sees, by their colors, or by their composition:
+where the eye goes and how much space the subjects take up, from two saliency maps of Apple's Vision framework, 17 by 17
+cells each (`saliency.rs`). The last two are scaled so that a percentage is about as rare as the model's (`group.rs`). Grouping takes
 0.03 s for 500 photos, 0.6 s for 2,500 and 6 s for 10,000, which show ungrouped until then.
 
 "Hide blank" hides photos that are all black, and those of only a light table: evenly pale, but for dust and the edges.

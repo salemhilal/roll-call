@@ -203,9 +203,7 @@ pub fn save_jpeg(path: &Path, max: Option<usize>, turns: u8, to: &Path) -> Resul
     3 => image::imageops::rotate270(&pixels),
     _ => pixels,
   };
-  let (width, height) = pixels.dimensions();
-  let context = bitmap(&mut pixels, width as usize, height as usize).context("no memory for it")?;
-  let image = CGBitmapContextCreateImage(Some(&context)).context("no memory for it")?;
+  let image = image(&mut pixels).context("no memory for it")?;
   let url = CFURL::from_file_path(to).context("not a path")?;
   let quality = CFNumber::new_f64(JPEG_QUALITY);
   // SAFETY: the type is a documented one, and the option's key takes a number.
@@ -244,6 +242,13 @@ fn read_pixels(path: &Path, max: usize, enough: usize) -> Option<image::RgbaImag
   CGContext::draw_image(Some(&context), bounds, Some(&image));
   drop(context);
   image::RgbaImage::from_raw(w as u32, h as u32, pixels)
+}
+
+/// A copy of these pixels as macOS has images.
+pub fn image(pixels: &mut image::RgbaImage) -> Option<CFRetained<CGImage>> {
+  let (width, height) = pixels.dimensions();
+  let context = bitmap(pixels, width as usize, height as usize)?;
+  CGBitmapContextCreateImage(Some(&context))
 }
 
 /// For drawing into these pixels, which have to outlive it.

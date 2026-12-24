@@ -16,6 +16,7 @@ mod login;
 mod missing;
 mod native;
 mod order;
+mod saliency;
 mod store;
 mod style;
 mod thumbs;
