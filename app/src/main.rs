@@ -1,8 +1,11 @@
 //! One binary, run two ways: the app, and (started by the app) the indexer. See PLAN.md.
 
+mod app;
 mod bench;
 mod engine;
 mod indexer;
+mod native;
+mod thumbs;
 
 use std::process::ExitCode;
 
@@ -12,7 +15,11 @@ fn main() -> ExitCode {
   let result = match args[..] {
     ["index", folder, ref options @ ..] => indexer::run(folder, options),
     ["bench", ref options @ ..] => bench::run(options),
-    _ => Err(anyhow::anyhow!("the app isn't built yet")),
+    [] => {
+      app::run();
+      Ok(())
+    }
+    _ => Err(anyhow::anyhow!("unknown arguments: {}", args.join(" "))),
   };
   match result {
     Ok(()) => ExitCode::SUCCESS,

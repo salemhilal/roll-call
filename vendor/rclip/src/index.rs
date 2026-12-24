@@ -51,7 +51,7 @@ pub struct Hooks {
   pub commit_every: u64,
   /// Setting it stops the indexing with a [`Cancelled`] error. What was indexed so far is kept.
   pub cancel: Option<Arc<AtomicBool>>,
-  pub on_event: Option<Box<dyn Fn(Event<'_>)>>,
+  pub on_event: Option<EventHandler>,
 }
 
 impl Default for Hooks {
@@ -59,6 +59,8 @@ impl Default for Hooks {
     Hooks { commit_every: 256, cancel: None, on_event: None }
   }
 }
+
+pub type EventHandler = Box<dyn Fn(Event<'_>)>;
 
 pub enum Event<'a> {
   /// `total` is unknown until the images have been counted.

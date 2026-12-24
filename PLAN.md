@@ -4,7 +4,8 @@ A native Mac app around [rclip](https://github.com/yurijmikhalevich/rclip), whic
 images by what they show. You choose folders, the app keeps them indexed in the background,
 and you search them by text or by example. Everything runs on the Mac.
 
-Status: phase 1 (the spike). What it finds goes in [Spike results](#spike-results).
+Status: phase 1, the spike, works, except that dragging photos out still needs a try by hand.
+See [Spike results](#spike-results).
 
 ## Decisions
 
@@ -32,7 +33,7 @@ From reading 5.1.5:
 One Rust binary, run two ways:
 
 - **The app** searches in-process, on a background thread, with the text model kept loaded.
-- **The indexer** is a second, low-priority copy started with an `index` argument. It
+- **The indexer** is a second, lower-priority copy started with an `index` argument. It
   reports to the app in JSON lines. A crash on a bad file, or a cancellation, stays there.
 
 **The index** is the app's own, separate from the command-line tool's. One database covers
@@ -54,12 +55,10 @@ images, a progress callback, and cancellation.
 | Folder picker | GPUI | Low |
 | Reveal in Finder, launch at login | `NSWorkspace`, `SMAppService` | Low |
 | Folder watching | FSEvents | Low |
-| Menu bar item | `NSStatusItem` with a native menu | Low to medium: the app must run with no windows |
-| Quick Look | `QLPreviewPanel` | Medium: it finds its controller through the responder chain, which GPUI owns |
-| Dragging files out | `NSDraggingSession` | Medium: it starts from GPUI's view during a mouse event |
+| Menu bar item | `NSStatusItem` with a native menu | Low: GPUI apps keep running with no windows |
+| Quick Look | `QLPreviewPanel`, with its three controller methods added to GPUI's window class | Low: works |
+| Dragging files out | GPUI's `external_drag_payload` | Low: GPUI does it, but not yet tried by hand |
 | Apple Photos | PhotoKit | Medium: permissions and iCloud originals |
-
-If Quick Look proves awkward, the fallback is a preview drawn in GPUI.
 
 ### Background indexing
 
@@ -93,4 +92,39 @@ If Quick Look proves awkward, the fallback is a preview drawn in GPUI.
 
 ## Spike results
 
-Not yet run.
+Measured on 2026-12-23 on an M1 Max with 32 GB, with 6,000 photos of 1600 px cropped from
+Sequence's eight sample photos. Real libraries, with bigger files and RAW, will index slower.
+
+| Question | Result |
+| --- | --- |
+| Searching while indexing | No errors in 178 searches; median 32 ms, slowest 91 ms. New photos appear as they're committed |
+| Search speed | About 25 to 45 ms with 6,000 photos, 60 to 70 ms with 506,000 (500,000 of them random vectors) |
+| Loading the text model | 0.2 to 0.3 s, once per launch |
+| Indexing speed | 6,000 photos in 20 s |
+| Memory | App about 530 MB (715 MB peak), most of it the text model. Indexer 160 MB peak |
+| Index size | About 0.9 KB a photo |
+| Force-quitting the app mid-index | The indexer stops, what it had committed is kept, and the index passes SQLite's integrity check |
+| Menu bar item | Shows. Choosing its commands hasn't been tried |
+| Closing and reopening the window | Works; the app keeps running |
+| Quick Look | Works, sent as an action. Its space bar shortcut hasn't been tried |
+| Dragging photos out | Built, not tried |
+
+What changed because of it:
+
+- **Index at "utility" priority, not "background".** Background managed about 27 photos a
+  second against 300. Utility is as fast on an idle Mac and still ranks below apps.
+- **The patched rclip passes its own unit tests** (259, one of them new). They need its
+  `tests/images` and `tests/fixtures`, which the published crate leaves out.
+
+Not tested: iCloud files that aren't downloaded, RAW and HEIC in bulk, unplugged drives, and
+indexing under load from other apps.
+
+### Trying it
+
+```bash
+cargo run --profile quick
+```
+
+Its data is in `~/Library/Application Support/io.salem.rclip-mac`, or in `RCLIP_MAC_DATADIR`
+if that's set. Space previews the selected photo, Command-click shows it in Finder, and
+Command-F goes back to the search field. `rclip-mac bench` times searches.

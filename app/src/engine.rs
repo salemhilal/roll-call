@@ -13,9 +13,9 @@ use rclip::walk::PathFilter;
 pub fn datadir() -> Result<PathBuf> {
   let datadir = match std::env::var_os("RCLIP_MAC_DATADIR") {
     Some(datadir) => PathBuf::from(datadir),
-    None => {
-      std::env::home_dir().context("no home directory")?.join("Library/Application Support/io.salem.rclip-mac")
-    }
+    None => std::env::home_dir()
+      .context("no home directory")?
+      .join("Library/Application Support/io.salem.rclip-mac"),
   };
   std::fs::create_dir_all(&datadir).with_context(|| format!("cannot create {}", datadir.display()))?;
   Ok(datadir)
@@ -35,12 +35,29 @@ impl Engine {
     let db = Db::open(&datadir.join("db.sqlite3"), VectorCacheReset::Allow)?;
     let files = ModelFiles::new(&datadir);
     files.ensure_downloaded()?;
-    Ok(Engine { db, model: Model::new(files, TextQueries::Many), filter: PathFilter::new(&[])? })
+    Ok(Engine {
+      db,
+      model: Model::new(files, TextQueries::Many),
+      filter: PathFilter::new(&[])?,
+    })
   }
 
   /// The best matches in every indexed folder: the index is the app's own, so everything in it is wanted.
   pub fn search(&self, text: &str, limit: usize) -> Result<Vec<SearchResult>, SearchError> {
-    let search = Search { db: &self.db, model: &self.model, filter: &self.filter, directory: "/" };
-    search.search(&Query { query: text, add: &[], subtract: &[] }, limit, None)
+    let search = Search {
+      db: &self.db,
+      model: &self.model,
+      filter: &self.filter,
+      directory: "/",
+    };
+    search.search(
+      &Query {
+        query: text,
+        add: &[],
+        subtract: &[],
+      },
+      limit,
+      None,
+    )
   }
 }

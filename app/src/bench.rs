@@ -19,7 +19,10 @@ fn footprint_mb() -> u64 {
 
 pub fn run(options: &[&str]) -> Result<()> {
   let (flags, mut queries): (Vec<&str>, Vec<&str>) = options.iter().partition(|option| option.starts_with("--"));
-  let seconds: Option<u64> = flags.iter().find_map(|flag| flag.strip_prefix("--seconds=")).and_then(|n| n.parse().ok());
+  let seconds: Option<u64> = flags
+    .iter()
+    .find_map(|flag| flag.strip_prefix("--seconds="))
+    .and_then(|n| n.parse().ok());
   if queries.is_empty() {
     queries = vec!["a yellow taxi", "a flower", "people dancing", "a reflection in water"];
   }
@@ -46,7 +49,12 @@ pub fn run(options: &[&str]) -> Result<()> {
     let at = |share: f64| times[((times.len() - 1) as f64 * share) as usize];
     println!(
       "{} searches, {errors} errors; median {:?}, p95 {:?}, max {:?}; images {:?} -> {:?}",
-      times.len(), at(0.5), at(0.95), at(1.0), counts.first(), counts.last()
+      times.len(),
+      at(0.5),
+      at(0.95),
+      at(1.0),
+      counts.first(),
+      counts.last()
     );
     return Ok(());
   }

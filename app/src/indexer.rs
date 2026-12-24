@@ -20,8 +20,14 @@ use crate::engine::Engine;
 #[derive(Debug, Serialize, Deserialize)]
 #[serde(tag = "event", rename_all = "snake_case")]
 pub enum Message {
-  Progress { scanned: u64, indexed: u64, total: Option<u64> },
-  Warning { message: String },
+  Progress {
+    scanned: u64,
+    indexed: u64,
+    total: Option<u64>,
+  },
+  Warning {
+    message: String,
+  },
   Done,
   Cancelled,
 }
@@ -57,14 +63,28 @@ pub fn run(folder: &str, options: &[&str]) -> Result<()> {
 
   let engine = Engine::open()?;
   let on_event = |event: Event<'_>| match event {
-    Event::Progress { scanned, indexed, total } => send(&Message::Progress { scanned, indexed, total }),
-    Event::Warning(message) => send(&Message::Warning { message: message.to_string() }),
+    Event::Progress {
+      scanned,
+      indexed,
+      total,
+    } => send(&Message::Progress {
+      scanned,
+      indexed,
+      total,
+    }),
+    Event::Warning(message) => send(&Message::Warning {
+      message: message.to_string(),
+    }),
   };
   let options = IndexOptions {
     batch_size: 8,
     max_pixels: Some(imaging::default_max_image_pixels(workers)),
     workers,
-    hooks: Hooks { cancel: Some(cancel), on_event: Some(Box::new(on_event)), ..Hooks::default() },
+    hooks: Hooks {
+      cancel: Some(cancel),
+      on_event: Some(Box::new(on_event)),
+      ..Hooks::default()
+    },
   };
   let encoder = || -> Result<Encoder> {
     let encoder = engine.model.index_encoder()?;
