@@ -1,6 +1,6 @@
 //! What outlives the window: the folders, the collections, the results, and the search thread and indexer process.
 
-use std::collections::{HashMap, HashSet, VecDeque};
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::io::BufRead;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
@@ -32,6 +32,8 @@ use crate::{export, store, upkeep};
 const EXPORTED: Duration = Duration::from_secs(10);
 /// What an earlier run left of photos copied to the clipboard may still be pasted for this long.
 const COPIES_KEPT: Duration = Duration::from_secs(24 * 3600);
+/// How long what's known about an ignored folder is kept, in case that's undone.
+const IGNORED_KEPT: Duration = Duration::from_secs(5 * 60);
 const COPIES: &str = "rclip-mac-copied-";
 const PAUSED: &str = "paused in low power mode";
 pub const UP_TO_DATE: &str = "index up to date";
@@ -61,6 +63,8 @@ pub struct Settings {
   pub unchecked: Vec<String>,
   /// Folders in the added ones that are neither indexed nor searched.
   pub ignored: Vec<String>,
+  /// When those were ignored whose photos are still in the index.
+  pub ignored_at: BTreeMap<String, SystemTime>,
   /// How many photos a search finds, at most.
   pub results: usize,
   pub order: Order,
@@ -87,6 +91,7 @@ impl Default for Settings {
       row_height: 150.0,
       unchecked: Vec::new(),
       ignored: Vec::new(),
+      ignored_at: BTreeMap::new(),
       results: 500,
       order: Order::default(),
       condensed: false,
@@ -221,7 +226,7 @@ pub enum Update {
   Missing(HashMap<String, Missing>),
   /// What was kept about the first folder or catalog is now about the second.
   Moved(String, String, anyhow::Result<()>),
-  /// What was known about removed sources isn't anymore.
+  /// What was known about removed sources or ignored folders isn't anymore.
   Forgotten(anyhow::Result<()>),
   /// Low Power Mode was turned on or off.
   Power,
@@ -242,6 +247,8 @@ pub struct Library {
   moves: VecDeque<(String, String)>,
   /// Sources were removed, and what's known about their photos should be.
   is_forgetting_due: bool,
+  /// The same for ignored folders, other than those ignored just now.
+  is_purge_due: bool,
   /// The indexer mustn't run meanwhile.
   is_changing_index: bool,
   is_low_power: bool,
@@ -656,6 +663,8 @@ impl Library {
       indexing: None,
       moves: VecDeque::new(),
       is_forgetting_due: false,
+      // An earlier run may have ended before that.
+      is_purge_due: !settings.ignored.is_empty(),
       is_changing_index: false,
       is_low_power: false,
       is_asked_for: false,
@@ -1274,6 +1283,7 @@ impl Library {
       if !self.folders.contains(&folder) {
         if self.settings.ignored.contains(&folder) {
           self.settings.ignored.retain(|other| *other != folder);
+          self.settings.ignored_at.remove(&folder);
           self.save_settings();
         }
         self.folders.push(folder.clone());
@@ -1339,6 +1349,7 @@ impl Library {
         // By the clock rather than one long timer, which would stop while the Mac sleeps.
         cx.background_executor().timer(Duration::from_secs(60)).await;
         let checked = this.update(cx, |this, cx| {
+          this.purge_ignored(SystemTime::now());
           if this.is_check_due(SystemTime::now()) {
             this.reindex();
             cx.notify();
@@ -1350,6 +1361,22 @@ impl Library {
       }
     })
     .detach();
+  }
+
+  /// Has what's known about ignored folders forgotten once it's too late to undo that.
+  fn purge_ignored(&mut self, now: SystemTime) {
+    let before = self.settings.ignored_at.len();
+    self.settings.ignored_at.retain(|_, at| {
+      // The clock may have been set back.
+      let since = now.duration_since(*at).unwrap_or_else(|error| error.duration());
+      since < IGNORED_KEPT
+    });
+    if self.settings.ignored_at.len() < before {
+      self.save_settings();
+      self.is_purge_due = true;
+      self.interrupt();
+      self.index_next();
+    }
   }
 
   fn is_check_due(&self, now: SystemTime) -> bool {
@@ -1432,7 +1459,11 @@ impl Library {
     self.queue.retain(|other| other != source);
     self.moves.retain(|(from, _)| from != source);
     self.missing.remove(source);
+    let ignored = &self.settings.ignored;
+    self.settings.ignored_at.retain(|folder, _| ignored.contains(folder));
     self.is_forgetting_due = true;
+    // It may have been in an ignored folder.
+    self.is_purge_due = true;
     let saved =
       store::save(&self.folders, &self.folders_file).and_then(|()| store::save(&self.settings, &self.settings_file));
     self.watch();
@@ -1443,7 +1474,8 @@ impl Library {
     self.search(self.query.clone(), cx);
   }
 
-  /// Leaves a folder out of its sources: it's neither indexed nor searched. What's known about its photos is kept.
+  /// Leaves a folder out of its sources: it's neither indexed nor searched. What's known about its photos is
+  /// forgotten in a while.
   pub fn ignore(&mut self, folder: String, cx: &mut Context<Self>) {
     if self.folders.contains(&folder) || !self.sources.iter().any(|source| source.has_folder(&folder)) {
       self.index_status = if self.folders.contains(&folder) {
@@ -1462,6 +1494,7 @@ impl Library {
       let source = self.sources.iter().find(|source| source.path() == path);
       source.is_some_and(|source| source.has_folder(&folder))
     });
+    self.settings.ignored_at.insert(folder.clone(), SystemTime::now());
     self.settings.ignored.push(folder);
     self.settings.ignored.sort();
     self.save_settings();
@@ -1474,6 +1507,7 @@ impl Library {
 
   pub fn stop_ignoring(&mut self, folder: &str, cx: &mut Context<Self>) {
     self.settings.ignored.retain(|other| other != folder);
+    self.settings.ignored_at.remove(folder);
     self.save_settings();
     self.watch();
     let around = self.sources.iter().filter(|source| source.has_folder(folder));
@@ -1514,6 +1548,10 @@ impl Library {
       .collect();
     upkeep::move_all(&mut self.settings.unchecked, from, to);
     upkeep::move_all(&mut self.settings.ignored, from, to);
+    self.settings.ignored_at = std::mem::take(&mut self.settings.ignored_at)
+      .into_iter()
+      .map(|(folder, at)| (upkeep::moved(&folder, from, to).unwrap_or(folder), at))
+      .collect();
     self.collections.move_photos(from, to);
     self.turns = std::mem::take(&mut self.turns)
       .into_iter()
@@ -1630,14 +1668,26 @@ impl Library {
       self.is_changing_index = true;
       self.index_status = "cleaning up".into();
       let folders = folders.into_iter().flatten().collect();
-      // Searches for photos like a gallery's need to know those.
-      let galleries = self.collections.galleries.iter().flat_map(|gallery| &gallery.photos);
-      let keep = galleries.chain(&self.collections.selects).cloned().collect();
+      let keep = self.collected();
       let updates = self.updates.clone();
       std::thread::spawn(move || {
         let _ = updates.unbounded_send(Update::Forgotten(upkeep::forget_others(&folders, &keep)));
       });
       return;
+    }
+    if std::mem::take(&mut self.is_purge_due) {
+      let ignored = self.to_purge();
+      if !ignored.is_empty() {
+        self.is_changing_index = true;
+        self.index_status = "cleaning up".into();
+        let (sources, keep) = (self.sources.clone(), self.collected());
+        let updates = self.updates.clone();
+        std::thread::spawn(move || {
+          let forgotten = upkeep::forget_ignored(&ignored, &sources, &keep);
+          let _ = updates.unbounded_send(Update::Forgotten(forgotten));
+        });
+        return;
+      }
     }
     if self.queue.is_empty() {
       self.is_asked_for = false;
@@ -1661,6 +1711,21 @@ impl Library {
       }
       Err(error) => self.index_status = format!("Couldn't index {folder}: {error:#}"),
     }
+  }
+
+  /// The ignored folders that it's too late to undo that for.
+  fn to_purge(&self) -> Vec<String> {
+    let ignored = self.settings.ignored.iter();
+    ignored
+      .filter(|folder| !self.settings.ignored_at.contains_key(*folder))
+      .cloned()
+      .collect()
+  }
+
+  /// The photos in Selects and galleries. Searches for photos like those need to know them, wherever they are.
+  fn collected(&self) -> HashSet<String> {
+    let galleries = self.collections.galleries.iter().flat_map(|gallery| &gallery.photos);
+    galleries.chain(&self.collections.selects).cloned().collect()
   }
 
   fn spawn_indexer(&self, folder: &str) -> anyhow::Result<Child> {
@@ -1870,6 +1935,41 @@ mod tests {
       library.remove("/b", cx);
     });
     assert_eq!(load().settings.ignored, ["/a/3", "/a/5"]);
+  }
+
+  #[::gpui::test]
+  fn an_ignored_folder_is_forgotten_unless_thats_undone_soon(cx: &mut ::gpui::TestAppContext) {
+    let directory = tempfile::tempdir().unwrap();
+    let write = |name: &str, json: &str| std::fs::write(directory.path().join(name), json).unwrap();
+    write("folders.json", r#"["/a"]"#);
+    write("settings.json", r#"{"ignored": ["/a/old"]}"#);
+    let load = || Library::load(directory.path(), mpsc::channel().0, unbounded().0).unwrap();
+    let library = cx.new(|_| load());
+    let minutes = |minutes: u64| SystemTime::now() + Duration::from_secs(60 * minutes);
+    library.update(cx, |library, cx| {
+      // Ignored by an earlier run.
+      assert!(library.is_purge_due);
+      library.is_purge_due = false;
+      library.ignore("/a/1".into(), cx);
+      library.ignore("/a/2".into(), cx);
+      library.purge_ignored(minutes(4));
+      assert!(!library.is_purge_due);
+      // It's still possible after opening the app again.
+      assert_eq!(load().to_purge(), ["/a/old"]);
+
+      library.stop_ignoring("/a/1", cx);
+      assert_eq!(library.queue, ["/a"]);
+      library.purge_ignored(minutes(6));
+      assert!(library.is_purge_due);
+      assert_eq!(library.to_purge(), ["/a/2", "/a/old"]);
+      assert_eq!(load().to_purge(), ["/a/2", "/a/old"]);
+
+      // Its photos are indexed again after that.
+      library.queue.clear();
+      library.stop_ignoring("/a/2", cx);
+      assert_eq!(library.queue, ["/a"]);
+      assert_eq!(library.to_purge(), ["/a/old"]);
+    });
   }
 
   #[test]

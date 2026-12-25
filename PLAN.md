@@ -180,8 +180,9 @@ cells each (`saliency.rs`). The last two are scaled so that a percentage is abou
 added (a thread of its own does it, so that searches don't wait). They stay lists in that order.
 
 "Ignore" in a folder's menu leaves it out of indexing and searches; the settings list the ignored folders and have more
-added. What was indexed stays in the index, so that nothing has to be done again if they're no longer ignored. Selects
-and galleries keep their photos from them, and a folder added as a source inside an ignored one counts.
+added. What's known about their photos is forgotten after five minutes, or when the app next opens if it quit before
+that was done, so a folder that's no longer ignored after that is indexed again. Selects and galleries keep their photos
+from them, which the index keeps too, and a folder added as a source inside an ignored one counts.
 
 "Hide blank" hides photos that are all black, and those of only a light table: evenly pale, but for dust and the edges.
 

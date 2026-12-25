@@ -10,7 +10,7 @@ use rclip::db::Db;
 
 use crate::engine;
 use crate::facts::FactsDb;
-use crate::folders::contains;
+use crate::folders::{Source, contains, is_ignored};
 use crate::missing::is_missing;
 
 /// How many of a folder's photos to look for in the place it may have moved to.
@@ -80,6 +80,39 @@ fn forget(db: &Db, facts: &mut FactsDb, folders: &HashSet<String>, keep: &HashSe
   db.commit()?;
   facts.keep_only("/", &known)?;
   if !others.is_empty() {
+    db.compact();
+    facts.compact();
+  }
+  Ok(())
+}
+
+/// Forgets the photos in these ignored folders, other than those to keep. The indexer mustn't be running.
+pub fn forget_ignored(ignored: &[String], sources: &[Source], keep: &HashSet<String>) -> Result<()> {
+  let mut facts = FactsDb::open(&engine::facts_file()?)?;
+  forget_in(&engine::open_index()?, &mut facts, ignored, sources, keep)
+}
+
+fn forget_in(
+  db: &Db,
+  facts: &mut FactsDb,
+  ignored: &[String],
+  sources: &[Source],
+  keep: &HashSet<String>,
+) -> Result<()> {
+  let mut has_forgotten = false;
+  for folder in ignored {
+    let mut photos = db.filepaths(folder)?;
+    photos.extend(db.deleted_filepaths(folder)?);
+    let is_known = |photo: &String| keep.contains(photo) || !is_ignored(photo, ignored, sources);
+    let (known, others): (HashSet<String>, HashSet<String>) = photos.into_iter().partition(is_known);
+    for photo in &others {
+      db.forget(photo)?;
+    }
+    db.commit()?;
+    facts.keep_only(folder, &known)?;
+    has_forgotten |= !others.is_empty();
+  }
+  if has_forgotten {
     db.compact();
     facts.compact();
   }
@@ -269,6 +302,28 @@ mod tests {
     let keep = HashSet::from([kept.path("b/4.jpg")]);
     forget(&kept.db, &mut kept.facts, &folders, &keep).unwrap();
     assert_eq!(kept.known(), ["a/1.jpg", "a/in/2.jpg", "b/4.jpg", "b/in/6.jpg"]);
+  }
+
+  #[test]
+  fn forgets_ignored_folders_but_not_whats_kept_or_added_in_them() {
+    let mut kept = Kept::new(&[
+      "a/1.jpg",
+      "a/in/2.jpg",
+      "a/in/3.jpg",
+      "a/in/own/4.jpg",
+      "a/in 2/5.jpg",
+      "a/in/6.jpg",
+    ]);
+    kept.db.mark_deleted(&kept.path("a/in/6.jpg")).unwrap();
+    kept.db.commit().unwrap();
+    let sources = ["a", "a/in/own"].map(|folder| Source::Folder(kept.path(folder)));
+    let keep = HashSet::from([kept.path("a/in/3.jpg")]);
+    let ignored = [kept.path("a/in")];
+    forget_in(&kept.db, &mut kept.facts, &ignored, &sources, &keep).unwrap();
+    assert_eq!(
+      kept.known(),
+      ["a/1.jpg", "a/in 2/5.jpg", "a/in/3.jpg", "a/in/own/4.jpg"]
+    );
   }
 
   #[test]
