@@ -5,6 +5,7 @@ use std::path::Path;
 use std::sync::Arc;
 
 use crate::catalog::Catalog;
+use crate::photos_library::is_library;
 
 #[derive(Clone, Debug)]
 pub enum Source {
@@ -20,9 +21,9 @@ impl Source {
     }
   }
 
-  fn contains(&self, photo: &str) -> bool {
+  pub fn contains(&self, photo: &str) -> bool {
     match self {
-      Source::Folder(path) => contains(path, photo),
+      Source::Folder(path) => holds(path, photo),
       Source::Catalog(catalog) => catalog.contains(photo),
     }
   }
@@ -46,11 +47,20 @@ impl Source {
     }
   }
 
+  /// Where the photo is shown, which is where it is, but for those of an Apple Photos library.
+  pub fn shown<'a>(&'a self, photo: &'a str) -> &'a str {
+    match self {
+      Source::Catalog(catalog) => catalog.shown(photo).unwrap_or(photo),
+      Source::Folder(_) => photo,
+    }
+  }
+
   /// The photo's path from the folder it was found through, if it's in this.
-  pub fn shorten<'a>(&self, photo: &'a str) -> Option<&'a str> {
+  pub fn shorten<'a>(&'a self, photo: &'a str) -> Option<&'a str> {
     if !self.contains(photo) {
       return None;
     }
+    let photo = self.shown(photo);
     self.roots().into_iter().find_map(|(_, root)| relative(photo, root))
   }
 
@@ -58,6 +68,7 @@ impl Source {
   fn roots(&self) -> Vec<(Option<&str>, &str)> {
     match self {
       Source::Folder(path) => vec![(None, path)],
+      Source::Catalog(catalog) if catalog.is_library() => vec![(None, &catalog.path)],
       Source::Catalog(catalog) => catalog
         .roots
         .iter()
@@ -77,10 +88,10 @@ pub struct Place {
 
 impl Place {
   pub fn contains(&self, sources: &[Source], photo: &str) -> bool {
-    (self.folder == self.source || contains(&self.folder, photo))
-      && sources
-        .iter()
-        .any(|source| source.path() == self.source && source.contains(photo))
+    let mut sources = sources.iter().filter(|source| source.path() == self.source);
+    sources.any(|source| {
+      (self.folder == self.source || contains(&self.folder, source.shown(photo))) && source.contains(photo)
+    })
   }
 }
 
@@ -115,6 +126,11 @@ fn relative<'a>(photo: &'a str, folder: &str) -> Option<&'a str> {
 
 pub fn contains(folder: &str, photo: &str) -> bool {
   relative(photo, folder).is_some()
+}
+
+/// The same, unless there's an Apple Photos library between them: its photos are only that's.
+pub fn holds(folder: &str, photo: &str) -> bool {
+  relative(photo, folder).is_some_and(|rest| !Path::new(rest).ancestors().skip(1).any(is_library))
 }
 
 impl Node {
@@ -157,7 +173,7 @@ pub fn tree(
     for (photo, is_selected) in results.chain(selected).filter(|(photo, _)| source.contains(photo)) {
       let inside = roots
         .iter()
-        .filter_map(|(name, root)| Some((name, root, relative(photo, root)?)));
+        .filter_map(|(name, root)| Some((name, root, relative(source.shown(photo), root)?)));
       let Some((name, root, rest)) = inside.max_by_key(|(_, root, _)| root.len()) else {
         top.add(std::iter::empty(), is_selected);
         continue;
@@ -172,9 +188,14 @@ pub fn tree(
       top.add(root.into_iter().chain(inside), is_selected);
     }
     let path = source.path().to_string();
-    let name = Path::new(&path)
-      .file_name()
-      .map_or(path.clone(), |name| name.to_string_lossy().into_owned());
+    let name = Path::new(&path);
+    // Photos doesn't show what its libraries end in either.
+    let name = if is_library(name) {
+      name.file_stem()
+    } else {
+      name.file_name()
+    };
+    let name = name.map_or(path.clone(), |name| name.to_string_lossy().into_owned());
     add_rows(
       &top,
       Place {
@@ -235,7 +256,7 @@ pub fn nearest_shown(place: &Place, sources: &[Source], results: &[String]) -> O
       place.folder = place.source.clone();
     } else if results
       .iter()
-      .any(|photo| contains(&place.folder, photo) && source.contains(photo))
+      .any(|photo| contains(&place.folder, source.shown(photo)) && source.contains(photo))
     {
       break;
     } else {
@@ -247,13 +268,13 @@ pub fn nearest_shown(place: &Place, sources: &[Source], results: &[String]) -> O
 
 /// Whether the photo is in an ignored folder. Folders added inside one of those aren't ignored.
 pub fn is_ignored(photo: &str, ignored: &[String], sources: &[Source]) -> bool {
-  let around = ignored.iter().filter(|folder| contains(folder, photo));
+  let around = ignored.iter().filter(|folder| holds(folder, photo));
   let Some(innermost) = around.map(String::len).max() else {
     return false;
   };
   !sources
     .iter()
-    .any(|source| matches!(source, Source::Folder(path) if path.len() > innermost && contains(path, photo)))
+    .any(|source| matches!(source, Source::Folder(path) if path.len() > innermost && holds(path, photo)))
 }
 
 /// Whether searches should find the photo: if the innermost added folder around it is checked, or a checked catalog
@@ -262,7 +283,7 @@ pub fn is_wanted(photo: &str, checked: &[Source], unchecked: &[Source]) -> bool 
   let innermost = |sources: &[Source]| {
     let folders = sources
       .iter()
-      .filter(|source| matches!(source, Source::Folder(path) if contains(path, photo)));
+      .filter(|source| matches!(source, Source::Folder(path) if holds(path, photo)));
     folders.map(|source| source.path().len()).max()
   };
   innermost(checked) > innermost(unchecked)
@@ -275,6 +296,7 @@ pub fn is_wanted(photo: &str, checked: &[Source], unchecked: &[Source]) -> bool 
 mod tests {
   use super::*;
   use crate::catalog;
+  use crate::photos_library;
 
   fn strings(strings: &[&str]) -> Vec<String> {
     strings.iter().map(|string| string.to_string()).collect()
@@ -403,6 +425,41 @@ mod tests {
       nearest_shown(&place("/lr", "/lr/2024"), &added, &results[1..]),
       Some(place("/lr", "/lr/2024"))
     );
+  }
+
+  #[test]
+  fn a_photos_library_shows_its_photos_by_month_and_keeps_them_to_itself() {
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("Mine.photoslibrary");
+    photos_library::tests::write(&path);
+    let (outside, path) = (directory.path().to_str().unwrap(), path.to_str().unwrap());
+    let library = Source::Catalog(Catalog::load(path, directory.path()).unwrap().into());
+    let photo = |letter| {
+      let id = photos_library::tests::an_id(letter);
+      format!(
+        "{path}/originals/{letter}/{id}.{}",
+        if letter == 'A' { "heic" } else { "jpeg" }
+      )
+    };
+    let results = [photo('A')];
+    let added = [folder(outside), library.clone()];
+    let rows = tree(&added, &[], &results, &[], Some(&HashSet::new()));
+    let lines: Vec<_> = rows[1..].iter().map(|row| (row.depth, &*row.name, row.count)).collect();
+    assert_eq!(rows[0].count, 0);
+    assert_eq!(lines, [(0, "Mine", 1), (1, "2023", 1), (2, "12", 1)]);
+    assert!(rows[3].place.contains(&added, &results[0]));
+    assert_eq!(library.shorten(&results[0]), Some("2023/12/IMG_1.heic"));
+    assert_eq!(
+      nearest_shown(&rows[3].place, &added, &results),
+      Some(rows[3].place.clone())
+    );
+    // Whatever the folder around it says.
+    let around = std::slice::from_ref(&added[0]);
+    assert!(is_wanted(&results[0], std::slice::from_ref(&library), around));
+    assert!(!is_wanted(&results[0], around, std::slice::from_ref(&library)));
+    // One in the trash isn't anywhere.
+    assert!(!is_wanted(&photo('D'), &added, &[]));
+    assert!(!is_ignored(&results[0], &[outside.into()], &added));
   }
 
   #[test]

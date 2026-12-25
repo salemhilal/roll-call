@@ -12,6 +12,7 @@ use crate::engine;
 use crate::facts::FactsDb;
 use crate::folders::{Source, contains, is_ignored};
 use crate::missing::is_missing;
+use crate::photos_library::is_library;
 
 /// How many of a folder's photos to look for in the place it may have moved to.
 const LOOKED_FOR: usize = 200;
@@ -68,8 +69,19 @@ pub fn forget_others(folders: &HashSet<String>, keep: &HashSet<String>) -> Resul
 
 fn forget(db: &Db, facts: &mut FactsDb, folders: &HashSet<String>, keep: &HashSet<String>) -> Result<()> {
   let is_known = |photo: &String| {
-    let mut around = Path::new(photo).ancestors().skip(1);
-    keep.contains(photo) || around.any(|folder| folder.to_str().is_some_and(|folder| folders.contains(folder)))
+    if keep.contains(photo) {
+      return true;
+    }
+    for folder in Path::new(photo).ancestors().skip(1) {
+      if folder.to_str().is_some_and(|folder| folders.contains(folder)) {
+        return true;
+      }
+      // What's in an Apple Photos library isn't in the folders around it.
+      if is_library(folder) {
+        return false;
+      }
+    }
+    false
   };
   let mut photos = db.filepaths("/")?;
   photos.extend(db.deleted_filepaths("/")?);
@@ -295,7 +307,15 @@ mod tests {
 
   #[test]
   fn forgets_what_no_source_has() {
-    let mut kept = Kept::new(&["a/1.jpg", "a/in/2.jpg", "ab/3.jpg", "b/4.jpg", "b/5.jpg", "b/in/6.jpg"]);
+    let mut kept = Kept::new(&[
+      "a/1.jpg",
+      "a/in/2.jpg",
+      "ab/3.jpg",
+      "b/4.jpg",
+      "b/5.jpg",
+      "b/in/6.jpg",
+      "a/x.photoslibrary/originals/7.jpg",
+    ]);
     kept.db.mark_deleted(&kept.path("b/5.jpg")).unwrap();
     kept.db.commit().unwrap();
     let folders = HashSet::from([kept.path("a"), kept.path("b/in")]);

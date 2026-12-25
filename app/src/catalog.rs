@@ -1,7 +1,10 @@
+//! The photos that another app keeps track of: a Lightroom Classic catalog, or an Apple Photos library, which
+//! `photos_library` reads.
+//!
 //! Reading which photos a Lightroom Classic catalog holds. The catalog itself is never opened, because Lightroom may be
 //! using it: SQLite reads a copy, which takes no time or space on the same disk.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::time::SystemTime;
 
@@ -10,11 +13,12 @@ use rclip::walk::PathFilter;
 use rusqlite::{Connection, OpenFlags};
 
 use crate::folders::contains;
+use crate::photos_library::{self, is_library};
 
 pub fn is_catalog(path: &str) -> bool {
-  Path::new(path)
-    .extension()
-    .is_some_and(|extension| extension.eq_ignore_ascii_case("lrcat"))
+  let path = Path::new(path);
+  let is_lightroom = |extension: &std::ffi::OsStr| extension.eq_ignore_ascii_case("lrcat");
+  is_library(path) || path.extension().is_some_and(is_lightroom)
 }
 
 /// A folder at the top of Lightroom's Folders panel.
@@ -32,6 +36,9 @@ pub struct Catalog {
   photos: HashSet<String>,
   /// The folders that hold its photos.
   folders: Vec<String>,
+  /// For an Apple Photos library, its photos, and where each one is shown: in a folder for its month, with the name it
+  /// was taken with. The files themselves have neither.
+  names: HashMap<String, String>,
 }
 
 /// The photo's path without the extension: Lightroom lists a RAW file and the JPEG shot with it as one photo, under the
@@ -58,6 +65,9 @@ impl Catalog {
   pub fn load(path: &str, scratch: &Path) -> Result<Self> {
     std::fs::create_dir_all(scratch)?;
     let copies = tempfile::tempdir_in(scratch)?;
+    if is_library(Path::new(path)) {
+      return photos_library::load(path, copies.path()).with_context(|| format!("cannot read {path}"));
+    }
     let copy = copy(Path::new(path), copies.path()).with_context(|| format!("cannot read {path}"))?;
     Self::read(path, &copy).with_context(|| format!("cannot read {path}"))
   }
@@ -94,10 +104,50 @@ impl Catalog {
       roots,
       photos,
       folders,
+      names: HashMap::new(),
     })
   }
 
+  pub fn of_library(path: &str, names: HashMap<String, String>, folders: HashSet<String>) -> Self {
+    let mut folders: Vec<String> = folders.into_iter().collect();
+    folders.sort();
+    Catalog {
+      path: path.to_string(),
+      names,
+      folders,
+      ..Default::default()
+    }
+  }
+
+  pub fn is_library(&self) -> bool {
+    is_library(Path::new(&self.path))
+  }
+
+  /// Where a photo of an Apple Photos library is shown.
+  pub fn shown(&self, photo: &str) -> Option<&str> {
+    self.names.get(photo).map(String::as_str)
+  }
+
+  /// Which of these photos of an Apple Photos library have another file now, because they were edited, and which.
+  pub fn now(&self, photos: &[String]) -> HashMap<String, String> {
+    let is_old = |photo: &&String| contains(&self.path, photo) && !self.names.contains_key(*photo);
+    let old: Vec<&String> = photos.iter().filter(is_old).collect();
+    if old.is_empty() {
+      return HashMap::new();
+    }
+    let now: HashMap<&str, &String> = self
+      .names
+      .keys()
+      .filter_map(|photo| Some((photos_library::id(photo)?, photo)))
+      .collect();
+    let now = |photo: &String| Some((photo.clone(), now.get(photos_library::id(photo)?)?.to_string()));
+    old.into_iter().filter_map(now).collect()
+  }
+
   pub fn contains(&self, photo: &str) -> bool {
+    if self.is_library() {
+      return self.names.contains_key(photo);
+    }
     self.photos.contains(&key(photo))
   }
 
@@ -107,7 +157,7 @@ impl Catalog {
   }
 
   pub fn len(&self) -> usize {
-    self.photos.len()
+    self.photos.len() + self.names.len()
   }
 
   /// The folders to index so that all its photos are: those that hold photos, without the ones inside another that
@@ -128,9 +178,9 @@ fn trimmed(path: String) -> String {
   path.trim_end_matches('/').to_string()
 }
 
-/// Copies the catalog and its write-ahead log, which holds the latest changes while Lightroom is open. Tries again if
-/// Lightroom writes to them in the meantime, since then they may not fit together.
-fn copy(catalog: &Path, folder: &Path) -> Result<PathBuf> {
+/// Copies the catalog and its write-ahead log, which holds the latest changes while the app is open. Tries again if
+/// the app writes to them in the meantime, since then they may not fit together.
+pub fn copy(catalog: &Path, folder: &Path) -> Result<PathBuf> {
   let mut log = catalog.as_os_str().to_owned();
   log.push("-wal");
   let log = PathBuf::from(log);
@@ -157,7 +207,7 @@ fn copy(catalog: &Path, folder: &Path) -> Result<PathBuf> {
     }
     std::thread::sleep(std::time::Duration::from_millis(300));
   }
-  bail!("Lightroom keeps writing to it")
+  bail!("its app keeps writing to it")
 }
 
 #[cfg(test)]

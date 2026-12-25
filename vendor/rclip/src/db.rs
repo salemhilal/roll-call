@@ -261,6 +261,11 @@ impl Db {
     Ok(statement.query_row([filepath], |row| row.get(0)).optional()?)
   }
 
+  /// Replaces an image's embedding with one of it turned, as `vector::encode` stores it.
+  pub fn set_vector(&self, filepath: &str, vector: &[u8]) -> Result<()> {
+    self.write("UPDATE images SET vector = ?2 WHERE filepath = ?1", params![filepath, vector])
+  }
+
   /// Returns the space of removed images, unless something else is using the index.
   pub fn compact(&self) {
     let _ = self.connection.execute_batch("VACUUM");

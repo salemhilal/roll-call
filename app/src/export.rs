@@ -34,26 +34,31 @@ pub struct Exported {
   pub failed: Vec<String>,
 }
 
+/// A photo to export.
+#[derive(Clone, Debug)]
+pub struct Item {
+  pub photo: String,
+  /// Quarter turns clockwise that it's shown at.
+  pub turns: u8,
+  /// What to call its file.
+  pub name: String,
+}
+
 /// Copies the photos into a new folder at `folder`, or beside it as "name 2" if something is there already.
 /// Photos with the same name get numbers too. Nothing is ever replaced. `progress` hears how many are done. The photos
 /// come with the quarter turns they're shown at, which only JPEGs get: copies are the files as they are.
-pub fn export(
-  photos: &[(String, u8)],
-  folder: &Path,
-  options: Options,
-  mut progress: impl FnMut(usize),
-) -> Result<Exported> {
+pub fn export(photos: &[Item], folder: &Path, options: Options, mut progress: impl FnMut(usize)) -> Result<Exported> {
   let folder = create(folder).with_context(|| format!("cannot create {}", folder.display()))?;
   let mut exported = Exported {
     folder,
     files: Vec::new(),
     failed: Vec::new(),
   };
-  for (index, (photo, turns)) in photos.iter().enumerate() {
+  for (index, item) in photos.iter().enumerate() {
     progress(index);
-    match save(Path::new(photo), *turns, &exported.folder, options) {
+    match save(item, &exported.folder, options) {
       Ok(file) => exported.files.push(file),
-      Err(error) => exported.failed.push(format!("{photo}: {error:#}")),
+      Err(error) => exported.failed.push(format!("{}: {error:#}", item.photo)),
     }
   }
   Ok(exported)
@@ -73,15 +78,16 @@ fn create(folder: &Path) -> Result<PathBuf> {
   }
 }
 
-fn save(photo: &Path, turns: u8, folder: &Path, options: Options) -> Result<PathBuf> {
-  let mut name = PathBuf::from(photo.file_name().context("not a file")?);
+fn save(item: &Item, folder: &Path, options: Options) -> Result<PathBuf> {
+  let photo = Path::new(&item.photo);
+  let mut name = PathBuf::from(&item.name);
   if options.jpeg {
     name.set_extension("jpg");
   }
   // Under another name until it's whole, so that half a photo never looks like one.
   let partial = folder.join(".copying");
   let saved = if options.jpeg {
-    thumbs::save_jpeg(photo, options.longest, turns, &partial)
+    thumbs::save_jpeg(photo, options.longest, item.turns, &partial)
   } else {
     std::fs::copy(photo, &partial).map(|_| ()).map_err(Into::into)
   };
@@ -121,6 +127,11 @@ fn free(path: &Path) -> Result<PathBuf> {
 mod tests {
   use super::*;
 
+  fn item(photo: String, turns: u8) -> Item {
+    let name = photo.rsplit('/').next().unwrap().to_string();
+    Item { photo, turns, name }
+  }
+
   #[test]
   fn copies_into_a_new_folder_and_replaces_nothing() {
     let directory = tempfile::tempdir().unwrap();
@@ -133,7 +144,7 @@ mod tests {
     std::fs::write(path("b/1.JPG"), "b").unwrap();
     std::fs::write(path("Trip/1.jpg"), "mine").unwrap();
     let mut steps = Vec::new();
-    let photos = [photo("a/1.jpg"), photo("gone.jpg"), photo("b/1.JPG")].map(|photo| (photo, 1));
+    let photos = [photo("a/1.jpg"), photo("gone.jpg"), photo("b/1.JPG")].map(|photo| item(photo, 1));
     let originals = Options {
       jpeg: false,
       ..Default::default()
@@ -179,11 +190,11 @@ mod tests {
     std::fs::rename(path("small.jpg"), path("small.JPEG")).unwrap();
     std::fs::write(path("broken.jpg"), "not a photo").unwrap();
     let photos = [
-      (photo("wide.jpg"), 0),
-      (photo("tall.jpg"), 0),
-      (photo("wide.jpg"), 1),
-      (photo("small.JPEG"), 0),
-      (photo("broken.jpg"), 0),
+      item(photo("wide.jpg"), 0),
+      item(photo("tall.jpg"), 0),
+      item(photo("wide.jpg"), 1),
+      item(photo("small.JPEG"), 0),
+      item(photo("broken.jpg"), 0),
     ];
     let options = Options {
       jpeg: true,

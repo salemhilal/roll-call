@@ -29,13 +29,14 @@ impl Order {
   }
 }
 
-/// Puts photos in the same folder together. The folder with the best match comes first, and so does its best match.
-pub fn by_folder(photos: Vec<String>) -> Vec<String> {
+/// Puts photos that are `shown` in the same folder together. The folder with the best match comes first, and so does its best match.
+pub fn by_folder(photos: Vec<String>, shown: impl Fn(&str) -> String) -> Vec<String> {
   let mut places = HashMap::new();
   let mut folders: Vec<Vec<String>> = Vec::new();
   for photo in photos {
-    let folder = photo.rsplit_once('/').map_or("", |(folder, _)| folder);
-    let place = *places.entry(folder.to_string()).or_insert_with(|| {
+    let mut folder = shown(&photo);
+    folder.truncate(folder.rfind('/').unwrap_or(0));
+    let place = *places.entry(folder).or_insert_with(|| {
       folders.push(Vec::new());
       folders.len() - 1
     });
@@ -181,7 +182,7 @@ mod tests {
   fn keeps_folders_together_with_the_best_match_first() {
     let photos = ["/a/3.jpg", "/b/1.jpg", "/a/in/1.jpg", "/a/1.jpg", "/b/2.jpg"];
     assert_eq!(
-      by_folder(photos.map(String::from).into()),
+      by_folder(photos.map(String::from).into(), |photo| photo.to_string()),
       ["/a/3.jpg", "/a/1.jpg", "/b/1.jpg", "/b/2.jpg", "/a/in/1.jpg"]
     );
   }

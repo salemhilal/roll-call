@@ -17,9 +17,9 @@ use serde::{Deserialize, Serialize};
 use crate::catalog::{Catalog, is_catalog};
 use crate::engine::{self, Engine};
 use crate::facts::{Enough, FactsDb};
-use crate::folders::contains;
+use crate::folders::{contains, holds};
 use crate::missing::is_missing;
-use crate::{store, upkeep};
+use crate::{store, upkeep, upright};
 
 /// What the indexer tells the app.
 #[derive(Debug, Serialize, Deserialize)]
@@ -32,6 +32,11 @@ pub enum Message {
   },
   /// How many photos the filters know about.
   Facts {
+    done: usize,
+    total: usize,
+  },
+  /// How many new photos have been looked at to see which way up they are.
+  Rotations {
     done: usize,
     total: usize,
   },
@@ -70,14 +75,17 @@ fn without(folder: &str, ignored: &[String]) -> Result<PathFilter> {
 
 /// Indexes a folder, or the photos of a Lightroom catalog. `options`: `--workers=N` sets the decoding threads, and
 /// `--facts` also works out what the filters need to know about each photo, so that searches don't have to.
+/// `--upright` finds out which way up photos are that don't say so.
 /// `--ignore=FOLDER`, any number of times, leaves out a folder inside. What was indexed there before stays in the index.
 pub fn run(source: &str, options: &[&str]) -> Result<()> {
   let (mut workers, mut facts, mut ignored) = (4, false, Vec::new());
+  let mut rotations = false;
   for option in options {
     match option.split_once('=') {
       Some(("--workers", count)) => workers = count.parse()?,
       Some(("--ignore", folder)) => ignored.push(folder.to_string()),
       None if *option == "--facts" => facts = true,
+      None if *option == "--upright" => rotations = true,
       _ => bail!("unknown option {option}"),
     }
   }
@@ -92,14 +100,15 @@ pub fn run(source: &str, options: &[&str]) -> Result<()> {
   let filter = PathFilter::new(&[])?;
   let catalog = is_catalog(source)
     .then(|| Catalog::load(source, &engine::scratch()?))
-    .transpose()?;
+    .transpose()?
+    .map(Arc::new);
   let mut folders = match &catalog {
     Some(catalog) => catalog.folders_to_index(&filter),
     None => vec![source.to_string()],
   };
   if catalog.is_some() {
     // A folder that was added itself isn't ignored, whatever it's in.
-    folders.retain(|folder| !ignored.iter().any(|other| other == folder || contains(other, folder)));
+    folders.retain(|folder| !ignored.iter().any(|other| other == folder || holds(other, folder)));
     if folders.is_empty() {
       send(&Message::Done);
       return Ok(());
@@ -141,6 +150,11 @@ pub fn run(source: &str, options: &[&str]) -> Result<()> {
       message: message.to_string(),
     }),
   };
+  // A Photos library also has the files of hidden and deleted photos, which are nobody's business.
+  let library = catalog.clone().filter(|catalog| catalog.is_library());
+  let wanted = library
+    .clone()
+    .map(|library| -> index::Wanted { Box::new(move |photo| library.contains(photo)) });
   let options = IndexOptions {
     batch_size: 8,
     max_pixels: Some(imaging::default_max_image_pixels(workers)),
@@ -148,6 +162,7 @@ pub fn run(source: &str, options: &[&str]) -> Result<()> {
     hooks: Hooks {
       cancel: Some(Arc::clone(&cancel)),
       on_event: Some(Box::new(on_event)),
+      wanted,
       ..Hooks::default()
     },
   };
@@ -159,6 +174,12 @@ pub fn run(source: &str, options: &[&str]) -> Result<()> {
     };
     match index::ensure_index(&engine.db, encoder, &without(folder, &ignored)?, folder, &options) {
       Ok(()) => {
+        if library.is_some() {
+          for photo in engine.db.deleted_filepaths(folder)? {
+            engine.db.forget(&photo)?;
+          }
+          engine.db.commit()?;
+        }
         upkeep::drop_gone(&engine.db, &mut facts_db, folder, folder, &elsewhere)?;
       }
       Err(error) if error.is::<Cancelled>() => {
@@ -181,7 +202,7 @@ pub fn run(source: &str, options: &[&str]) -> Result<()> {
     }
   }
 
-  if facts {
+  if facts || rotations {
     let mut photos = Vec::new();
     for folder in &folders {
       let ignored: Vec<_> = ignored.iter().filter(|other| contains(folder, other)).collect();
@@ -190,8 +211,16 @@ pub fn run(source: &str, options: &[&str]) -> Result<()> {
       photos.extend(inside);
     }
     photos.retain(|photo| catalog.as_ref().is_none_or(|catalog| catalog.contains(photo)));
+    if rotations {
+      let turned = store::load(&engine::datadir()?.join("turns.json"))?;
+      let progress = |done, total| send(&Message::Rotations { done, total });
+      if !upright::find(&engine, &mut facts_db, &photos, &turned, workers, &cancel, progress)? {
+        send(&Message::Cancelled);
+        return Ok(());
+      }
+    }
     let mut done = 0;
-    for some in photos.chunks(64) {
+    for some in photos.chunks(64).take_while(|_| facts) {
       if cancel.load(Ordering::Relaxed) {
         send(&Message::Cancelled);
         return Ok(());

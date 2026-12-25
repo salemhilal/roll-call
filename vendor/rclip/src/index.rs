@@ -52,14 +52,17 @@ pub struct Hooks {
   /// Setting it stops the indexing with a [`Cancelled`] error. What was indexed so far is kept.
   pub cancel: Option<Arc<AtomicBool>>,
   pub on_event: Option<EventHandler>,
+  /// Images it returns false for are passed over, and marked as deleted if they were indexed before.
+  pub wanted: Option<Wanted>,
 }
 
 impl Default for Hooks {
   fn default() -> Self {
-    Hooks { commit_every: 256, cancel: None, on_event: None }
+    Hooks { commit_every: 256, cancel: None, on_event: None, wanted: None }
   }
 }
 
+pub type Wanted = Box<dyn Fn(&str) -> bool>;
 pub type EventHandler = Box<dyn Fn(Event<'_>)>;
 
 pub enum Event<'a> {
@@ -291,6 +294,9 @@ impl Indexer<'_> {
   }
 
   fn scan(&mut self, entry: FileEntry, jobs: &Sender<Job>, in_flight: &mut usize) -> Result<()> {
+    if self.options.hooks.wanted.as_ref().is_some_and(|wanted| !wanted(&entry.path)) {
+      return Ok(());
+    }
     self.progress.inc(1);
     if self.scanned.is_multiple_of(COMMIT_EVERY) {
       self.db.commit()?;

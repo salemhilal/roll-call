@@ -14,10 +14,13 @@ use objc2_core_graphics::{
   CGImageByteOrderInfo, kCGColorSpaceSRGB,
 };
 use objc2_image_io::{
-  CGImageDestination, CGImageSource, kCGImageDestinationLossyCompressionQuality, kCGImagePropertyOrientation,
-  kCGImagePropertyPixelHeight, kCGImagePropertyPixelWidth, kCGImageSourceCreateThumbnailFromImageAlways,
-  kCGImageSourceCreateThumbnailWithTransform, kCGImageSourceThumbnailMaxPixelSize,
+  CGImageDestination, CGImageSource, kCGImageDestinationLossyCompressionQuality, kCGImagePropertyExifDictionary,
+  kCGImagePropertyExifExposureTime, kCGImagePropertyOrientation, kCGImagePropertyPixelHeight,
+  kCGImagePropertyPixelWidth, kCGImageSourceCreateThumbnailFromImageAlways, kCGImageSourceCreateThumbnailWithTransform,
+  kCGImageSourceThumbnailMaxPixelSize,
 };
+
+use crate::upright::Tag;
 
 /// Photos read at one size, keeping those used last.
 pub struct Images {
@@ -263,13 +266,44 @@ fn bitmap(pixels: &mut [u8], w: usize, h: usize) -> Option<CFRetained<CGContext>
   }
 }
 
-/// Width and height, upright, from the file's header.
-pub fn size(path: &Path) -> Option<(u32, u32)> {
+fn properties(path: &Path) -> Option<CFRetained<CFDictionary<CFString, CFType>>> {
   let url = CFURL::from_file_path(path)?;
   // SAFETY: no options, and index 0 is the first image.
   let properties = unsafe { CGImageSource::with_url(&url, None)?.properties_at_index(0, None) }?;
   // SAFETY: image properties are keyed by strings.
-  let properties: CFRetained<CFDictionary<CFString, CFType>> = unsafe { CFRetained::cast_unchecked(properties) };
+  Some(unsafe { CFRetained::cast_unchecked(properties) })
+}
+
+/// What the file says about which way up the photo is. Cameras tell how long they exposed it, and scanners don't.
+pub fn tag(path: &Path) -> Tag {
+  let Some(properties) = properties(path) else {
+    return Tag::None;
+  };
+  // SAFETY: constant strings.
+  let (orientation, exif, exposure) = unsafe {
+    (
+      kCGImagePropertyOrientation,
+      kCGImagePropertyExifDictionary,
+      kCGImagePropertyExifExposureTime,
+    )
+  };
+  let orientation = properties
+    .get(orientation)
+    .and_then(|value| value.downcast_ref::<CFNumber>()?.as_i32());
+  let exif = properties
+    .get(exif)
+    .and_then(|value| value.downcast::<CFDictionary>().ok());
+  let is_from_camera = exif.is_some_and(|exif| {
+    // SAFETY: it's keyed by strings, as all image properties are.
+    let exif: CFRetained<CFDictionary<CFString, CFType>> = unsafe { CFRetained::cast_unchecked(exif) };
+    exif.get(exposure).is_some()
+  });
+  Tag::new(orientation.and_then(|value| u32::try_from(value).ok()), is_from_camera)
+}
+
+/// Width and height, upright, from the file's header.
+pub fn size(path: &Path) -> Option<(u32, u32)> {
+  let properties = properties(path)?;
   let number = |key: &CFString| properties.get(key)?.downcast_ref::<CFNumber>()?.as_f64();
   // SAFETY: constant strings.
   let (width, height, orientation) = unsafe {

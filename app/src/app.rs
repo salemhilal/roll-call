@@ -11,8 +11,8 @@ use crate::login::LoginItem;
 use crate::native::{MenuBarItem, MenuCommand};
 use crate::style;
 use crate::window::{
-  self, AddCatalog, AddFolder, CloseViewer, Copy, CopyPath, FocusGrid, SearchWindow, SelectAll, SelectRight,
-  ShowInFinder, ToggleSearch, ToggleSelect, ToggleStack, ToggleViewer, TurnLeft, TurnRight,
+  self, AddCatalog, AddFolder, AddPhotosLibrary, CloseViewer, Copy, CopyPath, FocusGrid, SearchWindow, SelectAll,
+  SelectRight, ShowInFinder, ToggleSearch, ToggleSelect, ToggleStack, ToggleViewer, TurnLeft, TurnRight,
 };
 
 actions!(rclip_mac, [Quit, CloseWindow, ShowSettings, UpdateIndex]);
@@ -129,6 +129,7 @@ pub fn run(in_background: bool) {
       Menu::new("File").items([
         MenuItem::action("Add Folder…", AddFolder),
         MenuItem::action("Add Lightroom Catalog…", AddCatalog),
+        MenuItem::action("Add Apple Photos Library", AddPhotosLibrary),
         MenuItem::separator(),
         MenuItem::action("Close", CloseWindow),
       ]),

@@ -120,7 +120,10 @@ fn places(sources: &[Source], filter: &PathFilter) -> BTreeSet<Watched> {
     match source {
       Source::Folder(path) => add(path, false),
       Source::Catalog(catalog) => {
-        add(&catalog.path, true);
+        // Photos writes to its database all the time, but a new or edited photo is also a new file.
+        if !catalog.is_library() {
+          add(&catalog.path, true);
+        }
         for folder in catalog.folders_to_index(filter) {
           add(&folder, false);
         }

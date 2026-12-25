@@ -270,8 +270,74 @@ impl SearchWindow {
       .collect()
   }
 
+  /// The photos of the stack that the current tile is on top of or in, or none.
+  fn stack<'a>(&self, cx: &'a App) -> Vec<&'a String> {
+    let mut tiles = self.tiles(cx);
+    let Some(info) = tiles
+      .get(self.selected)
+      .map(|tile| tile.info)
+      .filter(|info| info.size > 1)
+    else {
+      return Vec::new();
+    };
+    if !info.is_open {
+      return std::mem::take(&mut tiles[self.selected].under);
+    }
+    let stack = tiles.iter().skip(self.selected - info.index).take(info.size);
+    stack.map(|tile| tile.photo).collect()
+  }
+
+  /// The stack that the viewer is in, and which of its photos it shows.
+  pub(super) fn inside<'a>(&self, cx: &'a App) -> Option<(Vec<&'a String>, usize)> {
+    let (photo, index) = self.inside.as_ref().filter(|_| self.viewing)?;
+    let stack = self.stack(cx);
+    // After it was taken out of a gallery, the next one is in its place.
+    let last = stack.len().checked_sub(1)?;
+    let here = stack.iter().position(|other| *other == photo);
+    Some((stack, here.unwrap_or(*index).min(last)))
+  }
+
+  /// Has the viewer go through the stack of the photo it shows, instead of everything in the grid.
+  pub(super) fn enter_stack(&mut self, cx: &mut Context<Self>) {
+    if self.inside(cx).is_some() {
+      return;
+    }
+    let current = self.selected_photo(cx);
+    let stack = self.stack(cx);
+    if let Some(index) = stack.iter().position(|photo| Some(*photo) == current.as_ref()) {
+      self.inside = Some((stack[index].clone(), index));
+      cx.notify();
+    }
+  }
+
+  /// Has it go through everything again, from the stack on.
+  pub(super) fn leave_stack(&mut self, cx: &mut Context<Self>) {
+    let photo = self.inside(cx).map(|(stack, index)| stack[index].clone());
+    // In an open stack, each photo has its own place in the grid.
+    if let Some(photo) = photo
+      && let Some(index) = self.photos(cx).into_iter().position(|other| *other == photo)
+      && index != self.selected
+    {
+      self.selected = index;
+      self.grid.reveal = true;
+    }
+    self.inside = None;
+    cx.notify();
+  }
+
+  /// The photo that the viewer shows, or the current one in the grid.
+  pub(super) fn current_photo(&self, cx: &App) -> Option<String> {
+    match self.inside(cx) {
+      Some((stack, index)) => Some(stack[index].clone()),
+      None => self.selected_photo(cx),
+    }
+  }
+
   /// How many photos are in the current one's stack and, if that's open, which of them it is.
-  pub(super) fn stack_position(&self) -> Option<String> {
+  pub(super) fn stack_position(&self, cx: &App) -> Option<String> {
+    if let Some((stack, index)) = self.inside(cx) {
+      return Some(format!("{}/{} in stack", index + 1, stack.len()));
+    }
     let info = self.grid.tiles.get(self.selected).filter(|info| info.size > 1)?;
     Some(if info.is_open {
       format!("{}/{} in stack", info.index + 1, info.size)
@@ -285,6 +351,7 @@ impl SearchWindow {
     let is_new = self.library.read(cx).results_query != self.grid.query;
     if self.view == View::Search && is_new {
       self.grid.open.clear();
+      self.inside = None;
     }
     if self.view != View::Search {
       let photos = self.collection(cx).to_vec();
@@ -470,7 +537,7 @@ impl SearchWindow {
   /// The selected photos, in order. A closed stack is all of its photos. The viewer is only about the one it shows.
   pub(super) fn targets(&self, cx: &App) -> Vec<String> {
     if self.viewing {
-      return self.selected_photo(cx).into_iter().collect();
+      return self.current_photo(cx).into_iter().collect();
     }
     if self.grid.group.is_empty() {
       return self.with_stacks(&self.selected_photo(cx).into_iter().collect(), cx);
@@ -481,6 +548,7 @@ impl SearchWindow {
   /// Selects only this photo, and shows it.
   pub(super) fn select(&mut self, index: usize, cx: &mut Context<Self>) {
     self.selected = index.min(self.photos(cx).len().saturating_sub(1));
+    self.inside = None;
     self.grid.group.clear();
     self.grid.anchor = None;
     self.grid.reveal = true;
@@ -540,8 +608,16 @@ impl SearchWindow {
     cx.notify();
   }
 
-  /// Goes to the photo this many before or after. The viewer stays among the selected ones, if there are several.
+  /// Goes to the photo this many before or after. The viewer stays in the stack that it's in, or among the selected
+  /// ones, if there are several.
   pub(super) fn step(&mut self, by: isize, cx: &mut Context<Self>) {
+    if let Some((stack, index)) = self.inside(cx) {
+      let index = index.saturating_add_signed(by).min(stack.len() - 1);
+      self.inside = Some((stack[index].clone(), index));
+      self.locate = true;
+      cx.notify();
+      return;
+    }
     if self.viewing && self.grid.group.len() > 1 {
       let photos = self.photos(cx);
       let mut others: Vec<usize> = (0..photos.len())
@@ -881,6 +957,7 @@ impl SearchWindow {
     let under = self.grid.under.get(&index).cloned();
     let is_stack = under.is_some();
     let photos = under.unwrap_or_else(|| Rc::new([photo.clone()]));
+    let name: SharedString = self.library.read(cx).name(&photo).into();
     let collections = &self.library.read(cx).collections;
     let picked = photos.iter().all(|photo| collections.is_select(photo));
     let edges = is_stack.then(|| {
@@ -987,7 +1064,7 @@ impl SearchWindow {
           .line_height(px(14.0))
           .text_color(rgb(if selected { BLUE } else { DIM }))
           .truncate()
-          .child(file_name(&photo)),
+          .child(name.clone()),
       )
       .on_click(cx.listener(move |this, event: &ClickEvent, window, cx| {
         window.focus(&this.photos_focus, cx);
@@ -1013,15 +1090,12 @@ impl SearchWindow {
           }
         }),
       )
-      .on_drag(dragged, |Dragged(photos), grabbed, _, cx| {
+      .on_drag(dragged, move |Dragged(photos), grabbed, _, cx| {
         let label = match &**photos {
-          [photo] => file_name(photo),
-          photos => format!("{} photos", photos.len()),
+          [_] => name.clone(),
+          photos => format!("{} photos", photos.len()).into(),
         };
-        cx.new(|_| DragLabel {
-          label: label.into(),
-          grabbed,
-        })
+        cx.new(|_| DragLabel { label, grabbed })
       })
       // Past the window's edge, macOS takes over, and other apps can take the files.
       .external_drag_payload(|Dragged(photos): &Dragged, _, _| {

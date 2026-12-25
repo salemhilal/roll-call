@@ -17,7 +17,7 @@ See [Spike results](#spike-results).
   indexing, search, and model code public.
 - **Direct download**, outside the App Store: no sandbox, but Developer ID signing,
   notarization, and an updater.
-- **Folders first, Apple Photos later.**
+- **Folders first, then Lightroom catalogs, then Apple Photos libraries**, each read from disk.
 
 ## Why not run the `rclip` command
 
@@ -41,9 +41,8 @@ One Rust binary, run two ways:
 **The index** is the app's own, separate from the command-line tool's. One database covers
 every folder, so a search spans them all or filters to one.
 
-**Sources.** rclip identifies images by file path, but Apple Photos items have library IDs.
-Each result belongs to a source (a folder now, Photos later), so the interface doesn't
-change when Photos arrives.
+**Sources.** rclip identifies images by file path. A source is a folder, a Lightroom catalog or an
+Apple Photos library, which both say which files are theirs.
 
 **Changes to rclip**, kept small and offered upstream: WAL mode, a commit every few hundred
 images, a progress callback, and cancellation.
@@ -68,7 +67,7 @@ images, a progress callback, and cancellation.
 | Menu bar item | `NSStatusItem` with a native menu | Low: GPUI apps keep running with no windows |
 | Full-size viewer | GPUI. It replaced Quick Look, which renders RAW files its own way, briefly shows the previous photo, and keeps its own selection | Low: works |
 | Dragging files out | GPUI's `external_drag_payload` | Low: GPUI does it, but not yet tried by hand |
-| Apple Photos | PhotoKit | Medium: permissions and iCloud originals |
+| Apple Photos | Like a Lightroom catalog: SQLite reads a copy of the library's database, and photos are read from the files in the library, edited ones in their edited version. If an original is only in iCloud, its smaller version here is used. Hidden, deleted and shared photos are left out, and are never indexed. Photos are shown by month and under the names they were taken with. New photos are noticed right away, and deleted ones with the next check | Medium: the app needs Full Disk Access once it's launched by itself, and Apple could change the format |
 
 ### Background indexing
 
@@ -103,13 +102,13 @@ images, a progress callback, and cancellation.
 4. **Polish.** Find similar, combined queries ("beach + sunset - people"), exclusions, a
    global hotkey.
 5. **Release.** Signing, notarization, updates, license notices.
-6. **Apple Photos.** PhotoKit as a second source.
+6. **Apple Photos** (done).
 
 ## Limits
 
 - The first run downloads about 960 MB of models.
 - Building needs Rust 1.99.1 or newer. rclip's prebuilt Mac version is Apple Silicon only.
-- rclip skips Apple Photos libraries by default.
+- A folder doesn't include an Apple Photos library that's in it. That's a source of its own.
 - A search always returns something, even with no real match, so the interface says "results"
   rather than "matches".
 - License notices to ship: rclip and the models (MIT), ONNX Runtime, and LibRaw (CDDL 1.0,
@@ -157,6 +156,7 @@ if that's set. `rclip-mac bench` times searches.
 | --- | --- |
 | Command-F | Goes to the search field, and from there back to the photos, as Return does |
 | Arrows | Move the selection, in the grid and in the viewer |
+| Down and Up, in the viewer | Go into the stack, so that Left and Right stay in it, and back out |
 | Space, or double-click | Opens and closes the viewer; Escape closes it too |
 | Shift with an arrow | Selects more photos, or fewer |
 | Command-A | Selects all of them; Escape goes back to one |
@@ -183,6 +183,14 @@ added (a thread of its own does it, so that searches don't wait). They stay list
 added. What's known about their photos is forgotten after five minutes, or when the app next opens if it quit before
 that was done, so a folder that's no longer ignored after that is indexed again. Selects and galleries keep their photos
 from them, which the index keeps too, and a folder added as a source inside an ignored one counts.
+
+Scans mostly don't say which way up they are, so the app finds out (`upright.rs`). The model looks at each one turned all
+four ways, and a scorer picks the upright one. If it's at least 80% sure, the photo is shown, compared and searched that
+way; its file stays as it is. What someone turned by hand comes first, then what the file says if a camera wrote it or
+it says that the photo was turned, and only then the scorer. It was made from 2,900 photos of cameras, by the test
+`trains`. On 937 scans turned by hand it settles 89%, and 99.5% of those rightly. It learns from photos turned in the
+app, starting from what it was at first and only if it then does no worse, a minute after the last one. It also goes by
+which way other scans in the same folder lie. What it settled stays that way.
 
 "Hide blank" hides photos that are all black, and those of only a light table: evenly pale, but for dust and the edges.
 

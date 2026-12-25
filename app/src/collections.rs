@@ -1,7 +1,7 @@
 //! Selects, a quick pile of photos, and the galleries saved from it. Both list files where they are: nothing is
 //! copied or moved.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 
 use serde::{Deserialize, Serialize};
 
@@ -38,6 +38,20 @@ impl Collections {
       self.selects.retain(|select| !photos.contains(select));
     } else {
       self.add(photos, None);
+    }
+  }
+
+  /// Has other files in place of some, for the same photos.
+  pub fn replace(&mut self, now: &HashMap<String, String>) {
+    let galleries = self.galleries.iter_mut().map(|gallery| &mut gallery.photos);
+    for photos in galleries.chain([&mut self.selects]) {
+      for photo in photos.iter_mut() {
+        if let Some(now) = now.get(photo) {
+          photo.clone_from(now);
+        }
+      }
+      let mut seen = HashSet::new();
+      photos.retain(|photo| seen.insert(photo.clone()));
     }
   }
 

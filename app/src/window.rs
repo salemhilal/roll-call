@@ -29,6 +29,7 @@ use crate::group::Layer;
 use crate::layout::Layout;
 use crate::library::{Library, ROW_HEIGHTS, Settings};
 use crate::order::Order;
+use crate::photos_library::{self, is_library};
 use crate::style::{self, AMBER, BACK, BLUE, BLUE_BACK, DIM, EDGE, HOVER, INK, LINE, PANEL, TEXT, button, check, key};
 use crate::{folders, native, upkeep};
 
@@ -40,7 +41,7 @@ pub const TRAFFIC_LIGHTS: Point<Pixels> = Point {
   x: px(12.0),
   y: px(12.0),
 };
-const NOT_A_CATALOG: &str = "That isn't a Lightroom Classic catalog, whose name ends in .lrcat";
+const NOT_A_CATALOG: &str = "That's neither a Lightroom Classic catalog (.lrcat) nor an Apple Photos library";
 /// The size control's width.
 const SLIDER: f32 = 84.0;
 
@@ -64,6 +65,7 @@ actions!(
     TurnRight,
     AddFolder,
     AddCatalog,
+    AddPhotosLibrary,
     NewGallery,
     ToggleSelect,
     ToggleStack,
@@ -176,6 +178,8 @@ pub struct SearchWindow {
   photos_focus: FocusHandle,
   viewer: FocusHandle,
   viewing: bool,
+  /// The photo that the viewer shows of the current tile's stack, and which of them it is, while it's in there.
+  inside: Option<(String, usize)>,
   view: View,
   /// The search view shows only results in this folder, if there is one. See `shown_folder`.
   folder: Option<Place>,
@@ -231,6 +235,7 @@ impl SearchWindow {
       photos_focus: cx.focus_handle(),
       viewer: cx.focus_handle(),
       viewing: false,
+      inside: None,
       view: View::Search,
       selected: 0,
       folder: None,
@@ -278,11 +283,7 @@ impl SearchWindow {
 
   fn open_viewer(&mut self, window: &mut Window, cx: &mut Context<Self>) {
     if self.selected_photo(cx).is_some() {
-      // The viewer goes through the photos of the stack too.
-      let is_closed = |tile: &grid::Tile| !tile.under.is_empty();
-      if self.grid.group.len() < 2 && self.tiles(cx).get(self.selected).is_some_and(is_closed) {
-        self.toggle_stack(self.selected, cx);
-      }
+      self.inside = None;
       self.viewing = true;
       window.focus(&self.viewer, cx);
       cx.notify();
@@ -290,6 +291,7 @@ impl SearchWindow {
   }
 
   fn close_viewer(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    self.leave_stack(cx);
     self.viewing = false;
     window.focus(&self.photos_focus, cx);
     cx.notify();
@@ -437,7 +439,7 @@ impl SearchWindow {
       let Some(to) = paths.first().map(|path| path.to_string_lossy().into_owned()) else {
         return;
       };
-      if is_file && !is_catalog(&to) {
+      if is_file && !is_catalog(&to) || is_library(to.as_ref()) != is_library(source.as_ref()) {
         library.update(cx, |library, cx| {
           library.index_status = NOT_A_CATALOG.into();
           cx.notify();
@@ -488,7 +490,8 @@ impl SearchWindow {
     let library = self.library.read(cx);
     let can_locate = is_source && library.can_locate(&place.source);
     let can_open = !library.is_folder_missing(&place);
-    if !is_source && !can_open {
+    // The folders in an Apple Photos library aren't real ones.
+    if !is_source && (!can_open || is_library(place.source.as_ref())) {
       return;
     }
     let mut menu = NativeMenu::new();
@@ -537,7 +540,7 @@ impl SearchWindow {
     .detach();
   }
 
-  /// Asks for folders, or for Lightroom catalogs, which are files.
+  /// Asks for folders, or for Lightroom catalogs and Apple Photos libraries, which are files as far as macOS shows.
   fn add(&mut self, catalogs: bool, cx: &mut Context<Self>) {
     let chosen = cx.prompt_for_paths(PathPromptOptions {
       files: catalogs,
@@ -651,12 +654,16 @@ impl SearchWindow {
       .on_action(cx.listener(|this, _: &SelectLeft, _, cx| this.step(-1, cx)))
       .on_action(cx.listener(|this, _: &SelectRight, _, cx| this.step(1, cx)))
       .on_action(cx.listener(|this, _: &SelectUp, _, cx| {
-        if let Some(above) = this.grid.layout.beside(this.selected, -1) {
+        if this.viewing {
+          this.leave_stack(cx);
+        } else if let Some(above) = this.grid.layout.beside(this.selected, -1) {
           this.select(above, cx);
         }
       }))
       .on_action(cx.listener(|this, _: &SelectDown, _, cx| {
-        if let Some(below) = this.grid.layout.beside(this.selected, 1) {
+        if this.viewing {
+          this.enter_stack(cx);
+        } else if let Some(below) = this.grid.layout.beside(this.selected, 1) {
           this.select(below, cx);
         }
       }))
@@ -899,7 +906,7 @@ impl SearchWindow {
 
   fn sidebar(&mut self, cx: &mut Context<Self>) -> impl IntoElement + use<> {
     let selected = self.targets(cx);
-    let current = self.selected_photo(cx);
+    let current = self.current_photo(cx);
     let library = self.library.read(cx);
     let condensed = library.settings().condensed;
     let tree = folders::tree(
@@ -1034,7 +1041,8 @@ impl SearchWindow {
                 |this, event: &ClickEvent, window, cx| {
                   let menu = NativeMenu::new()
                     .menu("Folder…", Box::new(AddFolder))
-                    .menu("Lightroom Catalog…", Box::new(AddCatalog));
+                    .menu("Lightroom Catalog…", Box::new(AddCatalog))
+                    .menu("Apple Photos Library", Box::new(AddPhotosLibrary));
                   this.show_header_menu(menu, event, window, cx);
                 },
               )),
@@ -1269,8 +1277,11 @@ impl SearchWindow {
   fn viewer(&self, cx: &mut Context<Self>) -> Option<impl IntoElement + use<>> {
     let photos = self.photos(cx);
     let count = photos.len();
-    let photo = photos.get(self.selected)?.to_string();
-    let near = [self.selected.checked_add(1), self.selected.checked_sub(1)];
+    let inside = self.inside(cx);
+    let is_inside = inside.is_some();
+    let (photos, index) = inside.unwrap_or((photos, self.selected));
+    let photo = photos.get(index)?.to_string();
+    let near = [index.checked_add(1), index.checked_sub(1)];
     let near: Vec<String> = near
       .into_iter()
       .flatten()
@@ -1350,7 +1361,7 @@ impl SearchWindow {
                   .text_color(rgb(DIM))
                   .child(folder.to_string()),
               )
-              .child(div().flex_none().child(file_name(&photo))),
+              .child(div().flex_none().child(file_name(&path))),
           )
           .children(size.map(|size| div().flex_none().text_color(rgb(DIM)).child(size)))
           .child(div().flex_1())
@@ -1360,11 +1371,24 @@ impl SearchWindow {
               .map(|status| div().min_w_0().pr(px(8.0)).child(status)),
           )
           .children(score.map(|score| div().flex_none().pr(px(8.0)).text_color(rgb(DIM)).child(score)))
-          .children(
-            self
-              .stack_position()
-              .map(|stack| div().flex_none().pr(px(8.0)).text_color(rgb(DIM)).child(stack)),
-          )
+          .children(self.stack_position(cx).map(|stack| {
+            Self::control(
+              button("stack", format!("{} {stack}", if is_inside { "↑" } else { "↓" }))
+                .when(is_inside, |button| button.text_color(rgb(BLUE)))
+                .tooltip(if is_inside {
+                  tip("back to all photos", &SelectUp)
+                } else {
+                  tip("only this stack", &SelectDown)
+                })
+                .on_click(cx.listener(move |this, _, _, cx| {
+                  if is_inside {
+                    this.leave_stack(cx)
+                  } else {
+                    this.enter_stack(cx)
+                  }
+                })),
+            )
+          }))
           .child(
             div()
               .flex_none()
@@ -1560,7 +1584,7 @@ impl SearchWindow {
     let photo = photo.filter(|_| !several);
     let path = photo.as_ref().map(|photo| library.short_path(photo).to_string());
     let score = photo.as_ref().and_then(|photo| self.score(photo, cx));
-    let stack = photo.as_ref().and_then(|_| self.stack_position());
+    let stack = photo.as_ref().and_then(|_| self.stack_position(cx));
     let status = library.engine_status.as_ref().unwrap_or(&library.index_status).clone();
     div()
       .flex_none()
@@ -1734,6 +1758,19 @@ impl Render for SearchWindow {
       )
       .on_action(cx.listener(|this, _: &AddFolder, _, cx| this.add(false, cx)))
       .on_action(cx.listener(|this, _: &AddCatalog, _, cx| this.add(true, cx)))
+      .on_action(cx.listener(|this, _: &AddPhotosLibrary, _, cx| {
+        let library = photos_library::usual().filter(|path| {
+          let folders = &this.library.read(cx).folders;
+          !folders.iter().any(|folder| path.as_os_str() == folder.as_str())
+        });
+        match library {
+          Some(path) => this
+            .library
+            .update(cx, |library, cx| library.add_folders(vec![path], cx)),
+          // Which other one?
+          None => this.add(true, cx),
+        }
+      }))
       .on_action(cx.listener(|this, _: &FocusGrid, window, cx| window.focus(&this.photos_focus, cx)))
       .relative()
       .size_full()
@@ -2371,7 +2408,9 @@ mod tests {
     assert_eq!(shown(&window, cx), "124789");
     cx.simulate_keystrokes("right right");
     assert_eq!(targets(&window, cx), "456");
-    window.read_with(cx, |this, _| assert_eq!(this.stack_position().unwrap(), "3 in stack"));
+    window.read_with(cx, |this, cx| {
+      assert_eq!(this.stack_position(cx).unwrap(), "3 in stack")
+    });
     cx.simulate_keystrokes("b");
     let selects = |cx: &mut ::gpui::VisualTestContext| {
       window.read_with(cx, |this, cx| this.library.read(cx).collections.selects.len())
@@ -2413,7 +2452,9 @@ mod tests {
     assert_eq!(shown(&window, cx), "1234789");
     assert_eq!(targets(&window, cx), "2");
     cx.simulate_keystrokes("right");
-    window.read_with(cx, |this, _| assert_eq!(this.stack_position().unwrap(), "2/2 in stack"));
+    window.read_with(cx, |this, cx| {
+      assert_eq!(this.stack_position(cx).unwrap(), "2/2 in stack")
+    });
     // The one under the button of a closed stack is selected with it, and when it's closed by its last photo.
     cx.simulate_keystrokes("s");
     assert_eq!(
@@ -2423,18 +2464,39 @@ mod tests {
     // A photo that isn't in one has nothing to open.
     cx.simulate_keystrokes("left s");
     assert_eq!(shown(&window, cx), "124789");
-    // The viewer goes through the photos of the stack.
-    cx.simulate_keystrokes("right right space right right");
-    assert_eq!(
-      (shown(&window, cx), targets(&window, cx)),
-      ("12456789".into(), "6".into())
-    );
+  }
+
+  #[::gpui::test]
+  fn the_viewer_goes_into_stacks_and_back(cx: &mut ::gpui::TestAppContext) {
+    let (window, _directory, cx) = open(cx);
+    stacks(&window, cx);
+    let mut after = |keys: &str| {
+      cx.simulate_keystrokes(keys);
+      targets(&window, cx)
+    };
+    // It goes through what the grid shows, a stack being one photo of that.
+    assert_eq!(after("space right"), "2");
+    assert_eq!(after("right"), "4");
+    assert_eq!(after("right"), "7");
+    // This one isn't in a stack, so there's nothing to go into, and nothing around it.
+    assert_eq!(after("down up"), "7");
+    assert_eq!(after("left down"), "4");
+    assert_eq!(after("right"), "5");
+    // It stays in there.
+    assert_eq!(after("right right right"), "6");
+    assert_eq!(after("up"), "4");
+    assert_eq!(after("right left down right b"), "5");
+    // Closing it leaves the stack as it was.
+    assert_eq!(after("space"), "456");
+    // The photos of an open one are among the others, and it can still be only about them.
+    assert_eq!(after("s space right right right"), "7");
+    assert_eq!(after("left left down right right"), "6");
+    assert_eq!(after("up right"), "7");
     cx.simulate_keystrokes("escape");
-    button(2, cx);
-    assert_eq!(
-      (shown(&window, cx), targets(&window, cx)),
-      ("124789".into(), "456".into())
-    );
+    assert_eq!(shown(&window, cx), "12456789");
+    window.read_with(cx, |this, cx| {
+      assert_eq!(this.library.read(cx).collections.selects, ["/photos/a/5.jpg"])
+    });
   }
 
   #[::gpui::test]

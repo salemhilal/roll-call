@@ -64,12 +64,45 @@ pub enum Enough {
   Everything,
 }
 
+/// Whether reading the file would download it from iCloud.
+pub fn is_in_icloud(metadata: &std::fs::Metadata) -> bool {
+  /// From <sys/stat.h>, which the libc crate doesn't cover.
+  const SF_DATALESS: u32 = 0x4000_0000;
+  metadata.st_flags() & SF_DATALESS != 0
+}
+
+/// Square cells, row by row from the top, turned clockwise by quarter turns.
+fn turn_cells<T: Copy>(cells: &mut [T], side: usize, turns: u8) {
+  for _ in 0..turns % 4 {
+    let from = cells.to_vec();
+    for (index, cell) in cells.iter_mut().enumerate() {
+      let (x, y) = (index % side, index / side);
+      *cell = from[(side - 1 - x) * side + y];
+    }
+  }
+}
+
 impl Facts {
+  /// The facts of the photo as it looks after some quarter turns clockwise.
+  pub fn turned(mut self, turns: u8) -> Self {
+    if turns % 2 == 1 {
+      (self.width, self.height) = (self.height, self.width);
+    }
+    turn_cells(&mut self.miniature, CELLS, turns);
+    let maps = self.saliency.chunks(saliency::CELLS * saliency::CELLS);
+    self.saliency = maps
+      .flat_map(|map| {
+        let mut map = map.to_vec();
+        turn_cells(&mut map, saliency::CELLS, turns);
+        map
+      })
+      .collect();
+    self
+  }
+
   /// Nothing if the photo can't be read, or if reading it would download it from iCloud.
   fn read(path: &Path) -> Option<Self> {
-    /// From <sys/stat.h>, which the libc crate doesn't cover.
-    const SF_DATALESS: u32 = 0x4000_0000;
-    if std::fs::metadata(path).ok()?.st_flags() & SF_DATALESS != 0 {
+    if is_in_icloud(&std::fs::metadata(path).ok()?) {
       return None;
     }
     let (width, height) = thumbs::size(path)?;
@@ -342,7 +375,7 @@ impl Picker {
   }
 }
 
-pub struct FactsDb(Connection);
+pub struct FactsDb(pub(crate) Connection);
 
 impl FactsDb {
   pub fn open(file: &Path) -> Result<Self> {
@@ -351,6 +384,13 @@ impl FactsDb {
     connection.pragma_update(None, "journal_mode", "WAL")?;
     let facts = FactsDb(connection);
     facts.make_table("photos")?;
+    // What `upright` finds out. `looks` is empty for photos that it needn't look at.
+    facts.0.execute_batch(
+      "CREATE TABLE IF NOT EXISTS rotations (
+        path TEXT PRIMARY KEY, modified_at INTEGER NOT NULL, size INTEGER NOT NULL,
+        tag INTEGER NOT NULL, looks BLOB NOT NULL, turns INTEGER
+      )",
+    )?;
     facts.widen()?;
     facts.shrink()?;
     Ok(facts)
@@ -419,7 +459,7 @@ impl FactsDb {
     let (start, end) = dirpath_range(folder);
     let mut statement = self
       .0
-      .prepare_cached("SELECT path FROM photos WHERE path >= ? AND path < ?")?;
+      .prepare_cached("SELECT path FROM photos WHERE path >= ?1 AND path < ?2 UNION SELECT path FROM rotations WHERE path >= ?1 AND path < ?2")?;
     let photos = statement.query_map([start, end], |row| row.get(0))?;
     Ok(photos.collect::<rusqlite::Result<_>>()?)
   }
@@ -433,9 +473,11 @@ impl FactsDb {
     }
     let transaction = self.0.transaction()?;
     for photo in others {
-      transaction
-        .prepare_cached("DELETE FROM photos WHERE path = ?")?
-        .execute([photo])?;
+      for table in ["photos", "rotations"] {
+        transaction
+          .prepare_cached(&format!("DELETE FROM {table} WHERE path = ?"))?
+          .execute([&photo])?;
+      }
     }
     Ok(transaction.commit()?)
   }
@@ -448,10 +490,14 @@ impl FactsDb {
   /// Changes the paths of the photos in `from` to the same ones in `to`.
   pub fn move_photos(&self, from: &str, to: &str) -> Result<()> {
     let ((start, end), (to, _)) = (dirpath_range(from), dirpath_range(to));
-    self.0.execute(
-      "UPDATE OR REPLACE photos SET path = ?3 || substr(path, length(?1) + 1) WHERE path >= ?1 AND path < ?2",
-      [start, end, to],
-    )?;
+    for table in ["photos", "rotations"] {
+      self.0.execute(
+        &format!(
+          "UPDATE OR REPLACE {table} SET path = ?3 || substr(path, length(?1) + 1) WHERE path >= ?1 AND path < ?2"
+        ),
+        [&start, &end, &to],
+      )?;
+    }
     Ok(())
   }
 
@@ -568,6 +614,18 @@ impl FactsDb {
 #[cfg(test)]
 pub mod tests {
   use super::*;
+
+  #[test]
+  fn facts_turn_with_the_photo() {
+    let mut cells = vec![1, 2, 3, 4];
+    turn_cells(&mut cells, 2, 1);
+    assert_eq!(cells, [3, 1, 4, 2]);
+    let facts = picture(300, 200, 0.0);
+    let once = facts.clone().turned(1);
+    assert_eq!((once.width, once.height), (200, 300));
+    assert_ne!(once.miniature, facts.miniature);
+    assert_eq!(once.turned(3), facts);
+  }
 
   /// A picture of waves, which `shift` moves along.
   pub fn picture(width: u32, height: u32, shift: f32) -> Facts {

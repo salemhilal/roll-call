@@ -34,6 +34,8 @@ const EXPORTED: Duration = Duration::from_secs(10);
 const COPIES_KEPT: Duration = Duration::from_secs(24 * 3600);
 /// How long what's known about an ignored folder is kept, in case that's undone.
 const IGNORED_KEPT: Duration = Duration::from_secs(5 * 60);
+/// Photos that someone turned teach the scorer once they've turned none for this long.
+const LEARNED_AFTER: Duration = Duration::from_secs(60);
 const COPIES: &str = "rclip-mac-copied-";
 const PAUSED: &str = "paused in low power mode";
 pub const UP_TO_DATE: &str = "index up to date";
@@ -129,6 +131,7 @@ pub struct Request {
   layers: Vec<Layer>,
   hide_blank: bool,
   hide_duplicates: bool,
+  turns: Arc<HashMap<String, u8>>,
 }
 
 /// Selects or a gallery, for the grouping thread to group.
@@ -137,6 +140,17 @@ pub struct Collection {
   number: u64,
   photos: Vec<String>,
   layers: Vec<Layer>,
+  turns: Arc<HashMap<String, u8>>,
+}
+
+/// What's known about photos, for grouping them.
+struct Known<'a> {
+  db: &'a Db,
+  facts: &'a mut FactsDb,
+  /// Quarter turns clockwise that they're shown at.
+  turns: &'a HashMap<String, u8>,
+  /// What they were found in, which tells where they're shown.
+  sources: &'a [Source],
 }
 
 /// Selects or a gallery, grouped like results. Its first photos count as the best matches.
@@ -219,6 +233,8 @@ pub enum Update {
   Sizes(Vec<(String, (u32, u32))>),
   Exporting(ExportStatus),
   Copied(Copied),
+  /// The photos that turned out to be on their side or upside down, and the quarter turns clockwise to show them at.
+  Upright(HashMap<String, u8>),
   /// Photos in this folder or catalog did.
   Changed(String),
   CannotWatch(String),
@@ -287,6 +303,10 @@ pub struct Library {
   /// Quarter turns clockwise that photos are shown at. The files stay as they are.
   turns: HashMap<String, u8>,
   turns_file: PathBuf,
+  /// The same for photos that nobody turned, but that the indexer found to need it.
+  found_turns: HashMap<String, u8>,
+  /// How often photos were turned, to tell when that's over.
+  turned: u64,
   /// Photos being measured, or that can't be.
   measuring: HashSet<String>,
   /// Photos at the grid's two sizes, and at the window's.
@@ -345,8 +365,16 @@ fn grouping_thread(collections: mpsc::Receiver<Collection>, updates: UnboundedSe
         Some(opened) => opened,
         None => opened.insert((engine::open_index()?, FactsDb::open(&engine::facts_file()?)?)),
       };
-      let Collection { photos, layers, .. } = collection;
-      arrange(db, facts, photos, Order::Match, &layers, &collections, &mut |_| {})
+      let Collection {
+        photos, layers, turns, ..
+      } = collection;
+      let mut known = Known {
+        sources: &[],
+        db,
+        facts,
+        turns: &turns,
+      };
+      arrange(&mut known, photos, Order::Match, &layers, &collections, &mut |_| {})
     })();
     let grouped = match grouped {
       Ok(Ok(found)) => Ok(found),
@@ -371,6 +399,7 @@ fn search(
   measured: &mut HashSet<String>,
 ) -> anyhow::Result<Option<Request>> {
   let start = Instant::now();
+  let turned = |photo: &str| request.turns.get(photo).copied().unwrap_or(0);
   let filtering = request.hide_blank || request.hide_duplicates;
   // More, to have enough left once some are hidden.
   let ranked = if filtering { request.limit * 3 } else { request.limit };
@@ -397,7 +426,19 @@ fn search(
   // Which photos are found is up to how well they match, whatever order they're in then.
   let mut found = Found::default();
   if !filtering {
-    found = match arrange(&engine.db, facts, ranked, order, layers, searches, &mut early)? {
+    found = match arrange(
+      &mut Known {
+        db: &engine.db,
+        facts,
+        turns: &request.turns,
+        sources: &sources,
+      },
+      ranked,
+      order,
+      layers,
+      searches,
+      &mut early,
+    )? {
       Ok(found) => found,
       Err(newer) => return Ok(Some(newer)),
     };
@@ -426,8 +467,8 @@ fn search(
         Some((photo.clone(), (facts.width, facts.height)))
       });
       updates.unbounded_send(Update::Sizes(known.collect()))?;
-      for (photo, facts) in photos.iter().zip(&facts) {
-        picker.add(photo.clone(), facts.as_ref());
+      for (photo, facts) in photos.iter().zip(facts) {
+        picker.add(photo.clone(), facts.map(|facts| facts.turned(turned(photo))).as_ref());
       }
       if picker.photos.len() >= request.limit {
         break;
@@ -447,7 +488,19 @@ fn search(
   }
   if filtering || ranked.is_empty() {
     picker.photos.truncate(request.limit);
-    match arrange(&engine.db, facts, picker.photos, order, layers, searches, &mut early)? {
+    match arrange(
+      &mut Known {
+        db: &engine.db,
+        facts,
+        turns: &request.turns,
+        sources: &sources,
+      },
+      picker.photos,
+      order,
+      layers,
+      searches,
+      &mut early,
+    )? {
       Ok(found) => report(found)?,
       Err(newer) => return Ok(Some(newer)),
     }
@@ -458,8 +511,7 @@ fn search(
 /// Groups the photos, best match first, and puts them in the order asked for. If that takes long, `early` gets them as
 /// they are, once. Returns a newer request if there was one in the meantime.
 fn arrange<T>(
-  db: &Db,
-  facts: &mut FactsDb,
+  known: &mut Known,
   photos: Vec<String>,
   order: Order,
   layers: &[Layer],
@@ -473,7 +525,7 @@ fn arrange<T>(
     early(&photos);
   }
   let Some(first) = layers.first() else {
-    return Ok(put_in_order(db, photos, order, requests)?.map(Found::from));
+    return Ok(put_in_order(known, photos, order, requests)?.map(Found::from));
   };
 
   let mut newer = None;
@@ -486,7 +538,7 @@ fn arrange<T>(
     newer.is_some()
   };
   let grouped = (|| -> anyhow::Result<Option<_>> {
-    let Some(features) = features(db, facts, &photos, first.by, &mut stop)? else {
+    let Some(features) = features(known, &photos, first.by, &mut stop)? else {
       return Ok(None);
     };
     let Some(stacks) = group::group(&features, *first, &mut stop) else {
@@ -500,7 +552,7 @@ fn arrange<T>(
     let tops: Vec<String> = stacks.iter().map(|stack| photos[stack[0]].clone()).collect();
     let mut groups = Vec::new();
     if let Some(second) = layers.get(1) {
-      let Some(features) = self::features(db, facts, &tops, second.by, &mut stop)? else {
+      let Some(features) = self::features(known, &tops, second.by, &mut stop)? else {
         return Ok(None);
       };
       let Some(found) = group::group(&features, *second, &mut stop) else {
@@ -517,7 +569,7 @@ fn arrange<T>(
       None => Ok(photos.into()),
     });
   };
-  let ordered = match put_in_order(db, tops.clone(), order, requests)? {
+  let ordered = match put_in_order(known, tops.clone(), order, requests)? {
     Ok(ordered) => ordered,
     Err(newer) => return Ok(Err(newer)),
   };
@@ -533,14 +585,15 @@ fn arrange<T>(
 
 /// What the photos are compared by, or nothing once `stop` says so.
 fn features(
-  db: &Db,
-  facts: &mut FactsDb,
+  known: &mut Known,
   photos: &[String],
   by: Likeness,
   stop: &mut dyn FnMut() -> bool,
 ) -> anyhow::Result<Option<group::Features>> {
   if by == Likeness::Anything {
-    return Ok(Some(engine::features(db, photos)?.into_iter().map(Some).collect()));
+    return Ok(Some(
+      engine::features(known.db, photos)?.into_iter().map(Some).collect(),
+    ));
   }
   let enough = match by {
     Likeness::Colors => Enough::Colors,
@@ -551,9 +604,13 @@ fn features(
     if stop() {
       return Ok(None);
     }
-    features.extend(facts.facts(some, 8, enough)?.iter().map(|facts| match by {
+    let facts = known.facts.facts(some, 8, enough)?;
+    features.extend(some.iter().zip(facts).map(|(photo, facts)| match by {
       Likeness::Colors => facts.as_ref().map(Facts::colors),
-      _ => facts.as_ref().and_then(Facts::composition),
+      _ => {
+        let turns = known.turns.get(photo).copied().unwrap_or(0);
+        facts.and_then(|facts| facts.turned(turns).composition())
+      }
     }));
   }
   Ok(Some(features))
@@ -561,21 +618,27 @@ fn features(
 
 /// The photos, best match first, in another order, or a newer request if there was one in the meantime.
 fn put_in_order<T>(
-  db: &Db,
+  known: &Known,
   photos: Vec<String>,
   order: Order,
   requests: &mpsc::Receiver<T>,
 ) -> anyhow::Result<Result<Vec<String>, T>> {
   Ok(match order {
     Order::Match => Ok(photos),
-    Order::Folder => Ok(order::by_folder(photos)),
+    Order::Folder => {
+      let shown = |photo: &str| {
+        let source = known.sources.iter().find(|source| source.contains(photo));
+        source.map_or(photo, |source| source.shown(photo)).to_string()
+      };
+      Ok(order::by_folder(photos, shown))
+    }
     Order::Similar => {
       let mut newer = None;
       let stop = || {
         newer = requests.try_recv().ok();
         newer.is_some()
       };
-      let order = order::by_likeness(engine::features(db, &photos)?, stop);
+      let order = order::by_likeness(engine::features(known.db, &photos)?, stop);
       match (order, newer) {
         (Some(order), _) => Ok(order.into_iter().map(|index| photos[index].clone()).collect()),
         (None, Some(newer)) => Err(newer),
@@ -583,6 +646,15 @@ fn put_in_order<T>(
       }
     }
   })
+}
+
+/// Reports which photos the indexer has found to be on their side or upside down.
+fn report_turns(updates: &UnboundedSender<Update>) {
+  let turns = engine::facts_file().and_then(|file| FactsDb::open(&file)?.turns());
+  match turns {
+    Ok(turns) => drop(updates.unbounded_send(Update::Upright(turns))),
+    Err(error) => eprintln!("cannot tell which photos to turn: {error:#}"),
+  }
 }
 
 /// Removes the photos that earlier runs copied to the clipboard and couldn't clean up, because the app was quit.
@@ -625,6 +697,8 @@ impl Library {
     std::thread::spawn(move || grouping_thread(collections, grouped));
     library.watcher = Some(Watch::start(engine::datadir()?, updates.clone()));
     library.watch();
+    let found = updates.clone();
+    std::thread::spawn(move || report_turns(&found));
     std::thread::spawn(move || search_thread(searches_rx, updates));
     Ok(cx.new(|cx| {
       Self::listen(received, cx);
@@ -659,6 +733,8 @@ impl Library {
       folders,
       turns: store::load(&turns_file)?,
       turns_file,
+      found_turns: HashMap::new(),
+      turned: 0,
       queue: VecDeque::new(),
       indexing: None,
       moves: VecDeque::new(),
@@ -801,6 +877,7 @@ impl Library {
       number: self.collection_number,
       photos: photos.to_vec(),
       layers: layers.clone(),
+      turns: self.all_turns(),
     };
     if let Some(groups) = &self.groups {
       let _ = groups.send(collection);
@@ -875,7 +952,62 @@ impl Library {
 
   /// Quarter turns clockwise that the photo is shown at.
   pub fn turns(&self, photo: &str) -> u8 {
-    self.turns.get(photo).copied().unwrap_or(0)
+    let turns = self.turns.get(photo).or_else(|| self.found_turns.get(photo));
+    turns.copied().unwrap_or(0)
+  }
+
+  /// The same for all photos that are turned.
+  fn all_turns(&self) -> Arc<HashMap<String, u8>> {
+    let mut turns = self.found_turns.clone();
+    turns.extend(self.turns.iter().map(|(photo, turns)| (photo.clone(), *turns)));
+    turns.into()
+  }
+
+  /// Shows photos the way the indexer found to be upright, other than those that someone turned.
+  fn set_found_turns(&mut self, turns: HashMap<String, u8>, cx: &mut Context<Self>) {
+    if turns == self.found_turns {
+      return;
+    }
+    let old = std::mem::replace(&mut self.found_turns, turns);
+    let photos: HashSet<&String> = old.keys().chain(self.found_turns.keys()).collect();
+    for photo in photos.into_iter().filter(|photo| !self.turns.contains_key(*photo)) {
+      let turns = |all: &HashMap<String, u8>| all.get(photo).copied().unwrap_or(0);
+      let further = (turns(&self.found_turns) + 4 - turns(&old)) % 4;
+      if further != 0 {
+        for images in [&mut self.thumbs, &mut self.large, &mut self.full] {
+          if let Some(image) = images.turn(photo, further) {
+            cx.drop_image(image, None);
+          }
+        }
+      }
+    }
+    // Shapes and compositions are different now.
+    self.grouped.layers.clear();
+    self.search(self.query.clone(), cx);
+  }
+
+  /// Has the indexer learn from the photos that were turned, once that's over.
+  fn learn_soon(&mut self, photos: &[String], cx: &mut Context<Self>) {
+    self.turned += 1;
+    let turned = self.turned;
+    let sources = self
+      .sources
+      .iter()
+      .filter(|source| photos.iter().any(|photo| source.contains(photo)));
+    let sources: Vec<String> = sources.map(|source| source.path().to_string()).collect();
+    cx.spawn(async move |this, cx| {
+      cx.background_executor().timer(LEARNED_AFTER).await;
+      let _ = this.update(cx, |this, cx| {
+        // The last one is enough: the indexer reads all turns, whichever source it's on.
+        if this.turned == turned
+          && let Some(source) = sources.into_iter().find(|source| !this.is_missing(source))
+        {
+          this.recheck(source);
+          cx.notify();
+        }
+      });
+    })
+    .detach();
   }
 
   /// Shows the photos turned further, by quarter turns clockwise. Returns the images that are no longer drawn.
@@ -883,7 +1015,8 @@ impl Library {
     let mut old = Vec::new();
     for photo in photos {
       match (self.turns(photo) + turns) % 4 {
-        0 => self.turns.remove(photo),
+        // Unless that's to say that what was found is wrong.
+        0 if !self.found_turns.contains_key(photo) => self.turns.remove(photo),
         turns => self.turns.insert(photo.to_string(), turns),
       };
       let sizes = [&mut self.thumbs, &mut self.large, &mut self.full];
@@ -892,6 +1025,7 @@ impl Library {
     if let Err(error) = store::save(&self.turns, &self.turns_file) {
       self.index_status = format!("Couldn't save the rotation: {error:#}");
     }
+    self.learn_soon(photos, cx);
     cx.notify();
     old
   }
@@ -952,10 +1086,17 @@ impl Library {
     self.scores.get(photo).copied()
   }
 
+  /// The photo's name, which isn't its file's in an Apple Photos library.
+  pub fn name(&self, photo: &str) -> String {
+    let shown = self.sources.iter().map(|source| source.shown(photo));
+    let shown = shown.into_iter().find(|shown| *shown != photo).unwrap_or(photo);
+    shown.rsplit('/').next().unwrap_or_default().to_string()
+  }
+
   /// The photo's path without the folder that was added, which is mostly the same for all of them.
-  pub fn short_path<'a>(&self, photo: &'a str) -> &'a str {
-    let shorten = |source: &Source| source.shorten(photo);
-    self.sources.iter().find_map(shorten).unwrap_or(photo)
+  pub fn short_path<'a>(&'a self, photo: &'a str) -> &'a str {
+    let mut sources = self.sources.iter();
+    sources.find_map(|source| source.shorten(photo)).unwrap_or(photo)
   }
 
   /// Whether something is going on, or has gone wrong, that `status` is about.
@@ -1026,8 +1167,13 @@ impl Library {
     cx.notify();
   }
 
-  fn with_turns(&self, photos: &[String]) -> Vec<(String, u8)> {
-    photos.iter().map(|photo| (photo.clone(), self.turns(photo))).collect()
+  fn with_turns(&self, photos: &[String]) -> Vec<export::Item> {
+    let item = |photo: &String| export::Item {
+      photo: photo.clone(),
+      turns: self.turns(photo),
+      name: self.name(photo),
+    };
+    photos.iter().map(item).collect()
   }
 
   /// Copies the photos as JPEGs of their full size, turned as they're shown. They're made in the background first.
@@ -1138,8 +1284,13 @@ impl Library {
       }
       Update::Catalog(path, catalog) => match catalog {
         Ok(catalog) => {
+          let kept: Vec<String> = self.collected().into_iter().collect();
           if let Some(source) = self.sources.iter_mut().find(|source| source.path() == path) {
+            let now = catalog.now(&kept);
             *source = Source::Catalog(catalog);
+            if !now.is_empty() {
+              self.edit_collections(cx, |collections| collections.replace(&now));
+            }
             self.watch();
             self.search(self.query.clone(), cx);
             self.index_next();
@@ -1183,6 +1334,7 @@ impl Library {
           }
         }
       }
+      Update::Upright(turns) => self.set_found_turns(turns, cx),
       Update::Changed(source) => self.recheck(source),
       Update::Missing(missing) => self.set_missing(missing, cx),
       Update::Moved(from, to, moved) => {
@@ -1214,6 +1366,9 @@ impl Library {
       }
       Update::Index(Message::Facts { done, total }) => {
         self.index_status = format!("analyzing {done}/{total}");
+      }
+      Update::Index(Message::Rotations { done, total }) => {
+        self.index_status = format!("checking rotation {done}/{total}");
       }
       Update::Index(Message::Warning { message }) => eprintln!("{message}"),
       Update::Index(Message::Done) => self.index_status = UP_TO_DATE.into(),
@@ -1261,6 +1416,7 @@ impl Library {
       layers: self.settings.layers.clone(),
       hide_blank: self.settings.hide_blank,
       hide_duplicates: self.settings.hide_duplicates,
+      turns: self.all_turns(),
     }
   }
 
@@ -1553,10 +1709,12 @@ impl Library {
       .map(|(folder, at)| (upkeep::moved(&folder, from, to).unwrap_or(folder), at))
       .collect();
     self.collections.move_photos(from, to);
-    self.turns = std::mem::take(&mut self.turns)
-      .into_iter()
-      .map(|(photo, turns)| (upkeep::moved(&photo, from, to).unwrap_or(photo), turns))
-      .collect();
+    for turns in [&mut self.turns, &mut self.found_turns] {
+      *turns = std::mem::take(turns)
+        .into_iter()
+        .map(|(photo, turns)| (upkeep::moved(&photo, from, to).unwrap_or(photo), turns))
+        .collect();
+    }
     self.queue.retain(|path| self.folders.contains(path));
     self.missing.retain(|path, _| self.folders.contains(path));
     for images in [&mut self.thumbs, &mut self.large, &mut self.full] {
@@ -1733,7 +1891,7 @@ impl Library {
     let mut child = Command::new("/usr/sbin/taskpolicy")
       .args(["-c", "utility"])
       .arg(std::env::current_exe()?)
-      .args(["index", folder])
+      .args(["index", folder, "--upright"])
       .args(self.settings.needs_facts().then_some("--facts"))
       .args(
         self
@@ -1754,6 +1912,7 @@ impl Library {
             let _ = updates.unbounded_send(Update::Index(message));
           }
         }
+        report_turns(&updates);
         let _ = updates.unbounded_send(Update::IndexerExited);
       });
     }

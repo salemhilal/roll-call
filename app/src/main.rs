@@ -16,11 +16,13 @@ mod login;
 mod missing;
 mod native;
 mod order;
+mod photos_library;
 mod saliency;
 mod store;
 mod style;
 mod thumbs;
 mod upkeep;
+mod upright;
 mod watch;
 mod window;
 
