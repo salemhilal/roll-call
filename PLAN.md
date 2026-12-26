@@ -84,6 +84,10 @@ images, a progress callback, and cancellation.
 - Only while the app is open, and closing its window quits it. It once had a menu bar item, and could start at login, to
   index at other times too. Checking everything at launch is enough, and an app that's only there when it's asked for is
   simpler.
+- Still to do: have the file watcher say what to check again, down to the folder. Now it only covers the time that the app
+  is open, and any change means checking the whole source. FSEvents keeps a history, so the app could save where it got to
+  and ask at launch which folders changed since, instead of checking everything. `notify` can't ask for that, so it takes
+  FSEvents itself. A full check now and then would still be needed, for when the history is incomplete.
 - Unplugged drives are skipped, and their photos stay in the index but out of the results. The sidebar shows such a
   source with a crossed-out drive in place of its checkbox, and says which drive to plug in. A catalog that only misses
   some of its folders stays usable. When a drive is back, its sources are searched as before and checked for changes.

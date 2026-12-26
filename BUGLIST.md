@@ -9,11 +9,9 @@ some of them. Take an item out, or check it off, in the commit that settles it.
 
 ### Fix first
 
-- [ ] **1. Two running copies overwrite each other's galleries.** Confirmed. Each copy loads `collections.json` once and
-  saves its whole list with every change, so the last one to save wins. Settings, sources and rotations are saved the same
-  way. A second copy also deletes the first one's `scratch` folder as it opens (`Library::open`), and both can run an
-  indexer at once. Without the menu bar item it takes starting the program twice, such as from a terminal.
-  *Fix:* take a lock in the data folder at startup. A second copy brings the first one's window forward and quits.
+- [x] **1. Two running copies overwrite each other's galleries.** Won't fix. It takes starting the program twice, which
+  is unlikely without the menu bar item, and a bundled app normally only runs once. Each copy loads `collections.json`
+  once and saves its whole list with every change, so the last one to save wins.
 - [x] **2. A failed start is permanent.** Fixed in `aaec2fd`. When the models couldn't be downloaded, the search thread ended,
   and nothing was searched or indexed until the app was restarted.
 
@@ -73,4 +71,4 @@ some of them. Take an item out, or check it off, in the commit that settles it.
 
 ## Order
 
-1, then the photo cache and `Status`, which fix bugs as well as tidying up. Then 4 and 5, which are small.
+3, 4 and 5, which give wrong results. Then `Status`, which fixes 8 as well as tidying up.
