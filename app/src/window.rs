@@ -196,6 +196,8 @@ pub struct SearchWindow {
   /// The mouse went down where dragging moves the window.
   moving_window: bool,
   grouping: Grouping,
+  /// Photos that are being dragged over the window from another app.
+  dropping: Vec<String>,
 }
 
 impl SearchWindow {
@@ -247,6 +249,7 @@ impl SearchWindow {
       sliding: false,
       moving_window: false,
       grouping: Grouping::default(),
+      dropping: Vec::new(),
     }
   }
 
@@ -608,6 +611,62 @@ impl SearchWindow {
     self
       .library
       .update(cx, |library, cx| library.search(Query { text, like }, cx));
+  }
+
+  /// Files from another app are over the window. What's done with them doesn't go by what's hovered, which GPUI says
+  /// is nothing from when a key was pressed until the pointer moves in the window by itself.
+  fn drag_files(&mut self, files: &ExternalPaths, cx: &mut Context<Self>) {
+    let is_photo = |file: &&str| rclip::walk::is_image(&file_name(file));
+    let photos = files.paths().iter().filter_map(|file| file.to_str()).filter(is_photo);
+    let photos: Vec<String> = photos.map(str::to_string).collect();
+    if self.dropping != photos {
+      self.dropping = photos;
+      cx.notify();
+    }
+  }
+
+  /// Searches for photos like those dropped, which needn't be in any source.
+  fn drop_files(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    let photos = std::mem::take(&mut self.dropping);
+    let name = match &photos[..] {
+      [] => return,
+      [photo] => file_name(photo).to_string(),
+      photos => format!("{} photos", photos.len()),
+    };
+    self.viewing = false;
+    self.inside = None;
+    self.exporting = None;
+    self.settings_open = false;
+    self.grouping.is_open = false;
+    self.search_like(Some(Gallery { name, photos }), window, cx);
+    window.focus(&self.photos_focus, cx);
+  }
+
+  /// What's over the window while photos from another app are.
+  fn drop_hint(&self) -> Option<Div> {
+    let hint = match self.dropping.len() {
+      0 => return None,
+      1 => "find photos like this".to_string(),
+      count => format!("find photos like these {count}"),
+    };
+    let hint = div()
+      .px(px(12.0))
+      .py(px(6.0))
+      .border_1()
+      .border_color(rgb(BLUE))
+      .bg(rgb(BLUE_BACK))
+      .child(hint);
+    Some(
+      div()
+        .absolute()
+        .inset_0()
+        .flex()
+        .items_center()
+        .justify_center()
+        .border_2()
+        .border_color(rgb(BLUE))
+        .child(hint),
+    )
   }
 
   /// Turns the selected photos by quarter turns clockwise.
@@ -1696,6 +1755,10 @@ impl Render for SearchWindow {
   fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
     self.library.update(cx, |library, _| library.begin_frame());
     self.lay_out(window, cx);
+    if !cx.has_active_drag() {
+      // They left the window.
+      self.dropping.clear();
+    }
 
     let grid = self.grid(window, cx);
     let viewer = if self.viewing { self.viewer(cx) } else { None };
@@ -1772,6 +1835,16 @@ impl Render for SearchWindow {
         }
       }))
       .on_action(cx.listener(|this, _: &FocusGrid, window, cx| window.focus(&this.photos_focus, cx)))
+      .on_drag_move(cx.listener(|this, event: &DragMoveEvent<ExternalPaths>, _, cx| {
+        let files = event.drag(cx).clone();
+        this.drag_files(&files, cx);
+      }))
+      // One if the pointer counts as over it, the other if not.
+      .capture_any_mouse_up(cx.listener(|this, _, window, cx| this.drop_files(window, cx)))
+      .on_mouse_up_out(
+        MouseButton::Left,
+        cx.listener(|this, _, window, cx| this.drop_files(window, cx)),
+      )
       .relative()
       .size_full()
       .flex()
@@ -1796,6 +1869,7 @@ impl Render for SearchWindow {
       .children(self.grouping_panel(window, cx))
       .children(self.export_dialog(cx))
       .children(self.settings_dialog(cx))
+      .children(self.drop_hint())
   }
 }
 
@@ -2335,6 +2409,50 @@ mod tests {
     );
     cx.simulate_keystrokes("backspace");
     assert_eq!(query(cx), Query::default());
+  }
+
+  #[::gpui::test]
+  fn dropped_photos_are_searched_for(cx: &mut ::gpui::TestAppContext) {
+    let (window, _directory, cx) = open(cx);
+    let drop = |files: &[&str], cx: &mut ::gpui::VisualTestContext| {
+      let position = point(px(400.0), px(300.0));
+      let paths = ExternalPaths(files.iter().map(PathBuf::from).collect());
+      cx.simulate_event(FileDropEvent::Entered { position, paths });
+      cx.simulate_event(FileDropEvent::Pending { position });
+      cx.simulate_event(FileDropEvent::Submit { position });
+      cx.simulate_event(FileDropEvent::Exited);
+      cx.run_until_parked();
+      window.read_with(cx, |this, cx| this.library.read(cx).query.like.clone())
+    };
+    assert_eq!(drop(&["/elsewhere/notes.txt", "/elsewhere/folder"], cx), None);
+    // Nor do photos that only pass over.
+    let (position, paths) = (
+      point(px(400.0), px(300.0)),
+      ExternalPaths([PathBuf::from("/a.jpg")].into_iter().collect()),
+    );
+    cx.simulate_event(FileDropEvent::Entered { position, paths });
+    assert_eq!(window.read_with(cx, |this, _| this.dropping.len()), 1);
+    cx.simulate_event(FileDropEvent::Exited);
+    cx.simulate_click(position, Modifiers::default());
+    assert_eq!(
+      window.read_with(cx, |this, cx| this.library.read(cx).query.like.clone()),
+      None
+    );
+    // The viewer is over the photos. After a key was pressed, GPUI says nothing is hovered.
+    cx.simulate_keystrokes("space");
+    assert!(window.read_with(cx, |this, _| this.viewing));
+    let gallery = |name: &str, photos: &[&str]| {
+      Some(Gallery {
+        name: name.into(),
+        photos: photos.iter().map(|photo| photo.to_string()).collect(),
+      })
+    };
+    assert_eq!(drop(&["/elsewhere/a.JPG"], cx), gallery("a.JPG", &["/elsewhere/a.JPG"]));
+    assert!(!window.read_with(cx, |this, _| this.viewing));
+    assert_eq!(
+      drop(&["/elsewhere/b.jpg", "/elsewhere/notes.txt", "/elsewhere/c.png"], cx),
+      gallery("2 photos", &["/elsewhere/b.jpg", "/elsewhere/c.png"])
+    );
   }
 
   #[::gpui::test]

@@ -1,10 +1,13 @@
 //! What the app and the indexer share: where the data is, and opening the index and the models.
 
-use std::collections::HashSet;
+use std::cell::RefCell;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
+use std::time::SystemTime;
 
 use anyhow::{Context, Result, bail};
 use rclip::db::{Db, VectorCacheReset};
+use rclip::imaging::{preprocess, read_image};
 use rclip::model::download::ModelFiles;
 use rclip::model::{Model, TextQueries, VECTOR_SIZE};
 use rclip::search::Search;
@@ -43,7 +46,10 @@ pub fn scratch() -> Result<PathBuf> {
 /// How much words count next to a gallery's photos.
 const TEXT_WEIGHT: f64 = 2.0;
 
-/// What to search for: photos that fit the words, photos like a gallery's, or both.
+/// Photos read at once when they aren't in the index: as many as the model takes.
+const READ_AT_ONCE: usize = 8;
+
+/// What to search for: photos that fit the words, photos like a gallery's or like dropped ones, or both.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Query {
   pub text: String,
@@ -77,6 +83,15 @@ pub struct Engine {
   pub db: Db,
   pub model: Model,
   filter: PathFilter,
+  /// The photos of the last search that aren't in the index, so that words can be added without reading them again.
+  read: RefCell<HashMap<String, Read>>,
+}
+
+/// A photo that isn't in the index.
+struct Read {
+  modified: Option<SystemTime>,
+  /// None if it can't be read.
+  features: Option<Vec<f32>>,
 }
 
 impl Engine {
@@ -90,6 +105,7 @@ impl Engine {
       db,
       model: Model::new(files, TextQueries::Many),
       filter: PathFilter::new(&[])?,
+      read: RefCell::default(),
     })
   }
 
@@ -130,30 +146,115 @@ impl Engine {
     )
   }
 
-  /// What the photos have in common, as features of length 1.
+  /// What the photos have in common, as features of length 1. Those that aren't in the index are read.
   fn average(&self, photos: &HashSet<&str>) -> Result<Vec<f64>> {
-    let sums = self.db.scan_vectors(
-      "/",
-      || vec![0.0; VECTOR_SIZE],
-      |sum, photo, vector| {
-        if photos.contains(photo) {
-          for (total, value) in sum.iter_mut().zip(rclip::vector::decode(vector)) {
-            *total += value;
-          }
-        }
-        Ok(())
-      },
-    )?;
     let mut average = vec![0.0; VECTOR_SIZE];
-    for sum in sums {
-      for (total, value) in average.iter_mut().zip(sum) {
-        *total += value;
+    let mut others = Vec::new();
+    for &photo in photos {
+      match self.db.vector(photo)? {
+        Some(vector) => add(&mut average, rclip::vector::decode(&vector)),
+        None => others.push(photo),
       }
+    }
+    self.read(&others)?;
+    for features in self.read.borrow().values().filter_map(|read| read.features.as_ref()) {
+      add(&mut average, features.iter().map(|&value| f64::from(value)));
     }
     let length = average.iter().map(|value| value * value).sum::<f64>().sqrt();
     if length == 0.0 {
-      bail!("None of this gallery's photos have been indexed");
+      bail!("Couldn't read the photos to find others like them");
     }
     Ok(average.into_iter().map(|value| value / length).collect())
+  }
+
+  /// Has exactly these photos in `read`.
+  fn read(&self, photos: &[&str]) -> Result<()> {
+    let modified = |photo: &str| std::fs::metadata(photo).and_then(|metadata| metadata.modified()).ok();
+    let mut read = self.read.borrow_mut();
+    let wanted: HashSet<&str> = photos.iter().copied().collect();
+    read.retain(|photo, read| wanted.contains(photo.as_str()) && read.modified == modified(photo));
+    let new: Vec<&str> = photos
+      .iter()
+      .copied()
+      .filter(|photo| !read.contains_key(*photo))
+      .collect();
+    if new.is_empty() {
+      return Ok(());
+    }
+    // The indexer's, so that the features are like those in the index. It's only kept while it's needed.
+    let encoder = self.model.index_encoder()?;
+    for photos in new.chunks(READ_AT_ONCE) {
+      let inputs: Vec<Option<Vec<f32>>> = std::thread::scope(|scope| {
+        let reading: Vec<_> = photos.iter().map(|photo| scope.spawn(|| input(photo))).collect();
+        reading.into_iter().map(|input| input.join().ok().flatten()).collect()
+      });
+      let batch: Vec<f32> = inputs.iter().flatten().flatten().copied().collect();
+      let features = if batch.is_empty() {
+        Vec::new()
+      } else {
+        encoder.encode(&batch)?
+      };
+      let mut features = features.chunks(VECTOR_SIZE).map(<[f32]>::to_vec);
+      for (photo, input) in photos.iter().zip(&inputs) {
+        let features = input.as_ref().and_then(|_| features.next());
+        let modified = modified(photo);
+        read.insert(photo.to_string(), Read { modified, features });
+      }
+    }
+    Ok(())
+  }
+}
+
+/// What the model takes for a photo, or nothing if it can't be read.
+fn input(photo: &str) -> Option<Vec<f32>> {
+  let image = read_image(photo, None, Some(preprocess::IMAGE_SIZE)).ok()?;
+  Some(preprocess::preprocess(&image))
+}
+
+fn add(sum: &mut [f64], features: impl Iterator<Item = f64>) {
+  for (total, value) in sum.iter_mut().zip(features) {
+    *total += value;
+  }
+}
+
+#[cfg(test)]
+mod tests {
+  use super::*;
+
+  /// `RCLIP_MAC_DATADIR=… LIKE=<photo> cargo test -- --ignored like_a_file`, with an index that has the photo.
+  #[test]
+  #[ignore = "needs the models and an index"]
+  fn finds_photos_like_a_file_that_isnt_indexed() {
+    let photo = std::env::var("LIKE").unwrap();
+    let directory = tempfile::tempdir().unwrap();
+    let copy = directory.path().join(Path::new(&photo).file_name().unwrap());
+    std::fs::copy(&photo, &copy).unwrap();
+    let broken = directory.path().join("broken.jpg");
+    std::fs::write(&broken, "not a photo").unwrap();
+    let engine = Engine::open().unwrap();
+    let like = |photos: &[&Path]| {
+      let photos = photos.iter().map(|photo| photo.to_str().unwrap().to_string()).collect();
+      let query = Query {
+        text: String::new(),
+        like: Some(Gallery {
+          name: "dropped".into(),
+          photos,
+        }),
+      };
+      let start = std::time::Instant::now();
+      let found = engine.search(&query, &|_| true, 10);
+      println!("{:?}", start.elapsed());
+      found
+    };
+    for photos in [&[copy.as_path()][..], &[&broken, &copy], &[&copy]] {
+      let found = like(photos).unwrap();
+      println!("{found:#?}");
+      assert_eq!(found[0].0, photo);
+      assert!(found[0].1 > 0.98, "{}", found[0].1);
+    }
+    assert!(like(&[&broken]).is_err());
+    // One that's in the index isn't found as like itself.
+    let found = like(&[Path::new(&photo)]).unwrap();
+    assert!(found.iter().all(|(other, _)| *other != photo));
   }
 }
