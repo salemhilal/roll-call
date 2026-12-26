@@ -12,12 +12,15 @@ use std::path::PathBuf;
 use std::rc::Rc;
 use std::time::Duration;
 
+use futures::StreamExt;
+use futures::channel::mpsc::UnboundedReceiver;
 use gpui_kit::component::Sizable;
 use gpui_kit::component::input::{Input, InputEvent, InputState};
 use gpui_kit::component::native_menu::NativeMenu;
 use gpui_kit::component::tooltip::Tooltip;
 use gpui_kit::prelude::FluentBuilder;
 use gpui_kit::*;
+use tempfile::TempDir;
 
 use self::grid::{Dragged, Grid};
 use self::grouping::Grouping;
@@ -27,9 +30,10 @@ use crate::engine::Query;
 use crate::folders::Place;
 use crate::group::Layer;
 use crate::layout::Layout;
-use crate::library::{Library, ROW_HEIGHTS, Settings};
+use crate::library::{ExportStatus, Library, ROW_HEIGHTS, Settings, Update};
 use crate::order::Order;
 use crate::photos_library::{self, is_library};
+use crate::promises::Promised;
 use crate::style::{self, AMBER, BACK, BLUE, BLUE_BACK, DIM, EDGE, HOVER, INK, LINE, PANEL, TEXT, button, check, key};
 use crate::{folders, native, upkeep};
 
@@ -198,6 +202,10 @@ pub struct SearchWindow {
   grouping: Grouping,
   /// Photos that are being dragged over the window from another app.
   dropping: Vec<String>,
+  /// How many are that the other app only promises to write.
+  promised: usize,
+  /// The last drop of those.
+  awaited: u64,
 }
 
 impl SearchWindow {
@@ -250,6 +258,8 @@ impl SearchWindow {
       moving_window: false,
       grouping: Grouping::default(),
       dropping: Vec::new(),
+      promised: 0,
+      awaited: 0,
     }
   }
 
@@ -628,8 +638,67 @@ impl SearchWindow {
   /// Searches for photos like those dropped, which needn't be in any source.
   fn drop_files(&mut self, window: &mut Window, cx: &mut Context<Self>) {
     let photos = std::mem::take(&mut self.dropping);
+    if !photos.is_empty() {
+      self.search_like_photos(photos, None, window, cx);
+    }
+  }
+
+  /// Hears of photos that other apps promise to write, such as Apple Photos.
+  pub fn follow_promises(
+    &mut self,
+    mut promised: UnboundedReceiver<Promised>,
+    window: &mut Window,
+    cx: &mut Context<Self>,
+  ) {
+    cx.spawn_in(window, async move |this, cx| {
+      while let Some(promised) = promised.next().await {
+        let heard = this.update_in(cx, |this, window, cx| this.hear_of_promises(promised, window, cx));
+        if heard.is_err() {
+          break;
+        }
+      }
+    })
+    .detach();
+  }
+
+  fn hear_of_promises(&mut self, promised: Promised, window: &mut Window, cx: &mut Context<Self>) {
+    let say = |text: String, is_done, cx: &mut Context<Self>| {
+      let status = Update::Exporting(ExportStatus {
+        text,
+        is_done,
+        folder: None,
+      });
+      self.library.update(cx, |library, cx| library.apply(status, cx));
+    };
+    match promised {
+      Promised::Over(count) => self.promised = count,
+      Promised::Left => self.promised = 0,
+      Promised::Dropped(drop) => {
+        say("getting what was dropped…".into(), false, cx);
+        self.promised = 0;
+        self.awaited = drop;
+        window.activate_window();
+      }
+      // Something else has been dropped since.
+      Promised::Written(drop, _) if drop != self.awaited => {}
+      Promised::Written(_, Ok(files)) => {
+        self.library.update(cx, |library, _| library.export_status = None);
+        self.search_like_photos(files.photos, Some(files.folder), window, cx);
+      }
+      Promised::Written(_, Err(error)) => say(format!("couldn't get what was dropped: {error:#}"), true, cx),
+    }
+    cx.notify();
+  }
+
+  /// Searches for photos like these, from the folder if that was made for them.
+  fn search_like_photos(
+    &mut self,
+    photos: Vec<String>,
+    folder: Option<TempDir>,
+    window: &mut Window,
+    cx: &mut Context<Self>,
+  ) {
     let name = match &photos[..] {
-      [] => return,
       [photo] => file_name(photo).to_string(),
       photos => format!("{} photos", photos.len()),
     };
@@ -638,13 +707,17 @@ impl SearchWindow {
     self.exporting = None;
     self.settings_open = false;
     self.grouping.is_open = false;
-    self.search_like(Some(Gallery { name, photos }), window, cx);
+    let like = Gallery { name, photos };
+    self.search_like(Some(like), window, cx);
+    if let Some(folder) = folder {
+      self.library.update(cx, |library, _| library.keep_dropped(folder));
+    }
     window.focus(&self.photos_focus, cx);
   }
 
   /// What's over the window while photos from another app are.
   fn drop_hint(&self) -> Option<Div> {
-    let hint = match self.dropping.len() {
+    let hint = match self.dropping.len().max(self.promised) {
       0 => return None,
       1 => "find photos like this".to_string(),
       count => format!("find photos like these {count}"),
@@ -1881,7 +1954,7 @@ mod tests {
   use std::sync::mpsc;
 
   use super::*;
-  use crate::library::{ExportStatus, Update};
+  use crate::promises::Files;
 
   /// A window on a library whose search found five photos, with the grid focused.
   fn open(
@@ -2453,6 +2526,48 @@ mod tests {
       drop(&["/elsewhere/b.jpg", "/elsewhere/notes.txt", "/elsewhere/c.png"], cx),
       gallery("2 photos", &["/elsewhere/b.jpg", "/elsewhere/c.png"])
     );
+  }
+
+  #[::gpui::test]
+  fn promised_photos_are_searched_for_and_kept_until_another_search(cx: &mut ::gpui::TestAppContext) {
+    let (window, _directory, cx) = open(cx);
+    let hear = |promised: Promised, cx: &mut ::gpui::VisualTestContext| {
+      window.update_in(cx, |this, window, cx| this.hear_of_promises(promised, window, cx));
+      cx.run_until_parked();
+    };
+    let files = || {
+      let folder = tempfile::tempdir().unwrap();
+      let photos = vec![folder.path().join("a.png").to_str().unwrap().to_string()];
+      Files { photos, folder }
+    };
+    let like = |cx: &mut ::gpui::VisualTestContext| {
+      let like = window.read_with(cx, |this, cx| this.library.read(cx).query.like.clone());
+      like.map(|like| like.photos)
+    };
+    hear(Promised::Over(1), cx);
+    assert_eq!(window.read_with(cx, |this, _| this.promised), 1);
+    hear(Promised::Dropped(1), cx);
+    hear(Promised::Dropped(2), cx);
+    assert_eq!(window.read_with(cx, |this, _| this.promised), 0);
+    let (first, second) = (files(), files());
+    let (photos, folder) = (second.photos.clone(), second.folder.path().to_path_buf());
+    // The later drop is what counts, whichever is there first.
+    hear(Promised::Written(2, Ok(second)), cx);
+    hear(Promised::Written(1, Ok(first)), cx);
+    assert_eq!(like(cx), Some(photos.clone()));
+    // Words narrow it, and it's searched for again when the index changes.
+    window.update_in(cx, |this, window, cx| {
+      this.input.update(cx, |input, cx| input.focus(window, cx))
+    });
+    cx.simulate_input("at");
+    assert_eq!(like(cx), Some(photos));
+    assert!(folder.exists());
+    window.update_in(cx, |this, window, cx| this.search_like(None, window, cx));
+    assert!(!folder.exists());
+    hear(Promised::Dropped(3), cx);
+    hear(Promised::Written(3, Err(anyhow::anyhow!("offline"))), cx);
+    let status = window.read_with(cx, |this, cx| this.library.read(cx).export_status.clone().unwrap());
+    assert!(status.is_done && status.text.contains("offline"));
   }
 
   #[::gpui::test]

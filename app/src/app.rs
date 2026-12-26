@@ -9,11 +9,11 @@ use gpui_kit::*;
 use crate::library::Library;
 use crate::login::LoginItem;
 use crate::native::{MenuBarItem, MenuCommand};
-use crate::style;
 use crate::window::{
   self, AddCatalog, AddFolder, AddPhotosLibrary, CloseViewer, Copy, CopyPath, FocusGrid, SearchWindow, SelectAll,
   SelectRight, ShowInFinder, ToggleSearch, ToggleSelect, ToggleStack, ToggleViewer, TurnLeft, TurnRight,
 };
+use crate::{promises, style};
 
 actions!(rclip_mac, [Quit, CloseWindow, ShowSettings, UpdateIndex]);
 
@@ -38,7 +38,13 @@ fn open_window(library: &Entity<Library>, cx: &mut App) {
     };
     let library = library.clone();
     if let Err(error) = cx.open_window(options, |window, cx| {
-      cx.new(|cx| SearchWindow::new(library, window, cx))
+      let promised = promises::accept(window);
+      let search = cx.new(|cx| SearchWindow::new(library, window, cx));
+      match promised {
+        Ok(promised) => search.update(cx, |search, cx| search.follow_promises(promised, window, cx)),
+        Err(error) => eprintln!("can't take photos from Apple Photos: {error:#}"),
+      }
+      search
     }) {
       eprintln!("couldn't open the window: {error:#}");
     }

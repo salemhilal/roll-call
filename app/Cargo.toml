@@ -30,6 +30,8 @@ objc2-vision = { version = "0.3", default-features = false, features = [
   "std", "VNGenerateAttentionBasedSaliencyImageRequest", "VNGenerateObjectnessBasedSaliencyImageRequest",
   "VNObservation", "VNRequest", "VNRequestHandler", "objc2-core-graphics", "objc2-core-video",
 ] }
+# As GPUI has it, for its windows' views.
+raw-window-handle = "0.6"
 # As rclip has it, so that SQLite is built in once.
 rusqlite = { version = "0.44", features = ["bundled"] }
 tempfile = "3"

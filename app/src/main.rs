@@ -17,6 +17,7 @@ mod missing;
 mod native;
 mod order;
 mod photos_library;
+mod promises;
 mod saliency;
 mod store;
 mod style;

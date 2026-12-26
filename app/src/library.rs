@@ -298,6 +298,8 @@ pub struct Library {
   copies: u64,
   /// What was copied last, and before that, which an app may still be reading.
   copied: VecDeque<Copied>,
+  /// Files another app wrote for the current search, for photos dropped here.
+  dropped: Option<tempfile::TempDir>,
   scores: HashMap<String, f32>,
   sizes: HashMap<String, (u32, u32)>,
   /// Quarter turns clockwise that photos are shown at. The files stay as they are.
@@ -772,6 +774,7 @@ impl Library {
       export_status: None,
       copies: 0,
       copied: VecDeque::new(),
+      dropped: None,
       scores: HashMap::new(),
       sizes: HashMap::new(),
       measuring: HashSet::new(),
@@ -1420,7 +1423,16 @@ impl Library {
     }
   }
 
+  /// Keeps the files that another app wrote for the current search, as long as that's what is searched for.
+  pub fn keep_dropped(&mut self, folder: tempfile::TempDir) {
+    self.dropped = Some(folder);
+  }
+
   pub fn search(&mut self, query: Query, cx: &mut Context<Self>) {
+    // Words that narrow a search, and repeating it when something has changed, leave what it's like as it was.
+    if query.like != self.query.like {
+      self.dropped = None;
+    }
     self.query = query;
     self.search_number += 1;
     let request = self.request();
