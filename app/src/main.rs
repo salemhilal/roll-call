@@ -13,7 +13,6 @@ mod group;
 mod indexer;
 mod layout;
 mod library;
-mod login;
 mod missing;
 mod native;
 mod order;
@@ -37,11 +36,7 @@ fn main() -> ExitCode {
     ["index", folder, ref options @ ..] => indexer::run(folder, options),
     ["bench", ref options @ ..] => bench::run(options),
     [] => {
-      app::run(false);
-      Ok(())
-    }
-    [login::BACKGROUND] => {
-      app::run(true);
+      app::run();
       Ok(())
     }
     _ => Err(anyhow::anyhow!("unknown arguments: {}", args.join(" "))),

@@ -1,7 +1,7 @@
 # Plan: a Mac app for rclip
 
 A native Mac app around [rclip](https://github.com/yurijmikhalevich/rclip), which searches
-images by what they show. You choose folders, the app keeps them indexed in the background,
+images by what they show. You choose folders, the app keeps them indexed while it's open,
 and you search them by text or by example. Everything runs on the Mac.
 
 What it does today, and what tests each part, is in [FEATURES.md](FEATURES.md).
@@ -66,10 +66,9 @@ images, a progress callback, and cancellation.
 | Rotation | Only how the app shows a photo, in `turns.json`. The files stay as they are. Exported JPEGs are turned, exported originals aren't | Low |
 | Export | Copies a gallery or Selects to a new folder, as the original files or as JPEGs with the same longest side (2048 pixels unless changed; smaller photos aren't enlarged). The JPEGs are in sRGB and have no metadata, so no locations. It never writes over anything: names already taken get a number | Low |
 | Folder picker | GPUI | Low |
-| Reveal in Finder, launch at login | `NSWorkspace`, a launch agent | Low: work |
+| Reveal in Finder | `NSWorkspace` | Low: works |
 | Folder watching | FSEvents, through `notify` | Low: works |
 | App icon | `app/icon`, set when the app starts, because only a bundle would have it from its files. Once there's a bundle, it can have the same `AppIcon.icns` | Low: works |
-| Menu bar item | `NSStatusItem` with a native menu | Low: GPUI apps keep running with no windows |
 | Full-size viewer | GPUI. It replaced Quick Look, which renders RAW files its own way, briefly shows the previous photo, and keeps its own selection | Low: works |
 | Dragging files out | GPUI's `external_drag_payload` | Low: GPUI does it, but not yet tried by hand |
 | Apple Photos | Like a Lightroom catalog: SQLite reads a copy of the library's database, and photos are read from the files in the library, edited ones in their edited version. If an original is only in iCloud, its smaller version here is used. Hidden, deleted and shared photos are left out, and are never indexed. Photos are shown by month and under the names they were taken with. New photos are noticed right away, and deleted ones with the next check | Medium: the app needs Full Disk Access once it's launched by itself, and Apple could change the format |
@@ -82,8 +81,9 @@ images, a progress callback, and cancellation.
   Settings (Command-,) turn watching off and set the hours.
 - One folder at a time. Low Power Mode pauses indexing, unless it's asked for or Settings say otherwise. Still to do:
   pause on heat, and optionally on battery.
-- At login, if Settings say so, the app starts without its window. A launch agent does that. Once the app is a signed
-  bundle, `SMAppService` should.
+- Only while the app is open, and closing its window quits it. It once had a menu bar item, and could start at login, to
+  index at other times too. Checking everything at launch is enough, and an app that's only there when it's asked for is
+  simpler.
 - Unplugged drives are skipped, and their photos stay in the index but out of the results. The sidebar shows such a
   source with a crossed-out drive in place of its checkbox, and says which drive to plug in. A catalog that only misses
   some of its folders stays usable. When a drive is back, its sources are searched as before and checked for changes.
@@ -94,7 +94,7 @@ images, a progress callback, and cancellation.
   catalog that can't be read, that waits until it can be, for as long as the app is open.
 - Results come best match first, with folders together, or with similar photos together. The last joins the two groups
   most alike until there's one (Ward's method): 0.06 s for 500 photos, 8 s for 10,000.
-- Image caches hold a fixed number of photos, and are emptied when the window closes.
+- Image caches hold a fixed number of photos.
 - Skip iCloud files that aren't downloaded. rclip has no handling for them, so indexing
   would probably download them.
 
@@ -103,7 +103,7 @@ images, a progress callback, and cancellation.
 1. **Spike.** Prove searching during indexing, warm search speed, the menu bar item, Quick
    Look, and dragging out. Measure memory.
 2. **Usable app.** Folders, indexing progress, search, grid, preview.
-3. **Background.** Folder watching, scheduling, pausing in Low Power Mode, and launch at login (done).
+3. **Background.** Folder watching, scheduling, and pausing in Low Power Mode (done).
 4. **Polish.** Find similar, combined queries ("beach + sunset - people"), exclusions, a
    global hotkey.
 5. **Release.** Signing, notarization, updates, license notices.
@@ -133,8 +133,8 @@ Sequence's eight sample photos. Real libraries, with bigger files and RAW, will 
 | Memory | App about 530 MB (715 MB peak), most of it the text model. Indexer 160 MB peak |
 | Index size | About 0.9 KB a photo |
 | Force-quitting the app mid-index | The indexer stops, what it had committed is kept, and the index passes SQLite's integrity check |
-| Menu bar item | Shows. Choosing its commands hasn't been tried |
-| Closing and reopening the window | Works; the app keeps running |
+| Menu bar item | Showed, but since removed |
+| Closing and reopening the window | Worked, but since then closing it quits the app |
 | Quick Look | Worked, but since replaced by the app's own viewer |
 | Dragging photos out | Built, not tried |
 

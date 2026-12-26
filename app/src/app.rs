@@ -1,15 +1,11 @@
-//! The app: its window, menus, and menu bar item.
+//! The app: its window and menus. It runs for as long as the window is open.
 
 use std::borrow::Cow;
 
-use futures::StreamExt;
-use futures::channel::mpsc::unbounded;
 use gpui_kit::*;
 
 use crate::drop_hint::DropHint;
 use crate::library::Library;
-use crate::login::LoginItem;
-use crate::native::{MenuBarItem, MenuCommand};
 use crate::window::{
   self, AddCatalog, AddFolder, AddPhotosLibrary, CloseViewer, Copy, CopyPath, FocusGrid, SearchWindow, SelectAll,
   SelectRight, ShowInFinder, ToggleSearch, ToggleSelect, ToggleStack, ToggleViewer, TurnLeft, TurnRight,
@@ -18,43 +14,40 @@ use crate::{native, promises, style};
 
 actions!(rclip_mac, [Quit, CloseWindow, ShowSettings, UpdateIndex]);
 
-fn open_window(library: &Entity<Library>, cx: &mut App) {
-  if let Some(window) = cx.windows().first().copied() {
-    let _ = window.update(cx, |_, window, _| window.activate_window());
-  } else {
-    let options = WindowOptions {
-      titlebar: Some(TitlebarOptions {
-        title: Some("Photo search".into()),
-        appears_transparent: true,
-        traffic_light_position: Some(window::TRAFFIC_LIGHTS),
-      }),
-      app_owns_titlebar_drag: true,
-      window_bounds: Some(WindowBounds::Windowed(Bounds::centered(
-        None,
-        size(px(1100.0), px(760.0)),
-        cx,
-      ))),
-      window_min_size: Some(size(px(940.0), px(480.0))),
-      ..Default::default()
-    };
-    let library = library.clone();
-    if let Err(error) = cx.open_window(options, |window, cx| {
-      let hint = DropHint::new(window);
-      // Over the hint, which would be in the way of drags.
-      let promised = promises::accept(window);
-      let search = cx.new(|cx| SearchWindow::new(library, window, cx));
-      match hint {
-        Ok(hint) => search.update(cx, |search, _| search.drop_hint = Some(hint)),
-        Err(error) => eprintln!("can't show where to drop photos: {error:#}"),
-      }
-      match promised {
-        Ok(promised) => search.update(cx, |search, cx| search.follow_promises(promised, window, cx)),
-        Err(error) => eprintln!("can't take photos from Apple Photos: {error:#}"),
-      }
-      search
-    }) {
-      eprintln!("couldn't open the window: {error:#}");
+fn open_window(library: Entity<Library>, cx: &mut App) {
+  let options = WindowOptions {
+    titlebar: Some(TitlebarOptions {
+      title: Some("Photo search".into()),
+      appears_transparent: true,
+      traffic_light_position: Some(window::TRAFFIC_LIGHTS),
+    }),
+    app_owns_titlebar_drag: true,
+    window_bounds: Some(WindowBounds::Windowed(Bounds::centered(
+      None,
+      size(px(1100.0), px(760.0)),
+      cx,
+    ))),
+    window_min_size: Some(size(px(940.0), px(480.0))),
+    ..Default::default()
+  };
+  if let Err(error) = cx.open_window(options, |window, cx| {
+    let hint = DropHint::new(window);
+    // Over the hint, which would be in the way of drags.
+    let promised = promises::accept(window);
+    let search = cx.new(|cx| SearchWindow::new(library, window, cx));
+    match hint {
+      Ok(hint) => search.update(cx, |search, _| search.drop_hint = Some(hint)),
+      Err(error) => eprintln!("can't show where to drop photos: {error:#}"),
     }
+    match promised {
+      Ok(promised) => search.update(cx, |search, cx| search.follow_promises(promised, window, cx)),
+      Err(error) => eprintln!("can't take photos from Apple Photos: {error:#}"),
+    }
+    search
+  }) {
+    eprintln!("couldn't open the window: {error:#}");
+    // GPUI only does once a window closes.
+    cx.quit();
   }
   cx.activate(true);
 }
@@ -104,14 +97,11 @@ impl AssetSource for Icons {
   }
 }
 
-/// Runs the app, at login without its window.
-pub fn run(in_background: bool) {
-  let app = application().with_assets(Icons);
-  let (commands, mut received) = unbounded();
-  let reopen = commands.clone();
-  app.on_reopen(move |_| {
-    let _ = reopen.unbounded_send(MenuCommand::Search);
-  });
+/// Runs the app until its window is closed.
+pub fn run() {
+  let app = application()
+    .with_assets(Icons)
+    .with_quit_mode(QuitMode::LastWindowClosed);
   app.run(move |cx| {
     gpui_kit::init(cx);
     style::init(cx);
@@ -179,12 +169,9 @@ pub fn run(in_background: bool) {
     if let Ok(query) = std::env::var("RCLIP_MAC_QUERY") {
       library.update(cx, |library, _| library.query.text = query);
     }
-    let shown = library.clone();
-    cx.on_action(move |_: &ShowSettings, cx| {
-      let library = shown.clone();
+    cx.on_action(|_: &ShowSettings, cx| {
       // The window is busy with this action until then.
-      cx.defer(move |cx| {
-        open_window(&library, cx);
+      cx.defer(|cx| {
         if let Some(window) = cx
           .windows()
           .first()
@@ -196,45 +183,9 @@ pub fn run(in_background: bool) {
     });
     let updated = library.clone();
     cx.on_action(move |_: &UpdateIndex, cx| updated.update(cx, |library, cx| library.update_index(cx)));
-    let followed = LoginItem::new().and_then(|item| item.follow(&std::env::current_exe()?));
-    if let Err(error) = followed {
-      eprintln!("couldn't update the login item: {error:#}");
-    }
-    let shown = library.clone();
-    cx.on_window_closed(move |cx, _| {
-      if cx.windows().is_empty() {
-        shown.update(cx, |library, _| library.release_images());
-      }
-    })
-    .detach();
-    let menu_bar = MenuBarItem::new(commands);
-    if let Err(error) = &menu_bar {
-      eprintln!("no menu bar item: {error:#}");
-    }
-    if !in_background {
-      open_window(&library, cx);
-    }
+    open_window(library, cx);
     if std::env::var_os("RCLIP_MAC_DEMO").is_some() {
       demo(cx);
     }
-    cx.spawn(async move |cx| {
-      if std::env::var_os("RCLIP_MAC_DEMO").is_some() {
-        cx.background_executor().timer(std::time::Duration::from_secs(3)).await;
-        eprintln!(
-          "demo: menu bar item at {:?}",
-          menu_bar.as_ref().ok().and_then(MenuBarItem::frame)
-        );
-      }
-      // Kept here, so that it stays in the menu bar for as long as its commands are heard.
-      let _menu_bar = menu_bar;
-      while let Some(command) = received.next().await {
-        cx.update(|cx| match command {
-          MenuCommand::Search => open_window(&library, cx),
-          MenuCommand::Reindex => library.update(cx, |library, cx| library.update_index(cx)),
-          MenuCommand::Quit => cx.quit(),
-        });
-      }
-    })
-    .detach();
   });
 }

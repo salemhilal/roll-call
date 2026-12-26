@@ -1750,13 +1750,6 @@ impl Library {
     self.search(self.query.clone(), cx);
   }
 
-  /// Frees the photos' memory while no window shows them.
-  pub fn release_images(&mut self) {
-    for images in [&mut self.thumbs, &mut self.large, &mut self.full] {
-      images.clear();
-    }
-  }
-
   /// Stops the indexer, and has it go on later. What it has done so far is kept.
   fn interrupt(&mut self) {
     if let Some((folder, child)) = &mut self.indexing

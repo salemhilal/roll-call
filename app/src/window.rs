@@ -3171,7 +3171,7 @@ mod tests {
     cx.run_until_parked();
     // The dialog is 380 wide, in the middle. Its first two choices are "update" and "hourly".
     let middle = cx.update(|window, _| window.viewport_size() / 2.0);
-    for y in [-76.0, -42.0] {
+    for y in [-59.0, -25.0] {
       cx.simulate_click(
         point(middle.width - px(60.0), middle.height + px(y)),
         Default::default(),

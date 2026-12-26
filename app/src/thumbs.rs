@@ -102,11 +102,6 @@ impl Images {
     self.entries.retain(|_, entry| entry.image.is_some());
   }
 
-  /// Forgets all photos, once no window shows them.
-  pub fn clear(&mut self) {
-    self.entries = HashMap::new();
-  }
-
   /// Turns the photo, if it's here, and returns the image that is no longer drawn.
   pub fn turn(&mut self, path: &str, turns: u8) -> Option<Arc<RenderImage>> {
     let entry = self.entries.get_mut(path)?;

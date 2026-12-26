@@ -141,8 +141,7 @@ A line covers what it says, not everything around it. Change this file in the sa
 
 ## The app itself
 
-- Keeps running without its window, with a menu bar item to search, update and quit: **by hand**
-- Opens at login without its window, if set to: `turns_on_and_off_and_follows_the_app`; the login itself, **by hand**
+- Runs while its window is open, and quits when that's closed: **by hand**
 - Remembers settings, sources, collections and rotations between runs: `saves_and_loads_and_refuses_a_damaged_file`
   - Opens with a damaged settings file, and sets that aside: `opens_with_damaged_settings_and_keeps_them`
 - Improves its older database without losing anything: `rebuilds_the_wasteful_table_without_losing_anything`

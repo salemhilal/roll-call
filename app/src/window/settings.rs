@@ -1,9 +1,8 @@
-//! The settings dialog: when the folders are checked for changes, and opening at login.
+//! The settings dialog: when the folders are checked for changes, and which are ignored.
 
 use super::dialog::{choice, last_row, row};
 use super::*;
 use crate::library::UP_TO_DATE;
-use crate::login::LoginItem;
 
 /// The times between full checks that are offered, in hours. Any other can be set in settings.json.
 const CHECKS: [(&str, Option<u32>); 4] = [
@@ -91,17 +90,6 @@ impl SearchWindow {
           .update(cx, |library, cx| library.set_pause_in_low_power(on, cx));
       }))
     }));
-    let opens = LoginItem::new().is_ok_and(|item| item.is_on());
-    let login = row("at login").children([("open", true), ("don't open", false)].map(|(label, on)| {
-      choice(label, label, opens == on).on_click(cx.listener(move |this, _, _, cx| {
-        if let Err(error) = LoginItem::new().and_then(|item| item.set(on)) {
-          this.library.update(cx, |library, _| {
-            library.index_status = format!("couldn't set that: {error:#}")
-          });
-        }
-        cx.notify();
-      }))
-    }));
     let ignored = library_ignored.into_iter().enumerate().map(|(index, folder)| {
       let remove = div()
         .id(("stop-ignoring", index))
@@ -167,7 +155,6 @@ impl SearchWindow {
       watching.into_any_element(),
       checks.into_any_element(),
       power.into_any_element(),
-      login.into_any_element(),
       ignore.into_any_element(),
     ];
     if has_ignored {
