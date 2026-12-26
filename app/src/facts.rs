@@ -65,6 +65,27 @@ pub enum Enough {
   Everything,
 }
 
+/// When a file was last modified, in nanoseconds, and how large it is. Another version means that it has changed.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct Version {
+  pub modified_at: i64,
+  pub size: u64,
+}
+
+impl Version {
+  pub fn of(metadata: &std::fs::Metadata) -> Self {
+    Version {
+      modified_at: metadata.st_mtime() * 1_000_000_000 + metadata.st_mtime_nsec(),
+      size: metadata.len(),
+    }
+  }
+
+  /// Nothing if the file isn't there.
+  pub fn at(path: &str) -> Option<Self> {
+    Some(Self::of(&std::fs::metadata(path).ok()?))
+  }
+}
+
 /// Whether reading the file would download it from iCloud.
 pub fn is_in_icloud(metadata: &std::fs::Metadata) -> bool {
   /// From <sys/stat.h>, which the libc crate doesn't cover.
@@ -521,7 +542,7 @@ impl FactsDb {
 
   /// What's kept about the photo, unless it has changed since. The inner option is empty if it can't be read.
   /// Earlier versions kept less, which may not be enough.
-  fn get(&self, photo: &str, modified_at: i64, size: u64, enough: Enough) -> Result<Option<Option<Facts>>> {
+  fn get(&self, photo: &str, version: Version, enough: Enough) -> Result<Option<Option<Facts>>> {
     let mut statement = self.0.prepare_cached(
       "SELECT width, height, brightest, miniature, darkest, colors, saliency FROM photos
         WHERE path = ? AND modified_at = ? AND size = ? AND (width = 0 OR ? OR colors IS NOT NULL) AND (width = 0 OR ? OR saliency IS NOT NULL)",
@@ -530,8 +551,8 @@ impl FactsDb {
       .query_row(
         params![
           photo,
-          modified_at,
-          size as i64,
+          version.modified_at,
+          version.size as i64,
           enough == Enough::Look,
           enough != Enough::Everything
         ],
@@ -557,13 +578,10 @@ impl FactsDb {
     let mut found = vec![None; photos.len()];
     let mut missing = Vec::new();
     for (index, photo) in photos.iter().enumerate() {
-      let Ok(metadata) = std::fs::metadata(photo) else {
-        continue;
-      };
-      let modified_at = metadata.st_mtime() * 1_000_000_000 + metadata.st_mtime_nsec();
-      match self.get(photo, modified_at, metadata.len(), enough)? {
+      let Some(version) = Version::at(photo) else { continue };
+      match self.get(photo, version, enough)? {
         Some(facts) => found[index] = facts,
-        None => missing.push((index, photo, modified_at, metadata.len())),
+        None => missing.push((index, photo, version)),
       }
     }
     if missing.is_empty() {
@@ -589,7 +607,7 @@ impl FactsDb {
       }
     });
     let transaction = self.0.transaction()?;
-    for ((index, photo, modified_at, size), facts) in read.into_inner().unwrap_or_else(|p| p.into_inner()) {
+    for ((index, photo, version), facts) in read.into_inner().unwrap_or_else(|p| p.into_inner()) {
       let (width, height, brightest, miniature, darkest, colors, saliency) = match &facts {
         Some(facts) => (
           facts.width,
@@ -606,8 +624,8 @@ impl FactsDb {
         .prepare_cached("INSERT OR REPLACE INTO photos VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)")?
         .execute(params![
           photo,
-          modified_at,
-          *size as i64,
+          version.modified_at,
+          version.size as i64,
           width,
           height,
           brightest,
@@ -682,12 +700,16 @@ pub mod tests {
     }
     drop(old);
     let before = std::fs::metadata(&file).unwrap().len();
+    let version = Version {
+      modified_at: 1,
+      size: 1,
+    };
     for _ in 0..2 {
       let db = FactsDb::open(&file).unwrap();
       assert_eq!(db.photos("/a").unwrap().len(), 500);
       // It has to be read again for what wasn't kept then.
-      assert_eq!(db.get("/a/7.jpg", 1, 1, Enough::Colors).unwrap(), None);
-      let kept = db.get("/a/7.jpg", 1, 1, Enough::Look).unwrap().unwrap().unwrap();
+      assert_eq!(db.get("/a/7.jpg", version, Enough::Colors).unwrap(), None);
+      let kept = db.get("/a/7.jpg", version, Enough::Look).unwrap().unwrap().unwrap();
       assert_eq!((&kept.miniature, kept.is_blank()), (&waves.miniature, false));
     }
     assert!(std::fs::metadata(&file).unwrap().len() < before / 2);

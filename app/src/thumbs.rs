@@ -20,6 +20,7 @@ use objc2_image_io::{
   kCGImageSourceThumbnailMaxPixelSize,
 };
 
+use crate::facts::Version;
 use crate::upright::Tag;
 
 /// Photos read at one size, keeping those used last.
@@ -35,6 +36,10 @@ pub struct Images {
 struct Entry {
   /// Nothing while it's being read, or if it can't be.
   image: Option<Arc<RenderImage>>,
+  /// The file's when it was read. Nothing before that, or if it wasn't there.
+  version: Option<Version>,
+  /// `uses` when that began, which tells it from reading the same photo before or after.
+  began: u64,
   /// Quarter turns clockwise it's shown at.
   turns: u8,
   used: u64,
@@ -69,20 +74,27 @@ impl Images {
       path.to_string(),
       Entry {
         image: None,
+        version: None,
+        began: self.uses,
         turns,
         used: self.uses,
       },
     );
+    let began = self.uses;
     let (path, pixels) = (path.to_string(), self.pixels);
     let file = path.clone();
-    let reading = cx
-      .background_executor()
-      .spawn(async move { Some(turned(load(Path::new(&file), pixels)?, turns)) });
+    let reading = cx.background_executor().spawn(async move {
+      // First, so that a change in the meantime isn't missed.
+      let version = Version::at(&file);
+      let image = load(Path::new(&file), pixels).map(|image| turned(image, turns));
+      (version, image)
+    });
     cx.spawn(async move |owner, cx| {
-      let image = reading.await;
+      let (version, image) = reading.await;
       let _ = owner.update(cx, |owner, cx| {
         let cache = images(owner);
-        if let Some(entry) = cache.entries.get_mut(&path) {
+        if let Some(entry) = cache.entries.get_mut(&path).filter(|entry| entry.began == began) {
+          entry.version = version;
           // It may have been turned further in the meantime.
           entry.image = image.map(|image| turned(image, (entry.turns + 4 - turns) % 4));
         }
@@ -100,6 +112,17 @@ impl Images {
   /// Forgets the photos that couldn't be read, so that they're tried again.
   pub fn retry(&mut self) {
     self.entries.retain(|_, entry| entry.image.is_some());
+  }
+
+  /// The photos that have been read, and the version of each.
+  pub fn versions(&self) -> impl Iterator<Item = (&String, Version)> {
+    let entries = self.entries.iter();
+    entries.filter_map(|(path, entry)| Some((path, entry.version?)))
+  }
+
+  /// Forgets the photo, so that it's read again, and returns the image that is no longer drawn.
+  pub fn forget(&mut self, path: &str) -> Option<Arc<RenderImage>> {
+    self.entries.remove(path)?.image
   }
 
   /// Turns the photo, if it's here, and returns the image that is no longer drawn.
@@ -296,6 +319,14 @@ pub fn tag(path: &Path) -> Tag {
   Tag::new(orientation.and_then(|value| u32::try_from(value).ok()), is_from_camera)
 }
 
+/// Width and height, upright, and the version of the file that they're from.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Shape {
+  pub width: u32,
+  pub height: u32,
+  pub version: Version,
+}
+
 /// Width and height, upright, from the file's header.
 pub fn size(path: &Path) -> Option<(u32, u32)> {
   let properties = properties(path)?;
@@ -320,12 +351,18 @@ pub fn size(path: &Path) -> Option<(u32, u32)> {
   Some((width as u32, height as u32))
 }
 
-/// The width and height of each photo that can be read, on several threads: most of the time goes to waiting for the disk.
-pub fn sizes(photos: &[String]) -> Vec<(String, (u32, u32))> {
-  let measure = |photos: &[String]| -> Vec<(String, (u32, u32))> {
+/// The shape of each photo that can be read, on several threads: most of the time goes to waiting for the disk.
+pub fn shapes(photos: &[String]) -> Vec<(String, Shape)> {
+  let shape = |photo: &str| {
+    // First, so that a change in the meantime isn't missed.
+    let version = Version::at(photo)?;
+    let (width, height) = size(Path::new(photo))?;
+    Some(Shape { width, height, version })
+  };
+  let measure = |photos: &[String]| -> Vec<(String, Shape)> {
     photos
       .iter()
-      .filter_map(|photo| Some((photo.clone(), size(Path::new(photo))?)))
+      .filter_map(|photo| Some((photo.clone(), shape(photo)?)))
       .collect()
   };
   std::thread::scope(|scope| {

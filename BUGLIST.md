@@ -17,10 +17,9 @@ some of them. Take an item out, or check it off, in the commit that settles it.
 
 ### Wrong results
 
-- [ ] **3. Edited photos keep their old thumbnail and shape.** Confirmed. `Images::get` and `Library::measure` go by the
-  path only, and so does `measured` in `search_thread`. A crop made in another app doesn't show, even once the photo has
-  been indexed again, and that can last until the app restarts.
-  *Fix:* the photo cache below, or forget a photo's image and size when it changes.
+- [x] **3. Edited photos keep their old thumbnail and shape.** Fixed. Both are kept with the version of the file they're
+  from. When something in a source changed, and after each check of it, the photos that have another version by then are
+  read again.
 - [x] **4. A photo that can't be read once counts as unreadable until it changes.** Fixed. Only files that can be opened
   but aren't photos are remembered as such. Photos that are only in iCloud, that the app may not read, or whose drive goes
   away meanwhile, are tried again, both for the filters and for which way up they are.
@@ -60,8 +59,8 @@ some of them. Take an item out, or check it off, in the commit that settles it.
 
 ## Abstractions
 
-- [ ] **A photo cache** with sizes and the three sizes of images, by path and when the file changed. Fixes 3, and replaces
-  the loops over `thumbs`, `large` and `full`.
+- [ ] **A photo cache** with the shapes and the three sizes of images, instead of the loops over `thumbs`, `large` and
+  `full`.
 - [ ] **An `Indexing` struct** taken out of `Library`: the queue, the process, the moves, and the flags about them.
   `Library` has over 50 fields, and this part has the most complicated states.
 - [ ] **One worker that runs only the newest request.** `search_thread` and `grouping_thread` have the same loop.
@@ -69,4 +68,4 @@ some of them. Take an item out, or check it off, in the commit that settles it.
 
 ## Order
 
-3, 4 and 5, which give wrong results. Then `Status`, which fixes 8 as well as tidying up.
+`Status`, which fixes 8 as well as tidying up. Then 6 and 11, where someone can lose time or trust.

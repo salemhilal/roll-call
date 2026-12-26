@@ -2,7 +2,6 @@
 //! a scorer tells which of those looks upright. The scorer learns from the photos someone turns.
 
 use std::collections::HashMap;
-use std::os::macos::fs::MetadataExt;
 use std::path::Path;
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
@@ -16,7 +15,7 @@ use rclip::vector::{self, ENCODED_LEN};
 use rusqlite::params;
 
 use crate::engine::Engine;
-use crate::facts::{FactsDb, is_readable};
+use crate::facts::{FactsDb, Version, is_readable};
 use crate::thumbs;
 
 /// The scorer to begin with: how much each of the model's features says that a photo is upright. `trains` made it from
@@ -119,8 +118,7 @@ impl FactsDb {
 /// A photo that nothing is known about yet, or that has changed since.
 struct New<'a> {
   photo: &'a String,
-  modified_at: i64,
-  size: u64,
+  version: Version,
   is_turned: bool,
 }
 
@@ -161,14 +159,13 @@ fn missing<'a>(facts: &FactsDb, photos: &'a [String], turned: &HashMap<String, u
     };
     let photo = New {
       photo,
-      modified_at: metadata.st_mtime() * 1_000_000_000 + metadata.st_mtime_nsec(),
-      size: metadata.len(),
+      version: Version::of(&metadata),
       is_turned: turned.contains_key(photo),
     };
     if !is_kept.exists(params![
       photo.photo,
-      photo.modified_at,
-      photo.size as i64,
+      photo.version.modified_at,
+      photo.version.size as i64,
       photo.is_turned
     ])?
       && !crate::facts::is_in_icloud(&metadata)
@@ -234,7 +231,13 @@ fn look_at(
         "INSERT INTO rotations VALUES (?1, ?2, ?3, ?4, ?5, NULL) ON CONFLICT(path) DO UPDATE SET
           turns = iif(modified_at = ?2 AND size = ?3, turns, NULL), modified_at = ?2, size = ?3, tag = ?4, looks = ?5",
       )?
-      .execute(params![new.photo, new.modified_at, new.size as i64, tag as u8, looks])?;
+      .execute(params![
+        new.photo,
+        new.version.modified_at,
+        new.version.size as i64,
+        tag as u8,
+        looks
+      ])?;
   }
   Ok(transaction.commit()?)
 }

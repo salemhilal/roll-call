@@ -16,7 +16,7 @@ use serde::{Deserialize, Serialize};
 use crate::catalog::{Catalog, is_catalog};
 use crate::collections::Collections;
 use crate::engine::{self, Engine, Query};
-use crate::facts::{Enough, Facts, FactsDb, Picker};
+use crate::facts::{Enough, Facts, FactsDb, Picker, Version};
 use crate::folders::{self, Source};
 use crate::group::{self, Example, Found, LAYERS, Layer, Likeness, Pairs, Place};
 use crate::indexer::Message;
@@ -24,7 +24,7 @@ use crate::missing;
 use crate::missing::Missing;
 use crate::native;
 use crate::order::{self, Order};
-use crate::thumbs::{self, Images};
+use crate::thumbs::{self, Images, Shape};
 use crate::watch::Watch;
 use crate::{export, store, upkeep};
 
@@ -249,8 +249,10 @@ pub enum Update {
   Catalog(String, anyhow::Result<Arc<Catalog>>),
   /// How well the photos that this search may show match it.
   Scores(u64, HashMap<String, f32>),
-  /// Width and height, for photos measured since the last ones.
-  Sizes(Vec<(String, (u32, u32))>),
+  /// For photos measured since the last ones.
+  Shapes(Vec<(String, Shape)>),
+  /// These photos changed after they were read for the window. Their shapes now follow, for those that can be read.
+  Edited(HashSet<String>, Vec<(String, Shape)>),
   Exporting(ExportStatus),
   Copied(Copied),
   /// The photos that turned out to be on their side or upside down, and the quarter turns clockwise to show them at.
@@ -324,7 +326,7 @@ pub struct Library {
   /// Files another app wrote for the current search, for photos dropped here.
   dropped: Option<tempfile::TempDir>,
   scores: HashMap<String, f32>,
-  sizes: HashMap<String, (u32, u32)>,
+  shapes: HashMap<String, Shape>,
   /// Quarter turns clockwise that photos are shown at. The files stay as they are.
   turns: HashMap<String, u8>,
   turns_file: PathBuf,
@@ -455,8 +457,8 @@ fn search(
   // If grouping takes long, they're shown by how well they match in the meantime, with the shapes of the first ones
   // known. If the app is gone, the search ends soon anyway.
   let mut early = |photos: &[String]| {
-    let sizes = thumbs::sizes(&photos[..photos.len().min(FIRST_SHOWN)]);
-    let _ = updates.unbounded_send(Update::Sizes(sizes));
+    let shapes = thumbs::shapes(&photos[..photos.len().min(FIRST_SHOWN)]);
+    let _ = updates.unbounded_send(Update::Shapes(shapes));
     let _ = report(photos.to_vec().into());
   };
   let (order, layers) = (request.order, &request.layers);
@@ -491,19 +493,23 @@ fn search(
       return Ok(Some(newer));
     }
     // The shapes come first, so that what's on screen doesn't shift once it's there.
-    let new: Vec<String> = photos
-      .iter()
-      .filter(|photo| !measured.contains(*photo))
-      .cloned()
-      .collect();
     if filtering {
+      let versions: Vec<_> = photos.iter().map(|photo| Version::at(photo)).collect();
       // The indexer sees to what an earlier version didn't keep: reading that much now would take long.
       let facts = facts.facts(photos, 8, Enough::Look)?;
-      let known = photos.iter().zip(&facts).filter_map(|(photo, facts)| {
+      let known = photos.iter().zip(&facts).zip(versions);
+      let known = known.filter_map(|((photo, facts), version)| {
         let facts = facts.as_ref()?;
-        Some((photo.clone(), (facts.width, facts.height)))
+        let shape = Shape {
+          width: facts.width,
+          height: facts.height,
+          version: version?,
+        };
+        Some((photo.clone(), shape))
       });
-      updates.unbounded_send(Update::Sizes(known.collect()))?;
+      let known: Vec<_> = known.collect();
+      measured.extend(known.iter().map(|(photo, _)| photo.clone()));
+      updates.unbounded_send(Update::Shapes(known))?;
       for (photo, facts) in photos.iter().zip(facts) {
         picker.add(photo.clone(), facts.map(|facts| facts.turned(turned(photo))).as_ref());
       }
@@ -516,12 +522,15 @@ fn search(
         report(picker.photos.clone().into())?;
       }
     } else {
-      updates.unbounded_send(Update::Sizes(thumbs::sizes(&new)))?;
+      let new = photos.iter().filter(|photo| !measured.contains(*photo));
+      let new = thumbs::shapes(&new.cloned().collect::<Vec<_>>());
+      // Those that can't be read are tried again next time.
+      measured.extend(new.iter().map(|(photo, _)| photo.clone()));
+      updates.unbounded_send(Update::Shapes(new))?;
       if index == 0 {
         report(std::mem::take(&mut found))?;
       }
     }
-    measured.extend(new);
   }
   if filtering || ranked.is_empty() {
     picker.photos.truncate(request.limit);
@@ -808,7 +817,7 @@ impl Library {
       copied: VecDeque::new(),
       dropped: None,
       scores: HashMap::new(),
-      sizes: HashMap::new(),
+      shapes: HashMap::new(),
       measuring: HashSet::new(),
       // At up to about 0.6 and 2.5 MB each, and the window keeps a copy of those it has drawn.
       thumbs: Images::new(THUMB_PIXELS, 300),
@@ -1099,7 +1108,7 @@ impl Library {
 
   /// Width and height as shown, once they've been read.
   pub fn size(&self, photo: &str) -> Option<(u32, u32)> {
-    let (width, height) = *self.sizes.get(photo)?;
+    let Shape { width, height, .. } = *self.shapes.get(photo)?;
     Some(if self.turns(photo) % 2 == 1 {
       (height, width)
     } else {
@@ -1167,7 +1176,7 @@ impl Library {
 
   /// Reads the shapes that aren't known yet, in the background.
   pub fn measure(&mut self, photos: &[String]) {
-    let new = |photo: &&String| !self.sizes.contains_key(*photo) && !self.measuring.contains(*photo);
+    let new = |photo: &&String| !self.shapes.contains_key(*photo) && !self.measuring.contains(*photo);
     let new: Vec<String> = photos.iter().filter(new).cloned().collect();
     if new.is_empty() {
       return;
@@ -1175,7 +1184,36 @@ impl Library {
     self.measuring.extend(new.iter().cloned());
     let updates = self.updates.clone();
     std::thread::spawn(move || {
-      let _ = updates.unbounded_send(Update::Sizes(thumbs::sizes(&new)));
+      let _ = updates.unbounded_send(Update::Shapes(thumbs::shapes(&new)));
+    });
+  }
+
+  /// Looks for photos of this source that changed after they were read for the window, in the background.
+  fn find_edited(&self, source: &str) {
+    let Some(source) = self.sources.iter().find(|other| other.path() == source) else {
+      return;
+    };
+    let shapes = self.shapes.iter().map(|(photo, shape)| (photo, shape.version));
+    let images = [&self.thumbs, &self.large, &self.full];
+    let read = shapes.chain(images.into_iter().flat_map(Images::versions));
+    let read: HashSet<(String, Version)> = read
+      .filter(|(photo, _)| source.contains(photo))
+      .map(|(photo, version)| (photo.clone(), version))
+      .collect();
+    if read.is_empty() {
+      return;
+    }
+    let updates = self.updates.clone();
+    std::thread::spawn(move || {
+      let edited = read.into_iter().filter(|(photo, version)| {
+        // One that's gone stays as it was: that's for the indexer to tell.
+        Version::at(photo).is_some_and(|now| now != *version)
+      });
+      let edited: HashSet<String> = edited.map(|(photo, _)| photo).collect();
+      if !edited.is_empty() {
+        let shapes = thumbs::shapes(&edited.iter().cloned().collect::<Vec<_>>());
+        let _ = updates.unbounded_send(Update::Edited(edited, shapes));
+      }
     });
   }
 
@@ -1333,7 +1371,15 @@ impl Library {
           format!("couldn't download the model: {}", error.root_cause())
         });
       }
-      Update::Sizes(sizes) => self.sizes.extend(sizes),
+      Update::Shapes(shapes) => self.shapes.extend(shapes),
+      Update::Edited(photos, shapes) => {
+        self.shapes.extend(shapes);
+        for images in [&mut self.thumbs, &mut self.large, &mut self.full] {
+          for image in photos.iter().filter_map(|photo| images.forget(photo)) {
+            cx.drop_image(image, None);
+          }
+        }
+      }
       Update::Copied(copied) => self.finish_copy(copied, cx),
       Update::Exporting(status) => {
         if status.is_done {
@@ -1410,7 +1456,10 @@ impl Library {
         }
       }
       Update::Upright(turns) => self.set_found_turns(turns, cx),
-      Update::Changed(source) => self.recheck(source),
+      Update::Changed(source) => {
+        self.find_edited(&source);
+        self.recheck(source);
+      }
       Update::Missing(missing) => self.set_missing(missing, cx),
       Update::Moved(from, to, moved) => {
         self.is_changing_index = false;
@@ -1449,7 +1498,12 @@ impl Library {
       Update::Index(Message::Done) => self.index_status = UP_TO_DATE.into(),
       Update::Index(Message::Cancelled) => self.index_status = "indexing stopped".into(),
       Update::IndexerExited => {
-        if let Some((folder, mut child)) = self.indexing.take()
+        let indexed = self.indexing.take();
+        if let Some((folder, _)) = &indexed {
+          // Nothing said so if the folders aren't watched.
+          self.find_edited(folder);
+        }
+        if let Some((folder, mut child)) = indexed
           && !child.wait().is_ok_and(|status| status.success())
         {
           // Unless its drive was just unplugged, which the sidebar shows.
@@ -2108,6 +2162,40 @@ mod tests {
       assert_eq!(status(cx), ("downloading model, about 1 GB".into(), false));
     }
     assert_eq!(thread.join().unwrap(), Some(()));
+  }
+
+  #[::gpui::test]
+  fn an_edited_photo_is_read_again(cx: &mut ::gpui::TestAppContext) {
+    let directory = tempfile::tempdir().unwrap();
+    let folder = directory.path().to_string_lossy().into_owned();
+    std::fs::write(directory.path().join("folders.json"), format!("[{folder:?}]")).unwrap();
+    let [edited, other] = ["a.png", "b.png"].map(|name| format!("{folder}/{name}"));
+    let save = |photo: &String, width, height| image::RgbaImage::new(width, height).save(photo).unwrap();
+    let (updates, mut received) = unbounded();
+    let library = cx.new(|_| Library::load(directory.path(), mpsc::channel().0, updates).unwrap());
+    let shown = |photo: &String, cx: &mut ::gpui::TestAppContext| {
+      library.update(cx, |library, cx| library.small_image(photo, cx));
+      cx.run_until_parked();
+      library.update(cx, |library, cx| {
+        let image = library.small_image(photo, cx).unwrap().size(0);
+        (library.size(photo).unwrap(), (image.width.0, image.height.0))
+      })
+    };
+    for photo in [&edited, &other] {
+      save(photo, 40, 20);
+      library.update(cx, |library, _| library.measure(std::slice::from_ref(photo)));
+      let shapes = ::futures::executor::block_on(received.next()).unwrap();
+      library.update(cx, |library, cx| library.apply(shapes, cx));
+      assert_eq!(shown(photo, cx), ((40, 20), (40, 20)));
+    }
+    save(&edited, 20, 60);
+    library.update(cx, |library, _| library.find_edited(&folder));
+    let found = ::futures::executor::block_on(received.next()).unwrap();
+    assert!(matches!(&found, Update::Edited(photos, _) if *photos == HashSet::from([edited.clone()])));
+    library.update(cx, |library, cx| library.apply(found, cx));
+    assert_eq!(shown(&edited, cx), ((20, 60), (20, 60)));
+    // The other one is still here.
+    assert!(library.read_with(cx, |library, _| library.thumbs.peek(&other).is_some()));
   }
 
   #[test]

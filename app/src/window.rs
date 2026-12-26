@@ -2376,8 +2376,17 @@ mod tests {
     let top = scroll_to_row_20(&window, cx);
     window.update(cx, |this, cx| {
       this.library.update(cx, |library, cx| {
-        let portraits = (0..400).map(|n| (format!("/photos/{n}.jpg"), (7, 10))).collect();
-        library.apply(crate::library::Update::Sizes(portraits), cx);
+        let version = crate::facts::Version {
+          modified_at: 1,
+          size: 1,
+        };
+        let portrait = crate::thumbs::Shape {
+          width: 7,
+          height: 10,
+          version,
+        };
+        let portraits = (0..400).map(|n| (format!("/photos/{n}.jpg"), portrait)).collect();
+        library.apply(crate::library::Update::Shapes(portraits), cx);
       });
     });
     cx.run_until_parked();
