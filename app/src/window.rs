@@ -179,6 +179,8 @@ pub struct SearchWindow {
   /// What the export dialog is about, while it's open.
   exporting: Option<Gallery>,
   settings_open: bool,
+  /// Whether it asks about an export right now.
+  asks_to_quit: bool,
   dialog_focus: FocusHandle,
   photos_focus: FocusHandle,
   viewer: FocusHandle,
@@ -238,12 +240,18 @@ impl SearchWindow {
     .detach();
     cx.observe(&library, |_, _, cx| cx.notify()).detach();
     input.update(cx, |input, cx| input.focus(window, cx));
+    let this = cx.weak_entity();
+    // Closing it quits the app.
+    window.on_window_should_close(cx, move |window, cx| {
+      this.update(cx, |this, cx| this.may_quit(window, cx)).unwrap_or(true)
+    });
     SearchWindow {
       library,
       input,
       naming: None,
       exporting: None,
       settings_open: false,
+      asks_to_quit: false,
       dialog_focus: cx.focus_handle(),
       photos_focus: cx.focus_handle(),
       viewer: cx.focus_handle(),
@@ -438,6 +446,35 @@ impl SearchWindow {
       });
     })
     .detach();
+  }
+
+  /// Whether quitting now interrupts nothing. Otherwise this asks, and quits if that's fine.
+  pub fn may_quit(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
+    if !self.library.read(cx).is_exporting() {
+      return true;
+    }
+    if std::mem::replace(&mut self.asks_to_quit, true) {
+      return false;
+    }
+    let answer = window.prompt(
+      PromptLevel::Warning,
+      "Quit before the export is done?",
+      Some("The photos exported so far stay in their folder. The others won't be there."),
+      &["Quit", "Cancel"],
+      cx,
+    );
+    cx.spawn_in(window, async move |this, cx| {
+      let quits = answer.await == Ok(0);
+      let _ = this.update(cx, |this, cx| {
+        this.asks_to_quit = false;
+        if quits {
+          this.library.update(cx, |library, cx| library.give_up_exports(cx));
+          cx.quit();
+        }
+      });
+    })
+    .detach();
+    false
   }
 
   /// Asks where a missing folder or catalog is now.
@@ -3070,6 +3107,46 @@ mod tests {
       cx.run_until_parked();
       library.read_with(cx, |library, _| assert_eq!(library.export_status.is_some(), !is_done));
     }
+  }
+
+  #[::gpui::test]
+  fn quitting_during_an_export_is_asked_about(cx: &mut ::gpui::TestAppContext) {
+    let (window, directory, cx) = open(cx);
+    let library = window.read_with(cx, |this, _| this.library.clone());
+    let (updates, mut received) = futures::channel::mpsc::unbounded();
+    assert!(cx.simulate_close());
+    // Its updates only arrive when they're applied here.
+    let export = |library: &mut Library, cx: &mut Context<Library>| {
+      library.export(&["/photos/1.jpg".into()], directory.path().join("export"), cx)
+    };
+    library.update(cx, |library, cx| {
+      library.updates = updates;
+      export(library, cx);
+    });
+    for _ in 0..2 {
+      assert!(!cx.simulate_close());
+    }
+    cx.simulate_prompt_answer("Cancel");
+    cx.run_until_parked();
+    // It's only asked once at a time.
+    assert!(!cx.has_pending_prompt());
+    let mut finish = |cx: &mut ::gpui::VisualTestContext| {
+      loop {
+        let update = futures::executor::block_on(futures::StreamExt::next(&mut received)).unwrap();
+        let is_last = matches!(update, Update::Exported(_));
+        library.update(cx, |library, cx| library.apply(update, cx));
+        if is_last {
+          break;
+        }
+      }
+    };
+    finish(cx);
+    assert!(cx.simulate_close());
+    library.update(cx, export);
+    assert!(!cx.simulate_close());
+    cx.simulate_prompt_answer("Quit");
+    cx.run_until_parked();
+    assert!(cx.simulate_close());
   }
 
   #[::gpui::test]

@@ -2,16 +2,19 @@
 
 use std::path::{Path, PathBuf};
 use std::ptr::NonNull;
+use std::sync::OnceLock;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use anyhow::{Context, Result, anyhow, bail};
 use block2::RcBlock;
+use futures::channel::mpsc::{UnboundedReceiver, UnboundedSender, unbounded};
 use objc2::rc::Retained;
-use objc2::runtime::ProtocolObject;
-use objc2::{AnyThread, MainThreadMarker};
+use objc2::runtime::{AnyClass, AnyObject, Imp, ProtocolObject, Sel};
+use objc2::{AnyThread, MainThreadMarker, sel};
 use objc2_app_kit::{
-  NSAlert, NSAlertSecondButtonReturn, NSAlertStyle, NSApplication, NSImage, NSPasteboard, NSPasteboardItem,
-  NSPasteboardWriting, NSView, NSWorkspace, NSWorkspaceDidMountNotification, NSWorkspaceDidRenameVolumeNotification,
-  NSWorkspaceDidUnmountNotification,
+  NSAlert, NSAlertSecondButtonReturn, NSAlertStyle, NSApplication, NSApplicationTerminateReply, NSImage, NSPasteboard,
+  NSPasteboardItem, NSPasteboardWriting, NSView, NSWorkspace, NSWorkspaceDidMountNotification,
+  NSWorkspaceDidRenameVolumeNotification, NSWorkspaceDidUnmountNotification,
 };
 use objc2_foundation::{
   NSArray, NSData, NSNotification, NSNotificationCenter, NSProcessInfo, NSProcessInfoPowerStateDidChangeNotification,
@@ -58,6 +61,55 @@ pub fn explain_quitting(why: &str, file: Option<&Path>) {
   {
     reveal(&[file.to_string_lossy().into_owned()]);
   }
+}
+
+/// Whether the app shouldn't quit just now.
+static IS_QUITTING_HELD: AtomicBool = AtomicBool::new(false);
+/// Told when it's asked to anyway.
+static HELD: OnceLock<UnboundedSender<()>> = OnceLock::new();
+
+pub fn hold_quitting(is_held: bool) {
+  IS_QUITTING_HELD.store(is_held, Ordering::Relaxed);
+}
+
+/// Tells when the app was asked to quit while that's held, by whatever does: the menu, the Dock, or logging out. GPUI
+/// has no such thing, so this adds what AppKit asks to GPUI's delegate.
+pub fn held_quits() -> Result<UnboundedReceiver<()>> {
+  extern "C-unwind" fn should_terminate(_: &AnyObject, _: Sel, _: *mut AnyObject) -> NSApplicationTerminateReply {
+    if !IS_QUITTING_HELD.load(Ordering::Relaxed) {
+      return NSApplicationTerminateReply::TerminateNow;
+    }
+    if let Some(held) = HELD.get() {
+      let _ = held.unbounded_send(());
+    }
+    NSApplicationTerminateReply::TerminateCancel
+  }
+  let mtm = MainThreadMarker::new().context("quitting needs the main thread")?;
+  let delegate = NSApplication::sharedApplication(mtm)
+    .delegate()
+    .context("the app has no delegate")?;
+  let delegate: &AnyObject = (*delegate).as_ref();
+  let class: *const AnyClass = delegate.class();
+  // SAFETY: the function has the arguments and the result that the types say, an NSUInteger from an object, a selector
+  // and an object, which is what AppKit calls it with. If the class had one already, this would leave it.
+  let is_added = unsafe {
+    let should_terminate: Imp = std::mem::transmute::<
+      extern "C-unwind" fn(&AnyObject, Sel, *mut AnyObject) -> NSApplicationTerminateReply,
+      Imp,
+    >(should_terminate);
+    objc2::ffi::class_addMethod(
+      class.cast_mut(),
+      sel!(applicationShouldTerminate:),
+      should_terminate,
+      c"Q@:@".as_ptr(),
+    )
+  };
+  if !is_added.as_bool() {
+    bail!("GPUI has its own way to hold quitting now");
+  }
+  let (held, received) = unbounded();
+  HELD.set(held).ok().context("someone else is told already")?;
+  Ok(received)
 }
 
 /// Shows the files in Finder.

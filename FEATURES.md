@@ -148,6 +148,7 @@ A line covers what it says, not everything around it. Change this file in the sa
 ## The app itself
 
 - Runs while its window is open, and quits when that's closed: **by hand**
+  - Asks first if photos are still being exported: `quitting_during_an_export_is_asked_about`; from the Dock or when logging out, **by hand**
 - Remembers settings, sources, collections and rotations between runs: `saves_and_loads_and_refuses_a_damaged_file`
   - Opens with a damaged settings file, and sets that aside: `opens_with_damaged_settings_and_keeps_them`
   - Doesn't open if another of those is damaged, and leaves it as it is. A dialog says which: `says_which_damaged_file_keeps_it_from_opening`; the dialog itself, **by hand**

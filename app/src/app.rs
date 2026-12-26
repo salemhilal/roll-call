@@ -2,6 +2,7 @@
 
 use std::borrow::Cow;
 
+use futures::StreamExt;
 use gpui_kit::*;
 
 use crate::drop_hint::DropHint;
@@ -50,6 +51,37 @@ fn open_window(library: Entity<Library>, cx: &mut App) {
     cx.quit();
   }
   cx.activate(true);
+}
+
+/// Asks before quitting in the middle of an export, however that's done.
+fn ask_before_quitting(library: &Entity<Library>, cx: &mut App) -> Result<()> {
+  let mut held = native::held_quits()?;
+  cx.observe(library, |library, cx| {
+    native::hold_quitting(library.read(cx).is_exporting())
+  })
+  .detach();
+  cx.spawn(async move |cx| {
+    while held.next().await.is_some() {
+      cx.update(|cx| {
+        cx.activate(true);
+        with_window(cx, |this, window, cx| {
+          // The export may be over by now.
+          if this.may_quit(window, cx) {
+            cx.quit();
+          }
+        });
+      });
+    }
+  })
+  .detach();
+  Ok(())
+}
+
+fn with_window(cx: &mut App, change: impl FnOnce(&mut SearchWindow, &mut Window, &mut Context<SearchWindow>)) {
+  let windows = cx.windows();
+  if let Some(window) = windows.first().and_then(|window| window.downcast::<SearchWindow>()) {
+    let _ = window.update(cx, change);
+  }
 }
 
 /// Opens the viewer and moves in it, for looking at the window without touching the mouse or keyboard.
@@ -131,9 +163,14 @@ pub fn run() {
     cx.bind_keys(window::key_bindings());
     cx.on_action(|_: &Quit, cx| cx.quit());
     cx.on_action(|_: &CloseWindow, cx| {
-      if let Some(window) = cx.active_window() {
-        cx.defer(move |cx| {
-          let _ = window.update(cx, |_, window, _| window.remove_window());
+      if cx.active_window().is_some() {
+        // The window is busy with this action until then.
+        cx.defer(|cx| {
+          with_window(cx, |this, window, cx| {
+            if this.may_quit(window, cx) {
+              window.remove_window();
+            }
+          });
         });
       }
     });
@@ -190,18 +227,13 @@ pub fn run() {
     }
     cx.on_action(|_: &ShowSettings, cx| {
       // The window is busy with this action until then.
-      cx.defer(|cx| {
-        if let Some(window) = cx
-          .windows()
-          .first()
-          .and_then(|window| window.downcast::<SearchWindow>())
-        {
-          let _ = window.update(cx, |this, window, cx| this.open_settings(window, cx));
-        }
-      });
+      cx.defer(|cx| with_window(cx, |this, window, cx| this.open_settings(window, cx)));
     });
     let updated = library.clone();
     cx.on_action(move |_: &UpdateIndex, cx| updated.update(cx, |library, cx| library.update_index(cx)));
+    if let Err(error) = ask_before_quitting(&library, cx) {
+      eprintln!("quitting won't wait for exports: {error:#}");
+    }
     open_window(library, cx);
     if std::env::var_os("RCLIP_MAC_DEMO").is_some() {
       demo(cx);

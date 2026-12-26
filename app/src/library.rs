@@ -264,6 +264,8 @@ pub enum Update {
   /// These photos changed after they were read for the window. Their shapes now follow, for those that can be read.
   Edited(HashSet<String>, Vec<(String, Shape)>),
   Exporting(ExportStatus),
+  /// An export is over, whether it worked or not.
+  Exported(ExportStatus),
   Copied(Copied),
   /// The photos that turned out to be on their side or upside down, and the quarter turns clockwise to show them at.
   Upright(HashMap<String, u8>),
@@ -330,6 +332,10 @@ pub struct Library {
   settings_file: PathBuf,
   /// Also about copying.
   pub export_status: Option<ExportStatus>,
+  /// How many exports are going on.
+  exports: usize,
+  /// Someone wants to quit whatever is going on.
+  is_quitting: bool,
   copies: u64,
   /// What was copied last, and before that, which an app may still be reading.
   copied: VecDeque<Copied>,
@@ -830,6 +836,8 @@ impl Library {
       settings,
       settings_file,
       export_status: None,
+      exports: 0,
+      is_quitting: false,
       copies: 0,
       copied: VecDeque::new(),
       dropped: None,
@@ -1247,10 +1255,22 @@ impl Library {
     });
   }
 
+  /// Whether quitting would leave an export unfinished that someone still wants.
+  pub fn is_exporting(&self) -> bool {
+    self.exports > 0 && !self.is_quitting
+  }
+
+  /// Nobody minds any longer that exports end with the app.
+  pub fn give_up_exports(&mut self, cx: &mut Context<Self>) {
+    self.is_quitting = true;
+    cx.notify();
+  }
+
   /// Copies the gallery's photos to a new folder, in the background.
   pub fn export(&mut self, photos: &[String], folder: PathBuf, cx: &mut Context<Self>) {
     let photos = self.with_turns(photos);
     let (options, updates) = (self.settings.export, self.updates.clone());
+    self.exports += 1;
     self.export_status = Some(ExportStatus {
       text: format!("exporting 0/{}", photos.len()),
       ..Default::default()
@@ -1265,7 +1285,7 @@ impl Library {
           ..Default::default()
         });
       });
-      report(match exported {
+      let status = match exported {
         Ok(exported) => {
           for failure in &exported.failed {
             eprintln!("couldn't export {failure}");
@@ -1291,7 +1311,8 @@ impl Library {
           text: format!("couldn't export: {error:#}"),
           ..Default::default()
         },
-      });
+      };
+      let _ = updates.unbounded_send(Update::Exported(status));
     });
     cx.notify();
   }
@@ -1411,6 +1432,10 @@ impl Library {
         }
       }
       Update::Copied(copied) => self.finish_copy(copied, cx),
+      Update::Exported(status) => {
+        self.exports = self.exports.saturating_sub(1);
+        self.apply(Update::Exporting(status), cx);
+      }
       Update::Exporting(status) => {
         if status.is_done {
           let status = Some(status.clone());

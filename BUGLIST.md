@@ -38,8 +38,8 @@ some of them. Take an item out, or check it off, in the commit that settles it.
   may change while the question is open.
 - [ ] **10. Comparing compositions ignores the last 2 of 578 values.** Confirmed. `order::dot` leaves out what doesn't fill
   a group of 16. It hardly matters today, but would for shorter features.
-- [ ] **11. Quitting stops an export partway, without asking.** Closing the window does too, now that it quits the app. The
-  photos copied so far stay in the folder.
+- [x] **11. Quitting stops an export partway, without asking.** Fixed. It asks first, whether the window is closed or the
+  app is quit from its menu, the Dock or by logging out.
 
 ## Stronger types
 
@@ -66,4 +66,4 @@ some of them. Take an item out, or check it off, in the commit that settles it.
 
 ## Order
 
-6 and 11, where someone can lose time or trust.
+10 is the only bug left, and small. After that, the stronger types.
