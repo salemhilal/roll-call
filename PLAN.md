@@ -4,6 +4,8 @@ A native Mac app around [rclip](https://github.com/yurijmikhalevich/rclip), whic
 images by what they show. You choose folders, the app keeps them indexed in the background,
 and you search them by text or by example. Everything runs on the Mac.
 
+What it does today, and what tests each part, is in [FEATURES.md](FEATURES.md).
+
 Status: phase 1, the spike, works, except that dragging photos out still needs a try by hand.
 Phase 2 has begun: a dark window, a folder tree, Selects and galleries,
 a viewer, and a right-click menu.
