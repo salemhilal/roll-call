@@ -31,9 +31,8 @@ some of them. Take an item out, or check it off, in the commit that settles it.
 - [ ] **6. One damaged file keeps the app from opening.** Confirmed. With a damaged `folders.json`, `collections.json` or
   `turns.json`, the app quits and says why only on stderr. Not saving over the file is right.
   *Fix:* say it in a dialog, with the file's name.
-- [ ] **7. What's known about removed sources may never be forgotten.** Confirmed. `Source::indexed` takes a catalog
-  without photos for one that hasn't been read, which cleaning up waits for. `is_forgetting_due` isn't saved either, so
-  quitting before it's done drops it.
+- [x] **7. What's known about removed sources may never be forgotten.** Fixed. A catalog without photos counts as read once
+  it has been, and `settings.json` says that something is still to be forgotten until it has been.
 - [x] **8. Errors in the status line last too long, or not long enough.** Fixed. What's going on and what went wrong are
   apart (`status.rs`), and both are shown. Each error stays until the same thing works, or its source is removed.
 - [ ] **9. Deleting a gallery can silently do nothing.** `delete_gallery` finds it by its whole contents, so it stays if it
@@ -48,7 +47,8 @@ some of them. Take an item out, or check it off, in the commit that settles it.
 - [x] **A `Status` instead of `index_status: String`.** Done, with 8.
 - [ ] **`Turns` instead of `u8`** for quarter turns. The arithmetic is spread over `library.rs`, `thumbs.rs`, `upright.rs`
   and `facts.rs`, and what's in `turns.json` isn't checked.
-- [ ] **Catalogs that are `Unread` or `Read`**, instead of one that's empty until it's read. Fixes the first half of 7.
+- [ ] **Catalogs that are `Unread` or `Read`**, instead of one that's empty until it's read, with
+  `is_read` to tell.
 - [ ] **A `GalleryId`** instead of an index (`View::Gallery`, the menus) or a copy of the gallery. Fixes 9.
 - [ ] **Grouped results as an enum.** `Found` has `photos` and `places` side by side, and comparing their lengths tells
   whether they're grouped.

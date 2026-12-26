@@ -67,6 +67,8 @@ pub struct Settings {
   pub ignored: Vec<String>,
   /// When those were ignored whose photos are still in the index.
   pub ignored_at: BTreeMap<String, SystemTime>,
+  /// Sources were removed, and what's known about their photos should be too.
+  pub is_forgetting_due: bool,
   /// How many photos a search finds, at most.
   pub results: usize,
   pub order: Order,
@@ -94,6 +96,7 @@ impl Default for Settings {
       unchecked: Vec::new(),
       ignored: Vec::new(),
       ignored_at: BTreeMap::new(),
+      is_forgetting_due: false,
       results: 500,
       order: Order::default(),
       condensed: false,
@@ -114,6 +117,13 @@ impl Settings {
     let by_facts = self.layers.iter().any(|layer| layer.by != Likeness::Anything);
     self.hide_blank || self.hide_duplicates || by_facts
   }
+}
+
+/// Whose photos were forgotten.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Forgotten {
+  Removed,
+  Ignored,
 }
 
 /// A search for the search thread to run.
@@ -265,7 +275,7 @@ pub enum Update {
   /// What was kept about the first folder or catalog is now about the second.
   Moved(String, String, anyhow::Result<()>),
   /// What was known about removed sources or ignored folders isn't anymore.
-  Forgotten(anyhow::Result<()>),
+  Forgotten(Forgotten, anyhow::Result<()>),
   /// Low Power Mode was turned on or off.
   Power,
   Index(Message),
@@ -283,7 +293,7 @@ pub struct Library {
   indexing: Option<(String, Child)>,
   /// Folders and catalogs that are somewhere else now, and where.
   moves: VecDeque<(String, String)>,
-  /// Sources were removed, and what's known about their photos should be.
+  /// What's known about the photos of removed sources should be forgotten. The settings say so until it's done.
   is_forgetting_due: bool,
   /// The same for ignored folders, other than those ignored just now.
   is_purge_due: bool,
@@ -793,8 +803,8 @@ impl Library {
       queue: VecDeque::new(),
       indexing: None,
       moves: VecDeque::new(),
-      is_forgetting_due: false,
-      // An earlier run may have ended before that.
+      // An earlier run may have ended before these.
+      is_forgetting_due: settings.is_forgetting_due,
       is_purge_due: !settings.ignored.is_empty(),
       is_changing_index: false,
       is_low_power: false,
@@ -1494,7 +1504,12 @@ impl Library {
         }
         self.index_next();
       }
-      Update::Forgotten(forgotten) => {
+      Update::Forgotten(what, forgotten) => {
+        // Unless another source was removed in the meantime.
+        if what == Forgotten::Removed && forgotten.is_ok() && !self.is_forgetting_due {
+          self.settings.is_forgetting_due = false;
+          self.save_settings();
+        }
         self.is_changing_index = false;
         self.status.activity = Activity::Nothing;
         self.status.note(About::CleaningUp, forgotten);
@@ -1786,6 +1801,7 @@ impl Library {
     let ignored = &self.settings.ignored;
     self.settings.ignored_at.retain(|folder, _| ignored.contains(folder));
     self.is_forgetting_due = true;
+    self.settings.is_forgetting_due = true;
     // It may have been in an ignored folder.
     self.is_purge_due = true;
     let saved =
@@ -1991,7 +2007,10 @@ impl Library {
       let keep = self.collected();
       let updates = self.updates.clone();
       std::thread::spawn(move || {
-        let _ = updates.unbounded_send(Update::Forgotten(upkeep::forget_others(&folders, &keep)));
+        let _ = updates.unbounded_send(Update::Forgotten(
+          Forgotten::Removed,
+          upkeep::forget_others(&folders, &keep),
+        ));
       });
       return;
     }
@@ -2004,7 +2023,7 @@ impl Library {
         let updates = self.updates.clone();
         std::thread::spawn(move || {
           let forgotten = upkeep::forget_ignored(&ignored, &sources, &keep);
-          let _ = updates.unbounded_send(Update::Forgotten(forgotten));
+          let _ = updates.unbounded_send(Update::Forgotten(Forgotten::Ignored, forgotten));
         });
         return;
       }
@@ -2366,6 +2385,24 @@ mod tests {
     let saved = load();
     assert_eq!(saved.folders, ["/b", "/c.lrcat"]);
     assert_eq!(saved.settings.unchecked, ["/b"]);
+    // If the app quits before that, it's for the next run.
+    assert!(saved.is_forgetting_due);
+    // A catalog without photos has nothing to wait for, once it's read.
+    assert_eq!(source("/c.lrcat").indexed(), None);
+    let empty = Catalog::of_library("/c.lrcat", HashMap::new(), HashSet::new());
+    assert_eq!(Source::Catalog(empty.into()).indexed(), Some(Vec::new()));
+    library.update(cx, |library, cx| {
+      library.engine = EngineState::opening(directory.path());
+      library.is_forgetting_due = false;
+      library.apply(Update::Forgotten(Forgotten::Ignored, Ok(())), cx);
+      library.apply(
+        Update::Forgotten(Forgotten::Removed, Err(anyhow::anyhow!("locked"))),
+        cx,
+      );
+      assert!(load().is_forgetting_due);
+      library.apply(Update::Forgotten(Forgotten::Removed, Ok(())), cx);
+      assert!(!load().is_forgetting_due);
+    });
   }
 
   #[::gpui::test]

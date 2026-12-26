@@ -95,7 +95,7 @@ images, a progress callback, and cancellation.
   source's own folder are there to tell. Selects, galleries and rotations keep them. Clicking a missing source asks where
   it is now, and moves everything known about its photos there without reading them again.
 - Removing a source forgets what's known about its photos, other than those that another source or a gallery has. With a
-  catalog that can't be read, that waits until it can be, for as long as the app is open.
+  catalog that can't be read, that waits until it can be, also after the app was quit.
 - Results come best match first, with folders together, or with similar photos together. The last joins the two groups
   most alike until there's one (Ward's method): 0.06 s for 500 photos, 8 s for 10,000.
 - Image caches hold a fixed number of photos.

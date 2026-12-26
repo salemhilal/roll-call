@@ -124,6 +124,7 @@ A line covers what it says, not everything around it. Change this file in the sa
   - A catalog that misses only some of its folders stays usable: `a_catalog_can_miss_some_of_its_folders`
   - "Locate" says where it is now, and keeps everything known about its photos: `a_moved_source_keeps_everything_about_its_photos`, `what_is_kept_moves_with_the_folder`, `paths_move_once`
 - Removing one forgets what's known about its photos, except those another source or a gallery has: `a_removed_source_is_gone_for_good`, `forgets_what_no_source_has`
+  - Also if the app quits before that's done: `a_removed_source_is_gone_for_good`
 - The sidebar
   - Shows the folders that have results, and how many: `shows_added_folders_and_only_the_folders_inside_with_results`
   - Clicking one shows only its results: `a_folder_shows_only_its_results_and_gives_way_when_it_has_none`, `goes_up_from_a_folder_that_lost_its_results`

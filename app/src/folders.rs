@@ -32,7 +32,7 @@ impl Source {
   pub fn indexed(&self) -> Option<Vec<String>> {
     match self {
       Source::Folder(path) => Some(vec![path.clone()]),
-      Source::Catalog(catalog) => Some(catalog.folders().to_vec()).filter(|folders| !folders.is_empty()),
+      Source::Catalog(catalog) => catalog.is_read.then(|| catalog.folders().to_vec()),
     }
   }
 

@@ -39,6 +39,8 @@ pub struct Catalog {
   /// For an Apple Photos library, its photos, and where each one is shown: in a folder for its month, with the name it
   /// was taken with. The files themselves have neither.
   names: HashMap<String, String>,
+  /// Until then it's empty, which doesn't mean that it has no photos.
+  pub is_read: bool,
 }
 
 /// The photo's path without the extension: Lightroom lists a RAW file and the JPEG shot with it as one photo, under the
@@ -105,6 +107,7 @@ impl Catalog {
       photos,
       folders,
       names: HashMap::new(),
+      is_read: true,
     })
   }
 
@@ -115,6 +118,7 @@ impl Catalog {
       path: path.to_string(),
       names,
       folders,
+      is_read: true,
       ..Default::default()
     }
   }
