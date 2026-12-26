@@ -6,7 +6,7 @@ use std::path::{Path, PathBuf};
 use std::ptr::NonNull;
 use std::sync::{Arc, Mutex};
 
-use anyhow::{Context, Result, anyhow, bail};
+use anyhow::{Context, Result, anyhow};
 use block2::RcBlock;
 use futures::channel::mpsc::{UnboundedReceiver, UnboundedSender, unbounded};
 use objc2::rc::Retained;
@@ -16,10 +16,10 @@ use objc2_app_kit::{
   NSAutoresizingMaskOptions, NSDragOperation, NSDraggingInfo, NSFilePromiseReceiver, NSPasteboard, NSView, NSWorkspace,
 };
 use objc2_foundation::{NSArray, NSDictionary, NSError, NSOperationQueue, NSPoint, NSRect, NSString, NSURL};
-use raw_window_handle::{HasWindowHandle, RawWindowHandle};
+use raw_window_handle::HasWindowHandle;
 use tempfile::TempDir;
 
-use crate::engine;
+use crate::{engine, native};
 
 /// What happens with promised photos.
 pub enum Promised {
@@ -117,14 +117,7 @@ fn folder() -> Result<TempDir> {
 /// Has the window take promised photos, for as long as it's there.
 pub fn accept(window: &impl HasWindowHandle) -> Result<UnboundedReceiver<Promised>> {
   let mtm = MainThreadMarker::new().context("windows need the main thread")?;
-  let handle = window
-    .window_handle()
-    .map_err(|error| anyhow!("the window has no handle: {error}"))?;
-  let RawWindowHandle::AppKit(handle) = handle.as_raw() else {
-    bail!("not an AppKit window");
-  };
-  // SAFETY: the handle has the window's view, which is there as long as the window is.
-  let under: &NSView = unsafe { handle.ns_view.cast().as_ref() };
+  let under = native::view(window)?;
   let (sender, received) = unbounded();
   let view = PromiseView::alloc(mtm).set_ivars(Target {
     sender,

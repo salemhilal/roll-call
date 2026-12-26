@@ -3,7 +3,7 @@
 use std::path::{Path, PathBuf};
 use std::ptr::NonNull;
 
-use anyhow::{Context, Result};
+use anyhow::{Context, Result, anyhow, bail};
 use block2::RcBlock;
 use futures::channel::mpsc::UnboundedSender;
 use objc2::rc::Retained;
@@ -12,13 +12,26 @@ use objc2::runtime::{AnyObject, NSObject};
 use objc2::{AnyThread, DefinedClass, MainThreadMarker, MainThreadOnly, define_class, msg_send, sel};
 use objc2_app_kit::{
   NSApplication, NSImage, NSMenu, NSMenuItem, NSPasteboard, NSPasteboardItem, NSPasteboardWriting, NSStatusBar,
-  NSStatusItem, NSVariableStatusItemLength, NSWorkspace, NSWorkspaceDidMountNotification,
+  NSStatusItem, NSVariableStatusItemLength, NSView, NSWorkspace, NSWorkspaceDidMountNotification,
   NSWorkspaceDidRenameVolumeNotification, NSWorkspaceDidUnmountNotification,
 };
 use objc2_foundation::{
   NSArray, NSData, NSNotification, NSNotificationCenter, NSProcessInfo, NSProcessInfoPowerStateDidChangeNotification,
   NSString, NSURL,
 };
+use raw_window_handle::{HasWindowHandle, RawWindowHandle};
+
+/// The window's view, which GPUI draws in.
+pub fn view(window: &impl HasWindowHandle) -> Result<Retained<NSView>> {
+  let handle = window
+    .window_handle()
+    .map_err(|error| anyhow!("the window has no handle: {error}"))?;
+  let RawWindowHandle::AppKit(handle) = handle.as_raw() else {
+    bail!("not an AppKit window");
+  };
+  // SAFETY: the handle has the window's view, which is there as long as the window is.
+  unsafe { Retained::retain(handle.ns_view.as_ptr().cast()) }.context("the window has no view")
+}
 
 /// What the menu bar item asks for.
 #[derive(Clone, Copy, Debug)]

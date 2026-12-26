@@ -6,6 +6,7 @@ use futures::StreamExt;
 use futures::channel::mpsc::unbounded;
 use gpui_kit::*;
 
+use crate::drop_hint::DropHint;
 use crate::library::Library;
 use crate::login::LoginItem;
 use crate::native::{MenuBarItem, MenuCommand};
@@ -38,8 +39,14 @@ fn open_window(library: &Entity<Library>, cx: &mut App) {
     };
     let library = library.clone();
     if let Err(error) = cx.open_window(options, |window, cx| {
+      let hint = DropHint::new(window);
+      // Over the hint, which would be in the way of drags.
       let promised = promises::accept(window);
       let search = cx.new(|cx| SearchWindow::new(library, window, cx));
+      match hint {
+        Ok(hint) => search.update(cx, |search, _| search.drop_hint = Some(hint)),
+        Err(error) => eprintln!("can't show where to drop photos: {error:#}"),
+      }
       match promised {
         Ok(promised) => search.update(cx, |search, cx| search.follow_promises(promised, window, cx)),
         Err(error) => eprintln!("can't take photos from Apple Photos: {error:#}"),

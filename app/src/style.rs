@@ -23,13 +23,14 @@ pub const BLUE_BACK: u32 = 0x14213a;
 pub const AMBER: u32 = 0xe0a84a;
 
 pub const FONT: &str = "Iosevka";
+pub const FONT_FILE: &[u8] = include_bytes!("../fonts/Iosevka-Regular.ttf");
 pub const TEXT: Pixels = px(12.0);
 /// For photos' names.
 pub const SMALL: Pixels = px(11.0);
 
 /// Sets up the font, and the colors of the text fields.
 pub fn init(cx: &mut App) {
-  let font = Cow::Borrowed(include_bytes!("../fonts/Iosevka-Regular.ttf").as_slice());
+  let font = Cow::Borrowed(FONT_FILE);
   if let Err(error) = cx.text_system().add_fonts(vec![font]) {
     eprintln!("couldn't load the font: {error:#}");
   }

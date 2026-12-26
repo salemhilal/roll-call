@@ -4,6 +4,7 @@ mod app;
 mod bench;
 mod catalog;
 mod collections;
+mod drop_hint;
 mod engine;
 mod export;
 mod facts;

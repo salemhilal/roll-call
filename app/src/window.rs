@@ -26,6 +26,7 @@ use self::grid::{Dragged, Grid};
 use self::grouping::Grouping;
 use crate::catalog::is_catalog;
 use crate::collections::Gallery;
+use crate::drop_hint::DropHint;
 use crate::engine::Query;
 use crate::folders::Place;
 use crate::group::Layer;
@@ -206,6 +207,8 @@ pub struct SearchWindow {
   promised: usize,
   /// The last drop of those.
   awaited: u64,
+  /// Over the window while there are any. Tests' windows don't have one.
+  pub drop_hint: Option<DropHint>,
 }
 
 impl SearchWindow {
@@ -260,6 +263,7 @@ impl SearchWindow {
       dropping: Vec::new(),
       promised: 0,
       awaited: 0,
+      drop_hint: None,
     }
   }
 
@@ -715,31 +719,13 @@ impl SearchWindow {
     window.focus(&self.photos_focus, cx);
   }
 
-  /// What's over the window while photos from another app are.
-  fn drop_hint(&self) -> Option<Div> {
-    let hint = match self.dropping.len().max(self.promised) {
-      0 => return None,
-      1 => "find photos like this".to_string(),
-      count => format!("find photos like these {count}"),
-    };
-    let hint = div()
-      .px(px(12.0))
-      .py(px(6.0))
-      .border_1()
-      .border_color(rgb(BLUE))
-      .bg(rgb(BLUE_BACK))
-      .child(hint);
-    Some(
-      div()
-        .absolute()
-        .inset_0()
-        .flex()
-        .items_center()
-        .justify_center()
-        .border_2()
-        .border_color(rgb(BLUE))
-        .child(hint),
-    )
+  /// What it says over the window while photos from another app are there.
+  fn hint(&self) -> Option<String> {
+    match self.dropping.len().max(self.promised) {
+      0 => None,
+      1 => Some("find photos like this".to_string()),
+      count => Some(format!("find photos like these {count}")),
+    }
   }
 
   /// Turns the selected photos by quarter turns clockwise.
@@ -1832,6 +1818,10 @@ impl Render for SearchWindow {
       // They left the window.
       self.dropping.clear();
     }
+    let hint = self.hint();
+    if let Some(drop_hint) = &mut self.drop_hint {
+      drop_hint.show(hint);
+    }
 
     let grid = self.grid(window, cx);
     let viewer = if self.viewing { self.viewer(cx) } else { None };
@@ -1942,7 +1932,6 @@ impl Render for SearchWindow {
       .children(self.grouping_panel(window, cx))
       .children(self.export_dialog(cx))
       .children(self.settings_dialog(cx))
-      .children(self.drop_hint())
   }
 }
 
