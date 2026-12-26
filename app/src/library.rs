@@ -1353,12 +1353,18 @@ impl Library {
       }
       Update::Catalog(path, catalog) => match catalog {
         Ok(catalog) => {
-          let kept: Vec<String> = self.collected().into_iter().collect();
+          let mut kept = self.collected();
+          // The search may be for photos like those that a gallery had.
+          kept.extend(self.query.like.iter().flat_map(|like| like.photos.iter().cloned()));
+          let kept: Vec<String> = kept.into_iter().collect();
           if let Some(source) = self.sources.iter_mut().find(|source| source.path() == path) {
             let now = catalog.now(&kept);
             *source = Source::Catalog(catalog);
             if !now.is_empty() {
               self.edit_collections(cx, |collections| collections.replace(&now));
+              if let Some(like) = &mut self.query.like {
+                like.replace(&now);
+              }
             }
             self.watch();
             self.search(self.query.clone(), cx);
@@ -1787,6 +1793,9 @@ impl Library {
       .map(|(folder, at)| (upkeep::moved(&folder, from, to).unwrap_or(folder), at))
       .collect();
     self.collections.move_photos(from, to);
+    if let Some(like) = &mut self.query.like {
+      like.move_photos(from, to);
+    }
     for turns in [&mut self.turns, &mut self.found_turns] {
       *turns = std::mem::take(turns)
         .into_iter()
@@ -2138,8 +2147,11 @@ mod tests {
       assert_eq!(library.queue, ["/b"]);
       assert!(library.indexing.as_mut().unwrap().1.wait().unwrap().success());
 
+      library.query.like = Some(library.collections.galleries[0].clone());
       library.apply(Update::Moved("/old".into(), "/new".into(), Ok(())), cx);
       assert_eq!(library.queue, ["/b", "/new", "/new/in"]);
+      // The search goes on with the photos where they are now.
+      assert_eq!(library.query.like.as_ref(), Some(&library.collections.galleries[0]));
     });
     let saved = load();
     assert_eq!(saved.folders, ["/new", "/b", "/new/in"]);
@@ -2148,6 +2160,29 @@ mod tests {
     assert_eq!(saved.collections.galleries[0].photos, ["/new/in/3.jpg"]);
     assert_eq!((saved.turns("/new/1.jpg"), saved.turns("/b/2.jpg")), (1, 2));
     assert_eq!(saved.turns.len(), 2);
+  }
+
+  #[::gpui::test]
+  fn an_edited_photo_of_a_photos_library_stays_in_galleries_and_the_search(cx: &mut ::gpui::TestAppContext) {
+    let directory = tempfile::tempdir().unwrap();
+    std::fs::write(directory.path().join("folders.json"), r#"["/x.photoslibrary"]"#).unwrap();
+    let library = cx.new(|_| Library::load(directory.path(), mpsc::channel().0, unbounded().0).unwrap());
+    let id = "0A1B2C3D-0000-0000-0000-000000000000";
+    let before = format!("/x.photoslibrary/originals/0/{id}.heic");
+    let after = format!("/x.photoslibrary/resources/renders/0/{id}_1_201_a.heic");
+    let gallery = |photo: &String| crate::collections::Gallery {
+      name: "x".into(),
+      photos: vec![photo.clone()],
+    };
+    library.update(cx, |library, cx| {
+      library.collections.selects = vec![before.clone()];
+      library.query.like = Some(gallery(&before));
+      let names = HashMap::from([(after.clone(), "/x.photoslibrary/2026/01/1.heic".into())]);
+      let catalog = Catalog::of_library("/x.photoslibrary", names, HashSet::new());
+      library.apply(Update::Catalog("/x.photoslibrary".into(), Ok(catalog.into())), cx);
+      assert_eq!(library.collections.selects, std::slice::from_ref(&after));
+      assert_eq!(library.query.like, Some(gallery(&after)));
+    });
   }
 
   #[::gpui::test]

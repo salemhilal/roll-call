@@ -18,6 +18,7 @@ A line covers what it says, not everything around it. Change this file in the sa
   - Command-F goes to the search field and back, also from a gallery: `command_f_goes_to_the_search_field_and_back`, `command_f_comes_back_to_the_search_from_a_gallery`
 - By example
   - "More like this" on a gallery finds photos like what its photos have in common: **by hand**
+    - Also after its photos are somewhere else: `a_moved_source_keeps_everything_about_its_photos`, `an_edited_photo_of_a_photos_library_stays_in_galleries_and_the_search`
   - Dropped photos do the same, one or several, whether they're in the index or not: `dropped_photos_are_searched_for`, `finds_photos_like_a_file_that_isnt_indexed`\*
     - From Finder, and other apps that drag files: **by hand** for the drag itself
     - From Apple Photos, and other apps that promise files: `promised_photos_are_searched_for_and_kept_until_another_search`, `is_done_once_all_files_are_there`, `nothing_promised_is_an_error`, `finds_the_promises_of_images`\*; **by hand** for the drag itself

@@ -25,9 +25,8 @@ some of them. Take an item out, or check it off, in the commit that settles it.
   `FactsDb::facts` keeps a width of 0 for it. The filters, and grouping by color or composition, then ignore it. iCloud
   photos that aren't downloaded take the same path, so downloading them later doesn't help.
   *Fix:* don't keep anything for those, as `upright::missing` does, nor for errors that can pass.
-- [ ] **5. "More like this" breaks after a moved source is located.** Confirmed. `Library::finish_move` changes the paths
-  everywhere but in `query.like`, so the current search looks for the photos where they were. `Update::Catalog` leaves it
-  out too, when Apple Photos has a new file for an edited photo.
+- [x] **5. "More like this" breaks after a moved source is located.** Fixed. The current search kept looking for the photos
+  where they were, and so it did when Apple Photos had a new file for an edited photo.
 
 ### Smaller
 

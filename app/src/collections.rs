@@ -17,6 +17,29 @@ pub struct Collections {
   pub galleries: Vec<Gallery>,
 }
 
+/// Has other files in place of some, for the same photos.
+fn replace(photos: &mut Vec<String>, now: &HashMap<String, String>) {
+  for photo in photos.iter_mut() {
+    if let Some(now) = now.get(photo) {
+      photo.clone_from(now);
+    }
+  }
+  let mut seen = HashSet::new();
+  photos.retain(|photo| seen.insert(photo.clone()));
+}
+
+impl Gallery {
+  /// Changes the photos' paths after the folder `from` became `to`.
+  pub fn move_photos(&mut self, from: &str, to: &str) {
+    crate::upkeep::move_all(&mut self.photos, from, to);
+  }
+
+  /// See `Collections::replace`.
+  pub fn replace(&mut self, now: &HashMap<String, String>) {
+    replace(&mut self.photos, now);
+  }
+}
+
 impl Collections {
   pub fn is_select(&self, photo: &str) -> bool {
     self.selects.iter().any(|select| select == photo)
@@ -24,10 +47,11 @@ impl Collections {
 
   /// Changes the photos' paths after the folder `from` became `to`.
   pub fn move_photos(&mut self, from: &str, to: &str) {
-    let galleries = self.galleries.iter_mut().map(|gallery| &mut gallery.photos);
-    for photos in galleries.chain([&mut self.selects]) {
-      crate::upkeep::move_all(photos, from, to);
-    }
+    crate::upkeep::move_all(&mut self.selects, from, to);
+    self
+      .galleries
+      .iter_mut()
+      .for_each(|gallery| gallery.move_photos(from, to));
   }
 
   /// Adds the photos to Selects or, if they're all there, takes them out.
@@ -43,16 +67,8 @@ impl Collections {
 
   /// Has other files in place of some, for the same photos.
   pub fn replace(&mut self, now: &HashMap<String, String>) {
-    let galleries = self.galleries.iter_mut().map(|gallery| &mut gallery.photos);
-    for photos in galleries.chain([&mut self.selects]) {
-      for photo in photos.iter_mut() {
-        if let Some(now) = now.get(photo) {
-          photo.clone_from(now);
-        }
-      }
-      let mut seen = HashSet::new();
-      photos.retain(|photo| seen.insert(photo.clone()));
-    }
+    replace(&mut self.selects, now);
+    self.galleries.iter_mut().for_each(|gallery| gallery.replace(now));
   }
 
   /// Moves Selects into the gallery called `name`, making it if there isn't one, and returns its index.
