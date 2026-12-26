@@ -24,12 +24,13 @@ use crate::missing;
 use crate::missing::Missing;
 use crate::native;
 use crate::order::{self, Order};
+use crate::status::{About, Activity, Status};
 use crate::thumbs::{self, Images, Shape};
 use crate::watch::Watch;
 use crate::{export, store, upkeep};
 
-/// How long to say that an export is done.
-const EXPORTED: Duration = Duration::from_secs(10);
+/// How long to say that an export is done, or that something can't be.
+const MENTIONED: Duration = Duration::from_secs(10);
 /// What an earlier run left of photos copied to the clipboard may still be pasted for this long.
 const COPIES_KEPT: Duration = Duration::from_secs(24 * 3600);
 /// How long what's known about an ignored folder is kept, in case that's undone.
@@ -37,7 +38,6 @@ const IGNORED_KEPT: Duration = Duration::from_secs(5 * 60);
 /// Photos that someone turned teach the scorer once they've turned none for this long.
 const LEARNED_AFTER: Duration = Duration::from_secs(60);
 const COPIES: &str = "rclip-mac-copied-";
-const PAUSED: &str = "paused in low power mode";
 pub const UP_TO_DATE: &str = "index up to date";
 /// The most photos a search can be set to find.
 const MOST_RESULTS: usize = 20_000;
@@ -259,7 +259,7 @@ pub enum Update {
   Upright(HashMap<String, u8>),
   /// Photos in this folder or catalog did.
   Changed(String),
-  CannotWatch(String),
+  Watching(Result<(), String>),
   /// What's missing of the sources now, by their paths.
   Missing(HashMap<String, Missing>),
   /// What was kept about the first folder or catalog is now about the second.
@@ -296,7 +296,7 @@ pub struct Library {
   watcher: Option<Watch>,
   /// When all folders were last checked, or began to be.
   pub checked: Option<SystemTime>,
-  pub index_status: String,
+  status: Status,
   engine: EngineState,
   /// To the search thread, to open the engine again after that failed.
   retries: Option<mpsc::Sender<()>>,
@@ -716,6 +716,13 @@ fn remove_copies(folder: &Path, now: SystemTime) {
   }
 }
 
+/// What went wrong with a process, if anything did.
+fn succeeded(ended: std::io::Result<std::process::ExitStatus>) -> anyhow::Result<()> {
+  let ended = ended?;
+  anyhow::ensure!(ended.success(), "it ended early, with {ended}");
+  Ok(())
+}
+
 fn source(path: &str) -> Source {
   if is_catalog(path) {
     Source::Catalog(Catalog::unread(path).into())
@@ -795,7 +802,7 @@ impl Library {
       missing: HashMap::new(),
       watcher: None,
       checked: None,
-      index_status: UP_TO_DATE.into(),
+      status: Status::default(),
       engine: EngineState::opening(datadir),
       retries: None,
       datadir: datadir.to_path_buf(),
@@ -846,9 +853,8 @@ impl Library {
   /// Changes the collections and saves them.
   pub fn edit_collections<R>(&mut self, cx: &mut Context<Self>, edit: impl FnOnce(&mut Collections) -> R) -> R {
     let result = edit(&mut self.collections);
-    if let Err(error) = store::save(&self.collections, &self.collections_file) {
-      self.index_status = format!("Couldn't save your galleries: {error:#}");
-    }
+    let saved = store::save(&self.collections, &self.collections_file);
+    self.status.note(About::SavingGalleries, saved);
     cx.notify();
     result
   }
@@ -858,9 +864,24 @@ impl Library {
   }
 
   pub fn save_settings(&mut self) {
-    if let Err(error) = store::save(&self.settings, &self.settings_file) {
-      self.index_status = format!("Couldn't save the settings: {error:#}");
-    }
+    let saved = store::save(&self.settings, &self.settings_file);
+    self.status.note(About::SavingSettings, saved);
+  }
+
+  /// Says for a while why something that was asked for can't be done.
+  pub fn refuse(&mut self, why: String, cx: &mut Context<Self>) {
+    self.status.fail(About::Asked, &why);
+    cx.spawn(async move |this, cx| {
+      cx.background_executor().timer(MENTIONED).await;
+      let _ = this.update(cx, |this, cx| {
+        if this.status.problem(&About::Asked) == Some(&why) {
+          this.status.settle(&About::Asked);
+          cx.notify();
+        }
+      });
+    })
+    .detach();
+    cx.notify();
   }
 
   /// Without saving it: the slider passes through many heights.
@@ -1066,9 +1087,8 @@ impl Library {
       let sizes = [&mut self.thumbs, &mut self.large, &mut self.full];
       old.extend(sizes.into_iter().filter_map(|images| images.turn(photo, turns)));
     }
-    if let Err(error) = store::save(&self.turns, &self.turns_file) {
-      self.index_status = format!("Couldn't save the rotation: {error:#}");
-    }
+    let saved = store::save(&self.turns, &self.turns_file);
+    self.status.note(About::SavingRotation, saved);
     self.learn_soon(photos, cx);
     cx.notify();
     old
@@ -1145,16 +1165,16 @@ impl Library {
 
   /// Whether something is going on, or has gone wrong, that `status` is about.
   pub fn is_busy(&self) -> bool {
-    self.engine != EngineState::Ready || self.indexing.is_some() || self.index_status != UP_TO_DATE
+    self.engine != EngineState::Ready || self.indexing.is_some() || self.status.text().is_some()
   }
 
   /// What's going on, or what has gone wrong.
-  pub fn status(&self) -> &str {
+  pub fn status(&self) -> String {
     match &self.engine {
-      EngineState::Opening { is_downloading: true } => "downloading model, about 1 GB",
-      EngineState::Opening { is_downloading: false } => "loading model",
-      EngineState::Failed(error) => error,
-      EngineState::Ready => &self.index_status,
+      EngineState::Opening { is_downloading: true } => "downloading model, about 1 GB".into(),
+      EngineState::Opening { is_downloading: false } => "loading model".into(),
+      EngineState::Failed(error) => error.clone(),
+      EngineState::Ready => self.status.text().unwrap_or_else(|| UP_TO_DATE.into()),
     }
   }
 
@@ -1385,7 +1405,7 @@ impl Library {
         if status.is_done {
           let status = Some(status.clone());
           cx.spawn(async move |this, cx| {
-            cx.background_executor().timer(EXPORTED).await;
+            cx.background_executor().timer(MENTIONED).await;
             let _ = this.update(cx, |this, cx| {
               if this.export_status == status {
                 this.export_status = None;
@@ -1399,6 +1419,7 @@ impl Library {
       }
       Update::Catalog(path, catalog) => match catalog {
         Ok(catalog) => {
+          self.status.settle(&About::Reading(path.clone()));
           let mut kept = self.collected();
           // The search may be for photos like those that a gallery had.
           kept.extend(self.query.like.iter().flat_map(|like| like.photos.iter().cloned()));
@@ -1417,7 +1438,8 @@ impl Library {
             self.index_next();
           }
         }
-        Err(error) => self.index_status = format!("{error:#}"),
+        Err(error) if self.is_there(&path) => self.status.fail(About::Reading(path), error),
+        Err(_) => {}
       },
       Update::Scores(number, scores) => {
         if number == self.search_number {
@@ -1429,6 +1451,7 @@ impl Library {
         if number == self.search_number {
           match results {
             Ok(found) => {
+              self.status.settle(&About::Searching);
               self.results = found.photos;
               self.places = found.places;
               self.examples = found.examples;
@@ -1439,7 +1462,7 @@ impl Library {
             Err(error) => {
               self.results.clear();
               self.results_query = self.query.clone();
-              self.index_status = error;
+              self.status.fail(About::Searching, error);
             }
           }
         }
@@ -1448,10 +1471,11 @@ impl Library {
         if number == self.grouped.number {
           match grouped {
             Ok(found) => {
+              self.status.settle(&About::Grouping);
               self.grouped.found = found;
               self.grouped.found_layers = self.grouped.layers.clone();
             }
-            Err(error) => self.index_status = error,
+            Err(error) => self.status.fail(About::Grouping, error),
           }
         }
       }
@@ -1463,58 +1487,56 @@ impl Library {
       Update::Missing(missing) => self.set_missing(missing, cx),
       Update::Moved(from, to, moved) => {
         self.is_changing_index = false;
+        self.status.activity = Activity::Nothing;
         match moved {
           Ok(()) => self.finish_move(&from, &to, cx),
-          Err(error) => self.index_status = format!("Couldn't change where {from} is: {error:#}"),
+          Err(error) => self.status.fail(About::Moving(from), error),
         }
         self.index_next();
       }
       Update::Forgotten(forgotten) => {
         self.is_changing_index = false;
-        self.index_status = match forgotten {
-          Ok(()) => UP_TO_DATE.into(),
-          Err(error) => format!("Couldn't clean up the index: {error:#}"),
-        };
+        self.status.activity = Activity::Nothing;
+        self.status.note(About::CleaningUp, forgotten);
         self.index_next();
       }
       Update::Power => {
         self.is_low_power = native::is_low_power();
         self.pause_or_go_on();
       }
-      Update::CannotWatch(error) => self.index_status = format!("couldn't watch folders: {error}"),
+      Update::Watching(started) => self.status.note(About::Watching, started),
       Update::Index(Message::Progress { scanned, total, .. }) => {
-        self.index_status = match total {
+        self.status.activity = Activity::Busy(match total {
           Some(total) => format!("indexing {scanned}/{total}"),
           None => format!("indexing {scanned}"),
-        };
+        });
       }
       Update::Index(Message::Facts { done, total }) => {
-        self.index_status = format!("analyzing {done}/{total}");
+        self.status.activity = Activity::Busy(format!("analyzing {done}/{total}"));
       }
       Update::Index(Message::Rotations { done, total }) => {
-        self.index_status = format!("checking rotation {done}/{total}");
+        self.status.activity = Activity::Busy(format!("checking rotation {done}/{total}"));
       }
       Update::Index(Message::Warning { message }) => eprintln!("{message}"),
-      Update::Index(Message::Done) => self.index_status = UP_TO_DATE.into(),
-      Update::Index(Message::Cancelled) => self.index_status = "indexing stopped".into(),
+      Update::Index(Message::Done) => {
+        if let Some((folder, _)) = &self.indexing {
+          self.status.settle(&About::Indexing(folder.clone()));
+        }
+      }
+      // It says no more after this.
+      Update::Index(Message::Cancelled) => {}
       Update::IndexerExited => {
         let indexed = self.indexing.take();
+        self.status.activity = Activity::Nothing;
         if let Some((folder, _)) = &indexed {
           // Nothing said so if the folders aren't watched.
           self.find_edited(folder);
         }
         if let Some((folder, mut child)) = indexed
-          && !child.wait().is_ok_and(|status| status.success())
+          && let Err(error) = succeeded(child.wait())
+          && self.is_there(&folder)
         {
-          // Unless its drive was just unplugged, which the sidebar shows.
-          let source = self.sources.iter().find(|source| source.path() == folder);
-          let is_there =
-            source.is_some_and(|source| !missing::missing(std::slice::from_ref(source)).contains_key(&folder));
-          self.index_status = if is_there {
-            format!("Couldn't index {folder}")
-          } else {
-            UP_TO_DATE.into()
-          };
+          self.status.fail(About::Indexing(folder), error);
         }
         self.index_next();
         // Photos may be known now that weren't.
@@ -1565,6 +1587,7 @@ impl Library {
     if request.query.is_empty() || request.checked.is_empty() {
       self.results.clear();
       self.results_query = request.query;
+      self.status.settle(&About::Searching);
     } else {
       let _ = self.searches.send(request);
     }
@@ -1585,9 +1608,8 @@ impl Library {
         self.queue.push_back(folder);
       }
     }
-    if let Err(error) = store::save(&self.folders, &self.folders_file) {
-      self.index_status = format!("Couldn't save the folders: {error:#}");
-    }
+    let saved = store::save(&self.folders, &self.folders_file);
+    self.status.note(About::SavingFolders, saved);
     self.read_catalogs();
     self.watch();
     self.index_next();
@@ -1692,8 +1714,16 @@ impl Library {
     self.missing(source).is_some_and(|missing| missing.is_all)
   }
 
+  /// Whether the source is there right now, in case its drive was just unplugged, which the sidebar shows.
+  fn is_there(&self, path: &str) -> bool {
+    let source = self.sources.iter().find(|source| source.path() == path);
+    source.is_some_and(|source| !missing::missing(std::slice::from_ref(source)).contains_key(path))
+  }
+
   fn set_missing(&mut self, missing: HashMap<String, Missing>, cx: &mut Context<Self>) {
     let old = std::mem::replace(&mut self.missing, missing);
+    let gone = self.missing.iter().filter(|(_, missing)| missing.is_all);
+    gone.for_each(|(source, _)| self.status.miss(source));
     // A drive that's back may have changed elsewhere.
     let is_back = |source: &String, old: &Missing| {
       let still = self.missing.get(source).map_or(&[][..], |missing| &missing.folders);
@@ -1762,9 +1792,8 @@ impl Library {
       store::save(&self.folders, &self.folders_file).and_then(|()| store::save(&self.settings, &self.settings_file));
     self.watch();
     self.index_next();
-    if let Err(error) = saved {
-      self.index_status = format!("Couldn't save the folders: {error:#}");
-    }
+    self.status.note(About::SavingFolders, saved);
+    self.status.keep_sources(&self.folders);
     self.search(self.query.clone(), cx);
   }
 
@@ -1772,13 +1801,12 @@ impl Library {
   /// forgotten in a while.
   pub fn ignore(&mut self, folder: String, cx: &mut Context<Self>) {
     if self.folders.contains(&folder) || !self.sources.iter().any(|source| source.has_folder(&folder)) {
-      self.index_status = if self.folders.contains(&folder) {
+      let why = if self.folders.contains(&folder) {
         format!("{folder} is a source itself: uncheck or remove it")
       } else {
         format!("{folder} isn't in any source")
       };
-      cx.notify();
-      return;
+      return self.refuse(why, cx);
     }
     if self.settings.ignored.contains(&folder) {
       return;
@@ -1822,6 +1850,7 @@ impl Library {
     if from == to || !self.folders.contains(&from) || self.moves.iter().any(|(other, _)| *other == from) {
       return;
     }
+    self.status.settle(&About::Moving(from.clone()));
     self.moves.push_back((from, to));
     self.interrupt();
     self.index_next();
@@ -1862,7 +1891,7 @@ impl Library {
       images.retry();
     }
     self.measuring.clear();
-    self.index_status = UP_TO_DATE.into();
+    self.status.keep_sources(&self.folders);
     let saved = store::save(&self.folders, &self.folders_file)
       .and_then(|()| store::save(&self.settings, &self.settings_file))
       .and_then(|()| store::save(&self.collections, &self.collections_file))
@@ -1873,9 +1902,7 @@ impl Library {
     for path in new.collect::<Vec<_>>() {
       self.recheck(path);
     }
-    if let Err(error) = saved {
-      self.index_status = format!("Couldn't save where {to} is: {error:#}");
-    }
+    self.status.note(About::SavingFolders, saved);
     self.search(self.query.clone(), cx);
   }
 
@@ -1945,7 +1972,7 @@ impl Library {
     }
     if let Some((from, to)) = self.moves.pop_front() {
       self.is_changing_index = true;
-      self.index_status = "updating the location".into();
+      self.status.activity = Activity::Busy("updating the location".into());
       let updates = self.updates.clone();
       std::thread::spawn(move || {
         let moved = upkeep::move_folder(&from, &to);
@@ -1959,7 +1986,7 @@ impl Library {
     {
       self.is_forgetting_due = false;
       self.is_changing_index = true;
-      self.index_status = "cleaning up".into();
+      self.status.activity = Activity::Busy("cleaning up".into());
       let folders = folders.into_iter().flatten().collect();
       let keep = self.collected();
       let updates = self.updates.clone();
@@ -1972,7 +1999,7 @@ impl Library {
       let ignored = self.to_purge();
       if !ignored.is_empty() {
         self.is_changing_index = true;
-        self.index_status = "cleaning up".into();
+        self.status.activity = Activity::Busy("cleaning up".into());
         let (sources, keep) = (self.sources.clone(), self.collected());
         let updates = self.updates.clone();
         std::thread::spawn(move || {
@@ -1984,13 +2011,11 @@ impl Library {
     }
     if self.queue.is_empty() {
       self.is_asked_for = false;
-      if self.index_status == PAUSED {
-        self.index_status = UP_TO_DATE.into();
-      }
+      self.status.activity = Activity::Nothing;
       return;
     }
     if self.is_paused() {
-      self.index_status = PAUSED.into();
+      self.status.activity = Activity::Paused;
       return;
     }
     let Some(folder) = self.queue.pop_front() else { return };
@@ -1999,10 +2024,13 @@ impl Library {
     }
     match self.spawn_indexer(&folder) {
       Ok(child) => {
-        self.index_status = "checking for changes".into();
+        self.status.activity = Activity::Busy("checking for changes".into());
         self.indexing = Some((folder, child));
       }
-      Err(error) => self.index_status = format!("Couldn't index {folder}: {error:#}"),
+      Err(error) => {
+        self.status.fail(About::Indexing(folder), error);
+        self.index_next();
+      }
     }
   }
 
@@ -2113,7 +2141,7 @@ mod tests {
     assert!(indexer.wait().unwrap().success());
     library.index_next();
     assert!(library.indexing.is_none());
-    assert_eq!(library.index_status, PAUSED);
+    assert_eq!(library.status.activity, Activity::Paused);
 
     library.is_asked_for = true;
     assert!(!library.is_paused());
@@ -2123,7 +2151,51 @@ mod tests {
     // With nothing left to do, there's nothing to pause.
     library.queue.clear();
     library.index_next();
-    assert_eq!(library.index_status, UP_TO_DATE);
+    assert_eq!(library.status.text(), None);
+  }
+
+  #[::gpui::test]
+  fn an_error_is_shown_until_what_failed_works(cx: &mut ::gpui::TestAppContext) {
+    let directory = tempfile::tempdir().unwrap();
+    let folder = directory.path().to_string_lossy().into_owned();
+    std::fs::write(directory.path().join("folders.json"), format!("[{folder:?}]")).unwrap();
+    let library = cx.new(|_| Library::load(directory.path(), mpsc::channel().0, unbounded().0).unwrap());
+    library.update(cx, |library, cx| {
+      library.engine = EngineState::Ready;
+      // A search that fails, and then one that works.
+      let number = library.search_number;
+      library.apply(Update::Results(number, Err("no such photo".into())), cx);
+      assert_eq!(library.status(), "no such photo");
+      library.apply(Update::Results(number, Ok(Found::default())), cx);
+      assert_eq!(library.status(), UP_TO_DATE);
+
+      // Neither another source nor a search changes that this one couldn't be indexed.
+      let run = |library: &mut Library, source: &str, program: &str| {
+        let indexer = Command::new(program).stdin(Stdio::null()).spawn().unwrap();
+        library.indexing = Some((source.into(), indexer));
+      };
+      let failed = format!("Couldn't index {folder}: it ended early, with exit status: 1");
+      run(library, &folder, "/usr/bin/false");
+      library.apply(Update::IndexerExited, cx);
+      run(library, "/b", "/usr/bin/true");
+      let progress = |done, total| Update::Index(Message::Facts { done, total });
+      library.apply(progress(1, 2), cx);
+      assert_eq!(library.status(), format!("analyzing 1/2 · {failed}"));
+      library.apply(Update::Index(Message::Done), cx);
+      library.apply(Update::IndexerExited, cx);
+      library.apply(Update::Results(library.search_number, Ok(Found::default())), cx);
+      assert_eq!(library.status(), failed);
+      run(library, &folder, "/usr/bin/true");
+      library.apply(Update::Index(Message::Done), cx);
+      library.apply(Update::IndexerExited, cx);
+      assert!(!library.is_busy());
+
+      library.ignore("/c".into(), cx);
+      assert_eq!(library.status(), "/c isn't in any source");
+    });
+    cx.executor().advance_clock(MENTIONED * 2);
+    cx.run_until_parked();
+    assert!(!library.read_with(cx, |library, _| library.is_busy()));
   }
 
   #[::gpui::test]
@@ -2142,9 +2214,8 @@ mod tests {
       };
       keep_opening(open, &retries_rx, &updates)
     });
-    let status = |cx: &mut ::gpui::TestAppContext| {
-      library.read_with(cx, |library, _| (library.status().to_string(), library.has_failed()))
-    };
+    let status =
+      |cx: &mut ::gpui::TestAppContext| library.read_with(cx, |library, _| (library.status(), library.has_failed()));
     for by_updating in [false, true] {
       let failed = ::futures::executor::block_on(received.next()).unwrap();
       assert!(matches!(failed, Update::Failed(_)));

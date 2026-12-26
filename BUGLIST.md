@@ -34,8 +34,8 @@ some of them. Take an item out, or check it off, in the commit that settles it.
 - [ ] **7. What's known about removed sources may never be forgotten.** Confirmed. `Source::indexed` takes a catalog
   without photos for one that hasn't been read, which cleaning up waits for. `is_forgetting_due` isn't saved either, so
   quitting before it's done drops it.
-- [ ] **8. Errors in the status line last too long, or not long enough.** Confirmed for the first. A search's error stays
-  after the next search works. "Couldn't index X" is gone as soon as the next source starts.
+- [x] **8. Errors in the status line last too long, or not long enough.** Fixed. What's going on and what went wrong are
+  apart (`status.rs`), and both are shown. Each error stays until the same thing works, or its source is removed.
 - [ ] **9. Deleting a gallery can silently do nothing.** `delete_gallery` finds it by its whole contents, so it stays if it
   changes while the question is open.
 - [ ] **10. Comparing compositions ignores the last 2 of 578 values.** Confirmed. `order::dot` leaves out what doesn't fill
@@ -45,8 +45,7 @@ some of them. Take an item out, or check it off, in the commit that settles it.
 
 ## Stronger types
 
-- [ ] **A `Status` instead of `index_status: String`**, which is compared with `UP_TO_DATE` and `PAUSED`, with what's going
-  on apart from each source's last error. Fixes 8. `EngineState` already does this for the models.
+- [x] **A `Status` instead of `index_status: String`.** Done, with 8.
 - [ ] **`Turns` instead of `u8`** for quarter turns. The arithmetic is spread over `library.rs`, `thumbs.rs`, `upright.rs`
   and `facts.rs`, and what's in `turns.json` isn't checked.
 - [ ] **Catalogs that are `Unread` or `Read`**, instead of one that's empty until it's read. Fixes the first half of 7.
@@ -68,4 +67,4 @@ some of them. Take an item out, or check it off, in the commit that settles it.
 
 ## Order
 
-`Status`, which fixes 8 as well as tidying up. Then 6 and 11, where someone can lose time or trust.
+6 and 11, where someone can lose time or trust.

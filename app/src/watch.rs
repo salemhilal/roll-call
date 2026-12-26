@@ -274,10 +274,10 @@ fn run(
         BTreeSet::new()
       };
       if now != watched {
-        _watcher = watcher(&now, events).unwrap_or_else(|error| {
-          let _ = updates.unbounded_send(Update::CannotWatch(error.to_string()));
-          None
-        });
+        let started = watcher(&now, events);
+        let failure = started.as_ref().err().map(ToString::to_string);
+        let _ = updates.unbounded_send(Update::Watching(failure.map_or(Ok(()), Err)));
+        _watcher = started.ok().flatten();
         watched = now;
         pending
           .changed

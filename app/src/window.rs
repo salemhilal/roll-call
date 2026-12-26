@@ -458,8 +458,7 @@ impl SearchWindow {
       };
       if is_file && !is_catalog(&to) || is_library(to.as_ref()) != is_library(source.as_ref()) {
         library.update(cx, |library, cx| {
-          library.index_status = NOT_A_CATALOG.into();
-          cx.notify();
+          library.refuse(NOT_A_CATALOG.into(), cx);
         });
         return;
       }
@@ -478,8 +477,7 @@ impl SearchWindow {
         Ok(is_same) => is_same,
         Err(error) => {
           library.update(cx, |library, cx| {
-            library.index_status = format!("Couldn't look in {to}: {error:#}");
-            cx.notify();
+            library.refuse(format!("Couldn't look in {to}: {error:#}"), cx);
           });
           return;
         }
@@ -570,8 +568,7 @@ impl SearchWindow {
       if let Ok(Ok(Some(paths))) = chosen.await {
         library.update(cx, |library, cx| {
           if catalogs && !paths.iter().all(|path| is_catalog(&path.to_string_lossy())) {
-            library.index_status = NOT_A_CATALOG.into();
-            cx.notify();
+            library.refuse(NOT_A_CATALOG.into(), cx);
           } else {
             library.add_folders(paths, cx);
           }
@@ -1703,7 +1700,7 @@ impl SearchWindow {
     let path = photo.as_ref().map(|photo| library.short_path(photo).to_string());
     let score = photo.as_ref().and_then(|photo| self.score(photo, cx));
     let stack = photo.as_ref().and_then(|_| self.stack_position(cx));
-    let status = library.status().to_string();
+    let status = library.status();
     let has_failed = library.has_failed();
     div()
       .flex_none()

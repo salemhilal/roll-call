@@ -73,6 +73,7 @@ A line covers what it says, not everything around it. Change this file in the sa
 - Formats
   - RAW files show the preview their camera saved: **by hand**
 - The line at the bottom has the photo's place, path and score, and what's going on: **by hand**
+  - What went wrong stays there until the same thing works: `an_error_is_shown_until_what_failed_works`, `an_error_stays_until_the_same_thing_works`
 
 ## Selecting
 
