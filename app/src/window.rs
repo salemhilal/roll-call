@@ -414,12 +414,13 @@ impl SearchWindow {
 
   /// Asks first: a gallery can't be brought back.
   fn delete_gallery(&mut self, index: usize, window: &mut Window, cx: &mut Context<Self>) {
-    let Some(gallery) = self.library.read(cx).collections.galleries.get(index).cloned() else {
+    let Some(gallery) = self.library.read(cx).collections.galleries.get(index) else {
       return;
     };
+    let name = gallery.name.clone();
     let answer = window.prompt(
       PromptLevel::Warning,
-      &format!("Delete the gallery “{}”?", gallery.name),
+      &format!("Delete the gallery “{name}”?"),
       Some("The photos themselves stay where they are."),
       &["Delete", "Cancel"],
       cx,
@@ -430,9 +431,7 @@ impl SearchWindow {
       }
       let _ = this.update_in(cx, |this, window, cx| {
         this.library.update(cx, |library, cx| {
-          library.edit_collections(cx, |collections| {
-            collections.galleries.retain(|other| *other != gallery)
-          });
+          library.edit_collections(cx, |collections| collections.delete(&name));
         });
         this.show(View::Search, cx);
         window.focus(&this.photos_focus, cx);
@@ -2410,6 +2409,10 @@ mod tests {
       });
       this.name_gallery(window, cx);
       this.delete_gallery(0, window, cx);
+      // It may change while that's asked.
+      this.library.update(cx, |library, cx| {
+        library.edit_collections(cx, |collections| collections.add(&["/photos/3.jpg".into()], Some(0)));
+      });
     });
     cx.simulate_prompt_answer("Delete");
     cx.run_until_parked();

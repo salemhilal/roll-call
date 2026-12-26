@@ -35,8 +35,8 @@ some of them. Take an item out, or check it off, in the commit that settles it.
   it has been, and `settings.json` says that something is still to be forgotten until it has been.
 - [x] **8. Errors in the status line last too long, or not long enough.** Fixed. What's going on and what went wrong are
   apart (`status.rs`), and both are shown. Each error stays until the same thing works, or its source is removed.
-- [ ] **9. Deleting a gallery can silently do nothing.** `delete_gallery` finds it by its whole contents, so it stays if it
-  changes while the question is open.
+- [x] **9. Deleting a gallery can silently do nothing.** Fixed. It's found by its name, which no other gallery has, so it
+  may change while the question is open.
 - [ ] **10. Comparing compositions ignores the last 2 of 578 values.** Confirmed. `order::dot` leaves out what doesn't fill
   a group of 16. It hardly matters today, but would for shorter features.
 - [ ] **11. Quitting stops an export partway, without asking.** Closing the window does too, now that it quits the app. The
@@ -49,7 +49,7 @@ some of them. Take an item out, or check it off, in the commit that settles it.
   and `facts.rs`, and what's in `turns.json` isn't checked.
 - [ ] **Catalogs that are `Unread` or `Read`**, instead of one that's empty until it's read, with
   `is_read` to tell.
-- [ ] **A `GalleryId`** instead of an index (`View::Gallery`, the menus) or a copy of the gallery. Fixes 9.
+- [ ] **A `GalleryId`** instead of an index (`View::Gallery`, the menus) or its name.
 - [ ] **Grouped results as an enum.** `Found` has `photos` and `places` side by side, and comparing their lengths tells
   whether they're grouped.
 - [ ] **A number type for each kind of request**: searches, collections and copies are all `u64`.

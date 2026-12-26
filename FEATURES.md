@@ -90,7 +90,7 @@ A line covers what it says, not everything around it. Change this file in the sa
 - Galleries
   - Selects can be saved as a new one, or moved to one there is: `picks_photos_and_saves_them_as_a_gallery`, `the_menu_makes_a_new_gallery_of_selects`, `adds_selects_to_a_gallery_there_is`, `saving_selects_empties_them_and_adds_to_a_gallery_of_the_same_name`
   - Photos can be taken out of one: **by hand**
-  - One can be deleted, after asking: `escape_and_deleting_a_gallery_leave_the_keys_working`
+  - One can be deleted, after asking, even if it changes meanwhile: `escape_and_deleting_a_gallery_leave_the_keys_working`
 - Photos can be dragged to either: `dragging_a_photo_adds_it_to_selects_and_galleries`, `dragging_a_selected_photo_takes_the_others_along`, `adds_a_photo_once_and_moves_selects_into_a_gallery`, `the_drag_label_stays_in_the_window`
 
 ## Taking photos elsewhere

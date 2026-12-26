@@ -93,6 +93,13 @@ impl Collections {
     Some(index)
   }
 
+  /// Deletes the gallery called `name`, whatever is in it by now. No two have the same name.
+  pub fn delete(&mut self, name: &str) {
+    if let Some(index) = self.galleries.iter().position(|gallery| gallery.name == name) {
+      self.galleries.remove(index);
+    }
+  }
+
   /// Moves Selects into a gallery there is.
   pub fn move_selects(&mut self, gallery: usize) {
     if gallery < self.galleries.len() {
