@@ -1,17 +1,28 @@
 //! The app's own small files, as JSON.
 
-use std::path::Path;
+use std::fmt;
+use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result};
 use serde::Serialize;
 use serde::de::DeserializeOwned;
 
+/// The file that couldn't be read, for errors to name.
+#[derive(Debug)]
+pub struct Unreadable(pub PathBuf);
+
+impl fmt::Display for Unreadable {
+  fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
+    write!(f, "cannot read {}", self.0.display())
+  }
+}
+
 /// The default if the file doesn't exist yet. A file that can't be read is an error, so that it isn't saved over.
 pub fn load<T: Default + DeserializeOwned>(file: &Path) -> Result<T> {
   match std::fs::read(file) {
-    Ok(data) => serde_json::from_slice(&data).with_context(|| format!("cannot read {}", file.display())),
+    Ok(data) => serde_json::from_slice(&data).with_context(|| Unreadable(file.into())),
     Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(T::default()),
-    Err(error) => Err(error).with_context(|| format!("cannot read {}", file.display())),
+    Err(error) => Err(error).with_context(|| Unreadable(file.into())),
   }
 }
 
@@ -34,6 +45,7 @@ mod tests {
     save(&vec!["a"], &file).unwrap();
     assert_eq!(load::<Vec<String>>(&file).unwrap(), ["a"]);
     std::fs::write(&file, "{").unwrap();
-    assert!(load::<Vec<String>>(&file).is_err());
+    let error = load::<Vec<String>>(&file).unwrap_err();
+    assert_eq!(error.downcast_ref::<Unreadable>().unwrap().0, file);
   }
 }

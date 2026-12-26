@@ -9,8 +9,9 @@ use objc2::rc::Retained;
 use objc2::runtime::ProtocolObject;
 use objc2::{AnyThread, MainThreadMarker};
 use objc2_app_kit::{
-  NSApplication, NSImage, NSPasteboard, NSPasteboardItem, NSPasteboardWriting, NSView, NSWorkspace,
-  NSWorkspaceDidMountNotification, NSWorkspaceDidRenameVolumeNotification, NSWorkspaceDidUnmountNotification,
+  NSAlert, NSAlertSecondButtonReturn, NSAlertStyle, NSApplication, NSImage, NSPasteboard, NSPasteboardItem,
+  NSPasteboardWriting, NSView, NSWorkspace, NSWorkspaceDidMountNotification, NSWorkspaceDidRenameVolumeNotification,
+  NSWorkspaceDidUnmountNotification,
 };
 use objc2_foundation::{
   NSArray, NSData, NSNotification, NSNotificationCenter, NSProcessInfo, NSProcessInfoPowerStateDidChangeNotification,
@@ -38,6 +39,25 @@ pub fn set_icon() -> Result<()> {
   // SAFETY: it's an image, and this is the main thread.
   unsafe { NSApplication::sharedApplication(mtm).setApplicationIconImage(Some(&icon)) };
   Ok(())
+}
+
+/// Says why the app can't open, and waits until that's been read. It can also show the file that it's about in Finder.
+/// The app mustn't be borrowed, because it goes on meanwhile.
+pub fn explain_quitting(why: &str, file: Option<&Path>) {
+  let Some(mtm) = MainThreadMarker::new() else { return };
+  let alert = NSAlert::new(mtm);
+  alert.setAlertStyle(NSAlertStyle::Critical);
+  alert.setMessageText(&NSString::from_str("Photo search can't open"));
+  alert.setInformativeText(&NSString::from_str(why));
+  alert.addButtonWithTitle(&NSString::from_str("Quit"));
+  if file.is_some() {
+    alert.addButtonWithTitle(&NSString::from_str("Show in Finder"));
+  }
+  if alert.runModal() == NSAlertSecondButtonReturn
+    && let Some(file) = file
+  {
+    reveal(&[file.to_string_lossy().into_owned()]);
+  }
 }
 
 /// Shows the files in Finder.

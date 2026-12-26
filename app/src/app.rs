@@ -10,7 +10,7 @@ use crate::window::{
   self, AddCatalog, AddFolder, AddPhotosLibrary, CloseViewer, Copy, CopyPath, FocusGrid, SearchWindow, SelectAll,
   SelectRight, ShowInFinder, ToggleSearch, ToggleSelect, ToggleStack, ToggleViewer, TurnLeft, TurnRight,
 };
-use crate::{native, promises, style};
+use crate::{native, promises, store, style};
 
 actions!(rclip_mac, [Quit, CloseWindow, ShowSettings, UpdateIndex]);
 
@@ -97,6 +97,19 @@ impl AssetSource for Icons {
   }
 }
 
+/// What to say about an error that keeps the app from opening.
+fn why(error: &anyhow::Error) -> String {
+  match error.downcast_ref::<store::Unreadable>() {
+    Some(store::Unreadable(file)) => format!(
+      "The file “{}” can't be read: {}.\n\nThe app leaves it as it is, so that nothing in it is lost. Repair it, or \
+      move it somewhere else to start without what's in it, and then open the app again.",
+      file.file_name().unwrap_or_default().display(),
+      error.root_cause()
+    ),
+    None => format!("{error:#}"),
+  }
+}
+
 /// Runs the app until its window is closed.
 pub fn run() {
   let app = application()
@@ -162,7 +175,13 @@ pub fn run() {
       Ok(library) => library,
       Err(error) => {
         eprintln!("{error:#}");
-        cx.quit();
+        cx.activate(true);
+        cx.spawn(async move |cx| {
+          let file = error.downcast_ref::<store::Unreadable>().map(|file| file.0.as_path());
+          native::explain_quitting(&why(&error), file);
+          cx.update(|cx| cx.quit());
+        })
+        .detach();
         return;
       }
     };
@@ -188,4 +207,21 @@ pub fn run() {
       demo(cx);
     }
   });
+}
+
+#[cfg(test)]
+mod tests {
+  use super::{Library, why};
+
+  #[test]
+  fn says_which_damaged_file_keeps_it_from_opening() {
+    for name in ["folders.json", "collections.json", "turns.json"] {
+      let directory = tempfile::tempdir().unwrap();
+      std::fs::write(directory.path().join(name), "{").unwrap();
+      let (searches, updates) = (std::sync::mpsc::channel().0, futures::channel::mpsc::unbounded().0);
+      let error = Library::load(directory.path(), searches, updates).err().unwrap();
+      assert!(why(&error).starts_with(&format!("The file “{name}” can't be read: ")));
+      assert_eq!(std::fs::read(directory.path().join(name)).unwrap(), b"{");
+    }
+  }
 }
