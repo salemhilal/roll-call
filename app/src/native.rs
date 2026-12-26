@@ -1,4 +1,4 @@
-//! What GPUI doesn't cover, from AppKit: the menu bar item and showing files in Finder.
+//! What GPUI doesn't cover, from AppKit: the app's icon, the menu bar item and showing files in Finder.
 
 use std::path::{Path, PathBuf};
 use std::ptr::NonNull;
@@ -9,11 +9,11 @@ use futures::channel::mpsc::UnboundedSender;
 use objc2::rc::Retained;
 use objc2::runtime::ProtocolObject;
 use objc2::runtime::{AnyObject, NSObject};
-use objc2::{DefinedClass, MainThreadMarker, MainThreadOnly, define_class, msg_send, sel};
+use objc2::{AnyThread, DefinedClass, MainThreadMarker, MainThreadOnly, define_class, msg_send, sel};
 use objc2_app_kit::{
-  NSImage, NSMenu, NSMenuItem, NSPasteboard, NSPasteboardItem, NSPasteboardWriting, NSStatusBar, NSStatusItem,
-  NSVariableStatusItemLength, NSWorkspace, NSWorkspaceDidMountNotification, NSWorkspaceDidRenameVolumeNotification,
-  NSWorkspaceDidUnmountNotification,
+  NSApplication, NSImage, NSMenu, NSMenuItem, NSPasteboard, NSPasteboardItem, NSPasteboardWriting, NSStatusBar,
+  NSStatusItem, NSVariableStatusItemLength, NSWorkspace, NSWorkspaceDidMountNotification,
+  NSWorkspaceDidRenameVolumeNotification, NSWorkspaceDidUnmountNotification,
 };
 use objc2_foundation::{
   NSArray, NSData, NSNotification, NSNotificationCenter, NSProcessInfo, NSProcessInfoPowerStateDidChangeNotification,
@@ -112,6 +112,16 @@ impl MenuBarItem {
     let shown = self.item.isVisible() && window.isVisible();
     shown.then_some((frame.origin.x, frame.origin.y, frame.size.width, frame.size.height))
   }
+}
+
+/// Gives the app its icon, in the Dock and when switching apps. Only a bundle would have it from its files.
+pub fn set_icon() -> Result<()> {
+  let mtm = MainThreadMarker::new().context("the icon needs the main thread")?;
+  let data = NSData::with_bytes(include_bytes!("../icon/AppIcon.icns"));
+  let icon = NSImage::initWithData(NSImage::alloc(), &data).context("the icon can't be read")?;
+  // SAFETY: it's an image, and this is the main thread.
+  unsafe { NSApplication::sharedApplication(mtm).setApplicationIconImage(Some(&icon)) };
+  Ok(())
 }
 
 /// Shows the files in Finder.

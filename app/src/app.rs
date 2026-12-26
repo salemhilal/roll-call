@@ -13,7 +13,7 @@ use crate::window::{
   self, AddCatalog, AddFolder, AddPhotosLibrary, CloseViewer, Copy, CopyPath, FocusGrid, SearchWindow, SelectAll,
   SelectRight, ShowInFinder, ToggleSearch, ToggleSelect, ToggleStack, ToggleViewer, TurnLeft, TurnRight,
 };
-use crate::{promises, style};
+use crate::{native, promises, style};
 
 actions!(rclip_mac, [Quit, CloseWindow, ShowSettings, UpdateIndex]);
 
@@ -108,6 +108,9 @@ pub fn run(in_background: bool) {
   app.run(move |cx| {
     gpui_kit::init(cx);
     style::init(cx);
+    if let Err(error) = native::set_icon() {
+      eprintln!("no app icon: {error:#}");
+    }
     // The title bar and menus too.
     cx.set_window_appearance(Some(WindowAppearance::Dark));
     cx.bind_keys([

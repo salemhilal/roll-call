@@ -66,6 +66,7 @@ images, a progress callback, and cancellation.
 | Folder picker | GPUI | Low |
 | Reveal in Finder, launch at login | `NSWorkspace`, a launch agent | Low: work |
 | Folder watching | FSEvents, through `notify` | Low: works |
+| App icon | `app/icon`, set when the app starts, because only a bundle would have it from its files. Once there's a bundle, it can have the same `AppIcon.icns` | Low: works |
 | Menu bar item | `NSStatusItem` with a native menu | Low: GPUI apps keep running with no windows |
 | Full-size viewer | GPUI. It replaced Quick Look, which renders RAW files its own way, briefly shows the previous photo, and keeps its own selection | Low: works |
 | Dragging files out | GPUI's `external_drag_payload` | Low: GPUI does it, but not yet tried by hand |
