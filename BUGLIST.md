@@ -21,10 +21,9 @@ some of them. Take an item out, or check it off, in the commit that settles it.
   path only, and so does `measured` in `search_thread`. A crop made in another app doesn't show, even once the photo has
   been indexed again, and that can last until the app restarts.
   *Fix:* the photo cache below, or forget a photo's image and size when it changes.
-- [ ] **4. A photo that can't be read once counts as unreadable until it changes.** Confirmed with file permissions.
-  `FactsDb::facts` keeps a width of 0 for it. The filters, and grouping by color or composition, then ignore it. iCloud
-  photos that aren't downloaded take the same path, so downloading them later doesn't help.
-  *Fix:* don't keep anything for those, as `upright::missing` does, nor for errors that can pass.
+- [x] **4. A photo that can't be read once counts as unreadable until it changes.** Fixed. Only files that can be opened
+  but aren't photos are remembered as such. Photos that are only in iCloud, that the app may not read, or whose drive goes
+  away meanwhile, are tried again, both for the filters and for which way up they are.
 - [x] **5. "More like this" breaks after a moved source is located.** Fixed. The current search kept looking for the photos
   where they were, and so it did when Apple Photos had a new file for an edited photo.
 

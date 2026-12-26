@@ -3,6 +3,7 @@
 //! Working that out means reading the photo, so it's kept, in a database of the app's own.
 
 use std::collections::HashSet;
+use std::io::Read;
 use std::os::macos::fs::MetadataExt;
 use std::path::Path;
 
@@ -69,6 +70,13 @@ pub fn is_in_icloud(metadata: &std::fs::Metadata) -> bool {
   /// From <sys/stat.h>, which the libc crate doesn't cover.
   const SF_DATALESS: u32 = 0x4000_0000;
   metadata.st_flags() & SF_DATALESS != 0
+}
+
+/// Whether what's in the file can be read now, without downloading it. If not, that nothing could be made of it says
+/// nothing about the photo: its drive may have been unplugged, or it's for others to read.
+pub fn is_readable(path: &Path) -> bool {
+  let is_here = std::fs::metadata(path).is_ok_and(|metadata| !is_in_icloud(&metadata));
+  is_here && std::fs::File::open(path).is_ok_and(|mut file| file.read(&mut [0]).is_ok())
 }
 
 /// Square cells, row by row from the top, turned clockwise by quarter turns.
@@ -397,7 +405,7 @@ impl FactsDb {
   }
 
   fn make_table(&self, name: &str) -> Result<()> {
-    // A width of 0 is for a photo that can't be read.
+    // A width of 0 is for a file that isn't a photo, or a damaged one.
     Ok(self.0.execute_batch(&format!(
       "CREATE TABLE IF NOT EXISTS {name} (
         path TEXT PRIMARY KEY, modified_at INTEGER NOT NULL, size INTEGER NOT NULL,
@@ -568,6 +576,10 @@ impl FactsDb {
         scope.spawn(|| {
           while let Some(photo) = missing.get(next.fetch_add(1, std::sync::atomic::Ordering::Relaxed)) {
             let facts = Facts::read(Path::new(photo.1));
+            // It's tried again next time.
+            if facts.is_none() && !is_readable(Path::new(photo.1)) {
+              continue;
+            }
             read
               .lock()
               .unwrap_or_else(|poisoned| poisoned.into_inner())
@@ -806,5 +818,21 @@ pub mod tests {
     std::fs::write(&photo, "still not").unwrap();
     db.facts(&photos, 2, Enough::Everything).unwrap();
     assert_eq!(rows(&db).unwrap(), (1, 9));
+  }
+
+  #[test]
+  fn tries_a_photo_again_that_couldnt_be_opened() {
+    use std::os::unix::fs::PermissionsExt;
+    let directory = tempfile::tempdir().unwrap();
+    let photo = directory.path().join("a.png");
+    image::RgbaImage::new(40, 20).save(&photo).unwrap();
+    let mut db = FactsDb::open(&directory.path().join("facts.sqlite3")).unwrap();
+    let mut is_known = |mode| {
+      std::fs::set_permissions(&photo, PermissionsExt::from_mode(mode)).unwrap();
+      let photos = [photo.to_string_lossy().into_owned()];
+      db.facts(&photos, 1, Enough::Look).unwrap()[0].is_some()
+    };
+    // That changes neither its size nor when it was modified.
+    assert_eq!([is_known(0), is_known(0o644)], [false, true]);
   }
 }

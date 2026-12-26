@@ -16,7 +16,7 @@ use rclip::vector::{self, ENCODED_LEN};
 use rusqlite::params;
 
 use crate::engine::Engine;
-use crate::facts::FactsDb;
+use crate::facts::{FactsDb, is_readable};
 use crate::thumbs;
 
 /// The scorer to begin with: how much each of the model's features says that a photo is upright. `trains` made it from
@@ -194,9 +194,12 @@ fn look_at(
         while let Some(new) = photos.get(next.fetch_add(1, Ordering::Relaxed)) {
           let tag = thumbs::tag(Path::new(new.photo));
           // What a camera says only has to be looked at if someone disagrees.
-          let input = (tag != Tag::Camera || new.is_turned)
-            .then(|| input(Path::new(new.photo)))
-            .flatten();
+          let is_wanted = tag != Tag::Camera || new.is_turned;
+          let input = is_wanted.then(|| input(Path::new(new.photo))).flatten();
+          // It's tried again next time.
+          if is_wanted && input.is_none() && !is_readable(Path::new(new.photo)) {
+            continue;
+          }
           let mut read = read.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
           read.push((new, tag, input));
         }
