@@ -66,7 +66,7 @@ impl SearchWindow {
     let (watch, check_hours) = (library.settings().watch, library.settings().check_hours);
     let library_ignored = library.settings().ignored.clone();
     let note = if library.is_busy() {
-      library.engine_status.as_ref().unwrap_or(&library.index_status).clone()
+      library.status().to_string()
     } else {
       let checked = library.checked.and_then(|checked| checked.elapsed().ok());
       checked.map_or(UP_TO_DATE.into(), |time| format!("checked {}", ago(time)))

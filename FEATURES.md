@@ -138,6 +138,7 @@ A line covers what it says, not everything around it. Change this file in the sa
 - A photo is only read again when it changes: `reads_a_photo_once_until_it_changes`
 - iCloud files that aren't downloaded are skipped, not downloaded: **by hand**
 - The models are downloaded the first time, about 960 MB: **by hand**
+  - If that fails, the line at the bottom says why, and "try again" or an update tries again: `tries_again_to_open_the_engine_when_asked_to`; the button, **by hand**
 
 ## The app itself
 

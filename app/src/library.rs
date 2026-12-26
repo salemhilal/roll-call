@@ -218,10 +218,30 @@ pub struct Copied {
   failed: Vec<String>,
 }
 
+/// Whether the index and the models are there, which searching and indexing take.
+#[derive(Clone, Debug, PartialEq)]
+pub enum EngineState {
+  /// The models have to be downloaded first if they're missing.
+  Opening {
+    is_downloading: bool,
+  },
+  Ready,
+  /// Why. It's tried again when someone asks for that.
+  Failed(String),
+}
+
+impl EngineState {
+  fn opening(datadir: &Path) -> Self {
+    EngineState::Opening {
+      is_downloading: !engine::has_models(datadir),
+    }
+  }
+}
+
 /// What the search thread and the indexer process report.
 pub enum Update {
   Ready,
-  Failed(String),
+  Failed(anyhow::Error),
   /// For the search with this number.
   Results(u64, Result<Found, String>),
   /// For the collection with this number.
@@ -275,7 +295,10 @@ pub struct Library {
   /// When all folders were last checked, or began to be.
   pub checked: Option<SystemTime>,
   pub index_status: String,
-  pub engine_status: Option<String>,
+  engine: EngineState,
+  /// To the search thread, to open the engine again after that failed.
+  retries: Option<mpsc::Sender<()>>,
+  datadir: PathBuf,
   pub query: Query,
   search_number: u64,
   pub results: Vec<String>,
@@ -324,18 +347,30 @@ pub struct Library {
   pub updates: UnboundedSender<Update>,
 }
 
+/// Opens something. If that fails, it says so and tries again each time that's asked for. Nothing if the app is gone.
+fn keep_opening<T>(
+  open: impl Fn() -> anyhow::Result<T>,
+  retries: &mpsc::Receiver<()>,
+  updates: &UnboundedSender<Update>,
+) -> Option<T> {
+  loop {
+    match open() {
+      Ok(opened) => return Some(opened),
+      Err(error) => updates.unbounded_send(Update::Failed(error)).ok()?,
+    }
+    retries.recv().ok()?;
+  }
+}
+
 /// Keeps the models loaded, and runs the newest search asked for.
-fn search_thread(searches: mpsc::Receiver<Request>, updates: UnboundedSender<Update>) {
-  let opened = Engine::open().and_then(|engine| {
+fn search_thread(searches: mpsc::Receiver<Request>, retries: mpsc::Receiver<()>, updates: UnboundedSender<Update>) {
+  let open = || {
+    let engine = Engine::open()?;
     engine.model.load_text()?;
     Ok((engine, FactsDb::open(&engine::facts_file()?)?))
-  });
-  let (engine, mut facts) = match opened {
-    Ok(opened) => opened,
-    Err(error) => {
-      let _ = updates.unbounded_send(Update::Failed(format!("{error:#}")));
-      return;
-    }
+  };
+  let Some((engine, mut facts)) = keep_opening(open, &retries, &updates) else {
+    return;
   };
   let _ = updates.unbounded_send(Update::Ready);
   let mut measured = HashSet::new();
@@ -701,7 +736,9 @@ impl Library {
     library.watch();
     let found = updates.clone();
     std::thread::spawn(move || report_turns(&found));
-    std::thread::spawn(move || search_thread(searches_rx, updates));
+    let (retries, retries_rx) = mpsc::channel();
+    library.retries = Some(retries);
+    std::thread::spawn(move || search_thread(searches_rx, retries_rx, updates));
     Ok(cx.new(|cx| {
       Self::listen(received, cx);
       Self::check_regularly(cx);
@@ -750,14 +787,9 @@ impl Library {
       watcher: None,
       checked: None,
       index_status: UP_TO_DATE.into(),
-      engine_status: Some(
-        if engine::has_models(datadir) {
-          "loading model"
-        } else {
-          "downloading model, about 1 GB"
-        }
-        .into(),
-      ),
+      engine: EngineState::opening(datadir),
+      retries: None,
+      datadir: datadir.to_path_buf(),
       query: Query::default(),
       search_number: 0,
       results: Vec::new(),
@@ -1104,7 +1136,33 @@ impl Library {
 
   /// Whether something is going on, or has gone wrong, that `status` is about.
   pub fn is_busy(&self) -> bool {
-    self.engine_status.is_some() || self.indexing.is_some() || self.index_status != UP_TO_DATE
+    self.engine != EngineState::Ready || self.indexing.is_some() || self.index_status != UP_TO_DATE
+  }
+
+  /// What's going on, or what has gone wrong.
+  pub fn status(&self) -> &str {
+    match &self.engine {
+      EngineState::Opening { is_downloading: true } => "downloading model, about 1 GB",
+      EngineState::Opening { is_downloading: false } => "loading model",
+      EngineState::Failed(error) => error,
+      EngineState::Ready => &self.index_status,
+    }
+  }
+
+  /// Whether neither searching nor indexing works until `retry` helps.
+  pub fn has_failed(&self) -> bool {
+    matches!(self.engine, EngineState::Failed(_))
+  }
+
+  /// Tries again to get the models and open the index, if that failed. Everything is checked for changes after that.
+  pub fn retry(&mut self, cx: &mut Context<Self>) {
+    if self.has_failed()
+      && let Some(retries) = &self.retries
+      && retries.send(()).is_ok()
+    {
+      self.engine = EngineState::opening(&self.datadir);
+      cx.notify();
+    }
   }
 
   /// Reads the shapes that aren't known yet, in the background.
@@ -1262,11 +1320,19 @@ impl Library {
   pub fn apply(&mut self, update: Update, cx: &mut Context<Self>) {
     match update {
       Update::Ready => {
-        self.engine_status = None;
+        self.engine = EngineState::Ready;
         self.reindex();
         self.search(self.query.clone(), cx);
       }
-      Update::Failed(error) => self.engine_status = Some(error),
+      Update::Failed(error) => {
+        eprintln!("couldn't open the index or the models: {error:#}");
+        self.engine = EngineState::Failed(if engine::has_models(&self.datadir) {
+          format!("{error:#}")
+        } else {
+          // Without the long address that comes before it.
+          format!("couldn't download the model: {}", error.root_cause())
+        });
+      }
       Update::Sizes(sizes) => self.sizes.extend(sizes),
       Update::Copied(copied) => self.finish_copy(copied, cx),
       Update::Exporting(status) => {
@@ -1797,6 +1863,7 @@ impl Library {
   /// Checks all folders for changes now, even in Low Power Mode.
   pub fn update_index(&mut self, cx: &mut Context<Self>) {
     self.is_asked_for = true;
+    self.retry(cx);
     self.reindex();
     cx.notify();
   }
@@ -1810,7 +1877,7 @@ impl Library {
 
   /// Starts the indexer on the next folder, unless it's running.
   fn index_next(&mut self) {
-    if self.indexing.is_some() || self.engine_status.is_some() || self.is_changing_index {
+    if self.indexing.is_some() || self.engine != EngineState::Ready || self.is_changing_index {
       return;
     }
     if let Some((from, to)) = self.moves.pop_front() {
@@ -1970,7 +2037,7 @@ mod tests {
   fn low_power_mode_pauses_indexing_unless_it_was_asked_for() {
     let directory = tempfile::tempdir().unwrap();
     let mut library = Library::load(directory.path(), mpsc::channel().0, unbounded().0).unwrap();
-    library.engine_status = None;
+    library.engine = EngineState::Ready;
     // Stands in for the indexer: it ends when its stdin closes, as the indexer does.
     let indexer = Command::new("/bin/cat").stdin(Stdio::piped()).spawn().unwrap();
     library.indexing = Some(("/a".into(), indexer));
@@ -1994,6 +2061,44 @@ mod tests {
     library.queue.clear();
     library.index_next();
     assert_eq!(library.index_status, UP_TO_DATE);
+  }
+
+  #[::gpui::test]
+  fn tries_again_to_open_the_engine_when_asked_to(cx: &mut ::gpui::TestAppContext) {
+    let directory = tempfile::tempdir().unwrap();
+    let (updates, mut received) = unbounded();
+    let (retries, retries_rx) = mpsc::channel();
+    let library = cx.new(|_| Library::load(directory.path(), mpsc::channel().0, updates.clone()).unwrap());
+    library.update(cx, |library, _| library.retries = Some(retries));
+    // Stands in for the search thread. The network is back for the third try.
+    let tries = std::sync::atomic::AtomicUsize::new(0);
+    let thread = std::thread::spawn(move || {
+      let open = || match tries.fetch_add(1, std::sync::atomic::Ordering::Relaxed) {
+        2 => Ok(()),
+        _ => Err(anyhow::anyhow!("no network").context("cannot list the files")),
+      };
+      keep_opening(open, &retries_rx, &updates)
+    });
+    let status = |cx: &mut ::gpui::TestAppContext| {
+      library.read_with(cx, |library, _| (library.status().to_string(), library.has_failed()))
+    };
+    for by_updating in [false, true] {
+      let failed = ::futures::executor::block_on(received.next()).unwrap();
+      assert!(matches!(failed, Update::Failed(_)));
+      library.update(cx, |library, cx| library.apply(failed, cx));
+      assert_eq!(status(cx), ("couldn't download the model: no network".into(), true));
+      library.update(cx, |library, cx| {
+        if by_updating {
+          library.update_index(cx);
+        } else {
+          library.retry(cx);
+          // Only once.
+          library.retry(cx);
+        }
+      });
+      assert_eq!(status(cx), ("downloading model, about 1 GB".into(), false));
+    }
+    assert_eq!(thread.join().unwrap(), Some(()));
   }
 
   #[test]
@@ -2056,7 +2161,7 @@ mod tests {
       let indexer = Command::new("/bin/cat").stdin(Stdio::piped()).spawn().unwrap();
       library.indexing = Some(("/a".into(), indexer));
       library.queue.push_back("/b".into());
-      library.engine_status = None;
+      library.engine = EngineState::Ready;
       library.remove("/a", cx);
       // It was being indexed, which stops, and doesn't start again.
       assert!(library.indexing.take().unwrap().1.wait().unwrap().success());

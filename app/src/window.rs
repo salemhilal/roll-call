@@ -1703,7 +1703,8 @@ impl SearchWindow {
     let path = photo.as_ref().map(|photo| library.short_path(photo).to_string());
     let score = photo.as_ref().and_then(|photo| self.score(photo, cx));
     let stack = photo.as_ref().and_then(|_| self.stack_position(cx));
-    let status = library.engine_status.as_ref().unwrap_or(&library.index_status).clone();
+    let status = library.status().to_string();
+    let has_failed = library.has_failed();
     div()
       .flex_none()
       .h(px(26.0))
@@ -1728,6 +1729,14 @@ impl SearchWindow {
       .children(self.export_status(cx))
       .when(library.is_busy(), |line| {
         line.child(div().min_w_0().truncate().text_color(rgb(AMBER)).child(status))
+      })
+      .when(has_failed, |line| {
+        line.child(
+          button("retry", "try again")
+            .h(px(20.0))
+            .text_color(rgb(INK))
+            .on_click(cx.listener(|this, _, _, cx| this.library.update(cx, |library, cx| library.retry(cx)))),
+        )
       })
       .child(self.slider(cx))
   }
