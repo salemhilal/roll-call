@@ -27,8 +27,9 @@ use crate::newest::Requests;
 use crate::numbers::{CopyNumber, GroupingNumber, SearchNumber, TurnNumber};
 use crate::order::{self, Order};
 use crate::paths::{Move, Photo, PhotoPath, SourcePath};
+use crate::photo_cache::{PhotoCache, Size};
 use crate::status::{About, Activity, Status};
-use crate::thumbs::{self, Images, Shape};
+use crate::thumbs::{self, Shape};
 use crate::turns::Turns;
 use crate::watch::Watch;
 use crate::{export, store, upkeep};
@@ -49,15 +50,9 @@ const MOST_RESULTS: usize = 20_000;
 const FIRST_SHOWN: usize = 60;
 /// Searches that take longer than this show their first results early.
 const SOON: Duration = Duration::from_millis(400);
-/// Twice the size they're drawn at, for Retina screens.
-const THUMB_PIXELS: usize = 480;
-const LARGE_PIXELS: usize = 960;
-const FULL_PIXELS: usize = 3000;
 
 /// Photos in the grid are drawn this tall, in points.
 pub const ROW_HEIGHTS: std::ops::RangeInclusive<f32> = 80.0..=320.0;
-/// Up to this height the smaller size is sharp.
-const THUMB_HEIGHT: f32 = 160.0;
 /// The shape of a photo that hasn't been measured, or can't be.
 const USUAL_ASPECT: f32 = 1.5;
 
@@ -317,7 +312,6 @@ pub struct Library {
   /// Files another app wrote for the current search, for photos dropped here.
   dropped: Option<tempfile::TempDir>,
   scores: HashMap<PhotoPath, f32>,
-  shapes: HashMap<PhotoPath, Shape>,
   /// How far photos are turned. The files stay as they are.
   turns: HashMap<PhotoPath, Turns>,
   turns_file: PathBuf,
@@ -325,12 +319,8 @@ pub struct Library {
   found_turns: HashMap<PhotoPath, Turns>,
   /// To tell when turning photos is over.
   turn_number: TurnNumber,
-  /// Photos being measured, or that can't be.
-  measuring: HashSet<PhotoPath>,
-  /// Photos at the grid's two sizes, and at the window's.
-  pub thumbs: Images,
-  pub large: Images,
-  pub full: Images,
+  /// The shapes and images of photos.
+  photos: PhotoCache,
   searches: mpsc::Sender<Request>,
   /// The collection last shown while there were layers.
   grouped: Grouped,
@@ -769,13 +759,7 @@ impl Library {
       copied: VecDeque::new(),
       dropped: None,
       scores: HashMap::new(),
-      shapes: HashMap::new(),
-      measuring: HashSet::new(),
-      // At up to about 0.6 and 2.5 MB each, and the window keeps a copy of those it has drawn.
-      thumbs: Images::new(THUMB_PIXELS, 300),
-      large: Images::new(LARGE_PIXELS, 80),
-      // The photo on screen, its neighbors, and one more, at up to about 25 MB each.
-      full: Images::new(FULL_PIXELS, 4),
+      photos: PhotoCache::new(),
       searches,
       grouped: Grouped::default(),
       grouping_number: GroupingNumber::default(),
@@ -970,10 +954,8 @@ impl Library {
       let turns = |all: &HashMap<PhotoPath, Turns>| all.get(photo).copied().unwrap_or_default();
       let further = turns(&self.found_turns) - turns(&old);
       if further != Turns::Zero {
-        for images in [&mut self.thumbs, &mut self.large, &mut self.full] {
-          if let Some(image) = images.turn(photo, further) {
-            cx.drop_image(image, None);
-          }
+        for image in self.photos.turn(photo, further) {
+          cx.drop_image(image, None);
         }
       }
     }
@@ -1014,8 +996,7 @@ impl Library {
         Turns::Zero if !self.found_turns.contains_key(photo) => self.turns.remove(photo),
         turns => self.turns.insert(photo.clone(), turns),
       };
-      let sizes = [&mut self.thumbs, &mut self.large, &mut self.full];
-      old.extend(sizes.into_iter().filter_map(|images| images.turn(photo, turns)));
+      old.extend(self.photos.turn(photo, turns));
     }
     let saved = store::save(&self.turns, &self.turns_file);
     self.status.note(About::SavingRotation, saved);
@@ -1026,39 +1007,37 @@ impl Library {
 
   /// The photo at the size the window draws it, once it has been read.
   pub fn full_image(&mut self, photo: &Photo, cx: &mut Context<Self>) -> Option<Arc<RenderImage>> {
-    self.full.get(photo, self.turns(photo), |library| &mut library.full, cx)
+    self.image(photo, Size::Full, cx)
   }
 
   /// The photo at the size the grid draws it, once it has been read.
   pub fn tile_image(&mut self, photo: &Photo, cx: &mut Context<Self>) -> Option<Arc<RenderImage>> {
-    let turns = self.turns(photo);
-    if self.settings.row_height <= THUMB_HEIGHT {
-      return self
-        .thumbs
-        .get(photo, self.turns(photo), |library| &mut library.thumbs, cx);
-    }
+    let size = Size::at_height(self.settings.row_height);
+    // The small one may be there already, and will do for the moment.
     self
-      .large
-      .get(photo, turns, |library| &mut library.large, cx)
-      .or_else(|| self.thumbs.peek(photo))
+      .image(photo, size, cx)
+      .or_else(|| self.photos.peek(photo, Size::Small))
   }
 
   /// The photo at the grid's smaller size, whatever size that draws it.
   pub fn small_image(&mut self, photo: &Photo, cx: &mut Context<Self>) -> Option<Arc<RenderImage>> {
+    self.image(photo, Size::Small, cx)
+  }
+
+  fn image(&mut self, photo: &Photo, size: Size, cx: &mut Context<Self>) -> Option<Arc<RenderImage>> {
+    let turns = self.turns(photo);
     self
-      .thumbs
-      .get(photo, self.turns(photo), |library| &mut library.thumbs, cx)
+      .photos
+      .image(photo, size, turns, |library: &mut Self| &mut library.photos, cx)
   }
 
   pub fn begin_frame(&mut self) {
-    for images in [&mut self.thumbs, &mut self.large, &mut self.full] {
-      images.begin_frame();
-    }
+    self.photos.begin_frame();
   }
 
   /// Width and height as shown, once they've been read.
   pub fn size(&self, photo: &Photo) -> Option<(u32, u32)> {
-    let Shape { width, height, .. } = *self.shapes.get(photo)?;
+    let Shape { width, height, .. } = self.photos.shape(photo)?;
     Some(if self.turns(photo).is_sideways() {
       (height, width)
     } else {
@@ -1131,12 +1110,10 @@ impl Library {
 
   /// Reads the shapes that aren't known yet, in the background.
   pub fn measure(&mut self, photos: &[PhotoPath]) {
-    let new = |photo: &&PhotoPath| !self.shapes.contains_key(*photo) && !self.measuring.contains(*photo);
-    let new: Vec<PhotoPath> = photos.iter().filter(new).cloned().collect();
+    let new = self.photos.start_measuring(photos);
     if new.is_empty() {
       return;
     }
-    self.measuring.extend(new.iter().cloned());
     let updates = self.updates.clone();
     std::thread::spawn(move || {
       let _ = updates.unbounded_send(Update::Shapes(thumbs::shapes(&new)));
@@ -1148,9 +1125,7 @@ impl Library {
     let Some(source) = self.sources.iter().find(|other| other.path() == source) else {
       return;
     };
-    let shapes = self.shapes.iter().map(|(photo, shape)| (photo, shape.version));
-    let images = [&self.thumbs, &self.large, &self.full];
-    let read = shapes.chain(images.into_iter().flat_map(Images::versions));
+    let read = self.photos.versions();
     let read: HashSet<(PhotoPath, Version)> = read
       .filter(|(photo, _)| source.contains(photo))
       .map(|(photo, version)| (photo.clone(), version))
@@ -1338,13 +1313,11 @@ impl Library {
           format!("couldn't download the model: {}", error.root_cause())
         });
       }
-      Update::Shapes(shapes) => self.shapes.extend(shapes),
+      Update::Shapes(shapes) => self.photos.add_shapes(shapes),
       Update::Edited(photos, shapes) => {
-        self.shapes.extend(shapes);
-        for images in [&mut self.thumbs, &mut self.large, &mut self.full] {
-          for image in photos.iter().filter_map(|photo| images.forget(photo)) {
-            cx.drop_image(image, None);
-          }
+        self.photos.add_shapes(shapes);
+        for image in self.photos.forget_images(&photos) {
+          cx.drop_image(image, None);
         }
       }
       Update::Copied(copied) => self.finish_copy(copied, cx),
@@ -1689,10 +1662,7 @@ impl Library {
       .map(|(source, _)| source.clone())
       .collect();
     if !back.is_empty() {
-      for images in [&mut self.thumbs, &mut self.large, &mut self.full] {
-        images.retry();
-      }
-      self.measuring.clear();
+      self.photos.retry();
     }
     for source in back {
       self.recheck(source);
@@ -1844,10 +1814,7 @@ impl Library {
     }
     self.queue.retain(|path| self.folders.contains(path));
     self.missing.retain(|path, _| self.folders.contains(path));
-    for images in [&mut self.thumbs, &mut self.large, &mut self.full] {
-      images.retry();
-    }
-    self.measuring.clear();
+    self.photos.retry();
     self.status.keep_sources(&self.folders);
     let saved = store::save(&self.folders, &self.folders_file)
       .and_then(|()| store::save(&self.settings, &self.settings_file))
@@ -2286,7 +2253,7 @@ mod tests {
     library.update(cx, |library, cx| library.apply(found, cx));
     assert_eq!(shown(&edited, cx), ((20, 60), (20, 60)));
     // The other one is still here.
-    assert!(library.read_with(cx, |library, _| library.thumbs.peek(&other).is_some()));
+    assert!(library.read_with(cx, |library, _| library.photos.peek(&other, Size::Small).is_some()));
   }
 
   #[test]

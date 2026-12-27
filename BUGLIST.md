@@ -59,8 +59,8 @@ some of them. Take an item out, or check it off, in the commit that settles it.
 
 ## Abstractions
 
-- [ ] **A photo cache** with the shapes and the three sizes of images, instead of the loops over `thumbs`, `large` and
-  `full`.
+- [x] **A photo cache** with the shapes and the three sizes of images, instead of the loops over `thumbs`, `large` and
+  `full`. Done, in `photo_cache.rs`.
 - [ ] **An `Indexing` struct** taken out of `Library`: the queue, the process, the moves, and the flags about them.
   `Library` has over 50 fields, and this part has the most complicated states.
 - [x] **One worker that runs only the newest request.** `search_thread` and `grouping_thread` have the same loop. Done, in

@@ -58,8 +58,8 @@ A line covers what it says, not everything around it. Change this file in the sa
 
 - The grid
   - Rows of one height, in the photos' own shapes: `fills_rows_and_moves_between_them`, `finds_photos_by_where_they_are`
-  - Photos stay in place once their shapes are known: `photos_stay_in_place_when_their_shapes_are_read`
-  - A photo that's edited in another app is shown as it is now, seconds later: `an_edited_photo_is_read_again`
+  - Photos stay in place once their shapes are known: `photos_stay_in_place_when_their_shapes_are_read`, `a_photo_is_measured_once_until_its_tried_again`
+  - A photo that's edited in another app is shown as it is now, seconds later: `an_edited_photo_is_read_again`, `photos_are_kept_at_each_size_until_they_change`
   - Pinching or the size control makes them larger and smaller, in place: `pinching_keeps_the_photo_under_the_pointer`, `resizing_photos_keeps_the_top_row_in_place`, `the_size_control_follows_the_pointer_outside_it`
   - Photos move to their new places, unless the Mac is set to reduce motion: `photos_move_to_their_new_places_and_new_ones_appear`; reduced motion, **by hand**
 - The viewer

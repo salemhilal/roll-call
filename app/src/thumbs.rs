@@ -1,11 +1,10 @@
 //! Thumbnails, read with macOS's ImageIO: any format the system reads, upright, in sRGB. From Sequence's GPUI app.
 
-use std::collections::HashMap;
 use std::path::Path;
 use std::sync::Arc;
 
 use anyhow::{Context as _, Result, ensure};
-use gpui_kit::{Context, RenderImage};
+use gpui_kit::RenderImage;
 use objc2_core_foundation::{
   CFBoolean, CFDictionary, CFNumber, CFRetained, CFString, CFType, CFURL, CGPoint, CGRect, CGSize,
 };
@@ -21,154 +20,13 @@ use objc2_image_io::{
 };
 
 use crate::facts::Version;
-use crate::paths::{Photo, PhotoPath};
+use crate::paths::PhotoPath;
 use crate::threads;
 use crate::turns::Turns;
 use crate::upright::Tag;
 
-/// Photos read at one size, keeping those used last.
-pub struct Images {
-  pixels: usize,
-  capacity: usize,
-  entries: HashMap<PhotoPath, Entry>,
-  uses: u64,
-  /// `uses` when the window last began drawing.
-  frame: u64,
-}
-
-struct Entry {
-  /// Nothing while it's being read, or if it can't be.
-  image: Option<Arc<RenderImage>>,
-  /// The file's when it was read. Nothing before that, or if it wasn't there.
-  version: Option<Version>,
-  /// `uses` when that began, which tells it from reading the same photo before or after.
-  began: u64,
-  /// How far it's turned.
-  turns: Turns,
-  used: u64,
-}
-
-impl Images {
-  pub fn new(pixels: usize, capacity: usize) -> Self {
-    Images {
-      pixels,
-      capacity,
-      entries: HashMap::new(),
-      frame: 0,
-      uses: 0,
-    }
-  }
-
-  /// The photo, if it has been read. Otherwise it's read in the background, and the owner is notified once it's
-  /// there. `images` finds this cache in its owner.
-  pub fn get<T: 'static>(
-    &mut self,
-    photo: &Photo,
-    turns: Turns,
-    images: fn(&mut T) -> &mut Images,
-    cx: &mut Context<T>,
-  ) -> Option<Arc<RenderImage>> {
-    self.uses += 1;
-    if let Some(entry) = self.entries.get_mut(photo) {
-      entry.used = self.uses;
-      return entry.image.clone();
-    }
-    self.entries.insert(
-      photo.to_owned(),
-      Entry {
-        image: None,
-        version: None,
-        began: self.uses,
-        turns,
-        used: self.uses,
-      },
-    );
-    let began = self.uses;
-    let (photo, pixels) = (photo.to_owned(), self.pixels);
-    let file = photo.clone();
-    let reading = cx.background_executor().spawn(async move {
-      // First, so that a change in the meantime isn't missed.
-      let version = Version::at(&file);
-      let image = load(file.as_ref(), pixels).map(|image| turned(image, turns));
-      (version, image)
-    });
-    cx.spawn(async move |owner, cx| {
-      let (version, image) = reading.await;
-      let _ = owner.update(cx, |owner, cx| {
-        let cache = images(owner);
-        if let Some(entry) = cache.entries.get_mut(&photo).filter(|entry| entry.began == began) {
-          entry.version = version;
-          // It may have been turned further in the meantime.
-          entry.image = image.map(|image| turned(image, entry.turns - turns));
-        }
-        // The window keeps its own copy of what it has drawn until told otherwise.
-        for image in cache.evict() {
-          cx.drop_image(image, None);
-        }
-        cx.notify();
-      });
-    })
-    .detach();
-    None
-  }
-
-  /// Forgets the photos that couldn't be read, so that they're tried again.
-  pub fn retry(&mut self) {
-    self.entries.retain(|_, entry| entry.image.is_some());
-  }
-
-  /// The photos that have been read, and the version of each.
-  pub fn versions(&self) -> impl Iterator<Item = (&PhotoPath, Version)> {
-    let entries = self.entries.iter();
-    entries.filter_map(|(photo, entry)| Some((photo, entry.version?)))
-  }
-
-  /// Forgets the photo, so that it's read again, and returns the image that is no longer drawn.
-  pub fn forget(&mut self, photo: &Photo) -> Option<Arc<RenderImage>> {
-    self.entries.remove(photo)?.image
-  }
-
-  /// Turns the photo, if it's here, and returns the image that is no longer drawn.
-  pub fn turn(&mut self, photo: &Photo, turns: Turns) -> Option<Arc<RenderImage>> {
-    let entry = self.entries.get_mut(photo)?;
-    entry.turns = entry.turns + turns;
-    let old = entry.image.take()?;
-    entry.image = Some(turned(old.clone(), turns));
-    Some(old)
-  }
-
-  /// Called as the window begins drawing: what it uses from here on isn't forgotten before the next time, however many
-  /// photos that is. Otherwise a big window would forget and read the same ones forever.
-  pub fn begin_frame(&mut self) {
-    self.frame = self.uses;
-  }
-
-  /// The photo, only if it's already here.
-  pub fn peek(&self, photo: &Photo) -> Option<Arc<RenderImage>> {
-    self.entries.get(photo)?.image.clone()
-  }
-
-  /// Forgets the photos used longest ago, past the capacity.
-  fn evict(&mut self) -> Vec<Arc<RenderImage>> {
-    let mut dropped = Vec::new();
-    while self.entries.len() > self.capacity {
-      let Some(oldest) = self
-        .entries
-        .iter()
-        .filter(|(_, entry)| entry.used <= self.frame)
-        .min_by_key(|(_, entry)| entry.used)
-        .map(|(photo, _)| photo.clone())
-      else {
-        break;
-      };
-      dropped.extend(self.entries.remove(&oldest).and_then(|entry| entry.image));
-    }
-    dropped
-  }
-}
-
 /// The image, turned.
-fn turned(image: Arc<RenderImage>, turns: Turns) -> Arc<RenderImage> {
+pub fn turned(image: Arc<RenderImage>, turns: Turns) -> Arc<RenderImage> {
   if turns == Turns::Zero {
     return image;
   }

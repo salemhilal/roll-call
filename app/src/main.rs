@@ -19,6 +19,7 @@ mod newest;
 mod numbers;
 mod order;
 mod paths;
+mod photo_cache;
 mod photos_library;
 mod promises;
 mod saliency;
