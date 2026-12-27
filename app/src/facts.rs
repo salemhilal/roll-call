@@ -11,6 +11,7 @@ use anyhow::Result;
 use rclip::db::dirpath_range;
 use rusqlite::{Connection, OptionalExtension, Transaction, TransactionBehavior, params};
 
+use crate::turns::Turns;
 use crate::{saliency, thumbs};
 
 /// The miniature is this many cells wide and tall, whatever the photo's shape.
@@ -100,9 +101,9 @@ pub fn is_readable(path: &Path) -> bool {
   is_here && std::fs::File::open(path).is_ok_and(|mut file| file.read(&mut [0]).is_ok())
 }
 
-/// Square cells, row by row from the top, turned clockwise by quarter turns.
-fn turn_cells<T: Copy>(cells: &mut [T], side: usize, turns: u8) {
-  for _ in 0..turns % 4 {
+/// Square cells, row by row from the top, turned.
+fn turn_cells<T: Copy>(cells: &mut [T], side: usize, turns: Turns) {
+  for _ in 0..turns.into() {
     let from = cells.to_vec();
     for (index, cell) in cells.iter_mut().enumerate() {
       let (x, y) = (index % side, index / side);
@@ -112,9 +113,9 @@ fn turn_cells<T: Copy>(cells: &mut [T], side: usize, turns: u8) {
 }
 
 impl Facts {
-  /// The facts of the photo as it looks after some quarter turns clockwise.
-  pub fn turned(mut self, turns: u8) -> Self {
-    if turns % 2 == 1 {
+  /// The facts of the photo as it looks when it's turned.
+  pub fn turned(mut self, turns: Turns) -> Self {
+    if turns.is_sideways() {
       (self.width, self.height) = (self.height, self.width);
     }
     turn_cells(&mut self.miniature, CELLS, turns);
@@ -648,13 +649,13 @@ pub mod tests {
   #[test]
   fn facts_turn_with_the_photo() {
     let mut cells = vec![1, 2, 3, 4];
-    turn_cells(&mut cells, 2, 1);
+    turn_cells(&mut cells, 2, Turns::Once);
     assert_eq!(cells, [3, 1, 4, 2]);
     let facts = picture(300, 200, 0.0);
-    let once = facts.clone().turned(1);
+    let once = facts.clone().turned(Turns::Once);
     assert_eq!((once.width, once.height), (200, 300));
     assert_ne!(once.miniature, facts.miniature);
-    assert_eq!(once.turned(3), facts);
+    assert_eq!(once.turned(Turns::Thrice), facts);
   }
 
   /// A picture of waves, which `shift` moves along.

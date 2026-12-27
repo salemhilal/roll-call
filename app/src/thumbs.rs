@@ -21,6 +21,7 @@ use objc2_image_io::{
 };
 
 use crate::facts::Version;
+use crate::turns::Turns;
 use crate::upright::Tag;
 
 /// Photos read at one size, keeping those used last.
@@ -40,8 +41,8 @@ struct Entry {
   version: Option<Version>,
   /// `uses` when that began, which tells it from reading the same photo before or after.
   began: u64,
-  /// Quarter turns clockwise it's shown at.
-  turns: u8,
+  /// How far it's turned.
+  turns: Turns,
   used: u64,
 }
 
@@ -61,7 +62,7 @@ impl Images {
   pub fn get<T: 'static>(
     &mut self,
     path: &str,
-    turns: u8,
+    turns: Turns,
     images: fn(&mut T) -> &mut Images,
     cx: &mut Context<T>,
   ) -> Option<Arc<RenderImage>> {
@@ -96,7 +97,7 @@ impl Images {
         if let Some(entry) = cache.entries.get_mut(&path).filter(|entry| entry.began == began) {
           entry.version = version;
           // It may have been turned further in the meantime.
-          entry.image = image.map(|image| turned(image, (entry.turns + 4 - turns) % 4));
+          entry.image = image.map(|image| turned(image, entry.turns - turns));
         }
         // The window keeps its own copy of what it has drawn until told otherwise.
         for image in cache.evict() {
@@ -126,9 +127,9 @@ impl Images {
   }
 
   /// Turns the photo, if it's here, and returns the image that is no longer drawn.
-  pub fn turn(&mut self, path: &str, turns: u8) -> Option<Arc<RenderImage>> {
+  pub fn turn(&mut self, path: &str, turns: Turns) -> Option<Arc<RenderImage>> {
     let entry = self.entries.get_mut(path)?;
-    entry.turns = (entry.turns + turns) % 4;
+    entry.turns = entry.turns + turns;
     let old = entry.image.take()?;
     entry.image = Some(turned(old.clone(), turns));
     Some(old)
@@ -164,20 +165,26 @@ impl Images {
   }
 }
 
-/// The image after this many quarter turns clockwise.
-fn turned(image: Arc<RenderImage>, turns: u8) -> Arc<RenderImage> {
+/// The image, turned.
+fn turned(image: Arc<RenderImage>, turns: Turns) -> Arc<RenderImage> {
+  if turns == Turns::Zero {
+    return image;
+  }
   let size = image.size(0);
   let (width, height) = (size.width.0 as u32, size.height.0 as u32);
-  let pixels = || image::RgbaImage::from_raw(width, height, image.as_bytes(0)?.to_vec());
-  let turned = match turns % 4 {
-    1 => pixels().map(|pixels| image::imageops::rotate90(&pixels)),
-    2 => pixels().map(|pixels| image::imageops::rotate180(&pixels)),
-    3 => pixels().map(|pixels| image::imageops::rotate270(&pixels)),
-    _ => None,
-  };
-  match turned {
-    Some(pixels) => Arc::new(RenderImage::new(vec![image::Frame::new(pixels)])),
+  let pixels = image.as_bytes(0).map(<[u8]>::to_vec);
+  match pixels.and_then(|pixels| image::RgbaImage::from_raw(width, height, pixels)) {
+    Some(pixels) => Arc::new(RenderImage::new(vec![image::Frame::new(rotated(pixels, turns))])),
     None => image,
+  }
+}
+
+fn rotated(pixels: image::RgbaImage, turns: Turns) -> image::RgbaImage {
+  match turns {
+    Turns::Zero => pixels,
+    Turns::Once => image::imageops::rotate90(&pixels),
+    Turns::Twice => image::imageops::rotate180(&pixels),
+    Turns::Thrice => image::imageops::rotate270(&pixels),
   }
 }
 
@@ -202,9 +209,9 @@ pub fn pixels(path: &Path, max: usize) -> Option<image::RgbaImage> {
   read_pixels(path, max, max.min(PREVIEW_ENOUGH))
 }
 
-/// Saves the photo as a JPEG at most `max` pixels on its longest side, turned clockwise by quarter turns. A smaller
+/// Saves the photo as a JPEG at most `max` pixels on its longest side, turned. A smaller
 /// photo stays its size. Nothing about the photo is in it but the picture: no place, camera or date.
-pub fn save_jpeg(path: &Path, max: Option<usize>, turns: u8, to: &Path) -> Result<()> {
+pub fn save_jpeg(path: &Path, max: Option<usize>, turns: Turns, to: &Path) -> Result<()> {
   let (width, height) = size(path).context("can't be read")?;
   let longest = width.max(height) as usize;
   let max = max.unwrap_or(longest).min(longest);
@@ -218,12 +225,7 @@ pub fn save_jpeg(path: &Path, max: Option<usize>, turns: u8, to: &Path) -> Resul
     }
     *alpha = 255;
   }
-  let mut pixels = match turns % 4 {
-    1 => image::imageops::rotate90(&pixels),
-    2 => image::imageops::rotate180(&pixels),
-    3 => image::imageops::rotate270(&pixels),
-    _ => pixels,
-  };
+  let mut pixels = rotated(pixels, turns);
   let image = image(&mut pixels).context("no memory for it")?;
   let url = CFURL::from_file_path(to).context("not a path")?;
   let quality = CFNumber::new_f64(JPEG_QUALITY);
@@ -423,11 +425,11 @@ mod tests {
     let pixels = image::RgbaImage::from_fn(3, 2, |x, y| image::Rgba([x as u8, y as u8, 0, 255]));
     let image = Arc::new(RenderImage::new(vec![image::Frame::new(pixels)]));
     let first = |image: &RenderImage| image.as_bytes(0).unwrap()[..2].to_vec();
-    let once = turned(image.clone(), 1);
+    let once = turned(image.clone(), Turns::Once);
     assert_eq!((once.size(0).width.0, once.size(0).height.0), (2, 3));
     // What was at the bottom left is now at the top left.
     assert_eq!(first(&once), [0, 1]);
-    assert_eq!(first(&turned(image.clone(), 3)), [2, 0]);
-    assert_eq!(turned(once, 3).as_bytes(0), image.as_bytes(0));
+    assert_eq!(first(&turned(image.clone(), Turns::Thrice)), [2, 0]);
+    assert_eq!(turned(once, Turns::Thrice).as_bytes(0), image.as_bytes(0));
   }
 }

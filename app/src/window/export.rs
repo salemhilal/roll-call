@@ -50,7 +50,7 @@ impl SearchWindow {
     let library = self.library.read(cx);
     let count = |is: &dyn Fn(&String) -> bool| photos.iter().filter(|photo| is(photo)).count();
     if !options.jpeg {
-      let turned = count(&|photo| library.turns(photo) > 0);
+      let turned = count(&|photo| library.turns(photo) != Turns::Zero);
       return (turned > 0).then(|| format!("{turned} rotated here, not in the file"));
     }
     let longest = options.longest?;

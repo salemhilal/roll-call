@@ -17,6 +17,7 @@ use rusqlite::params;
 use crate::engine::Engine;
 use crate::facts::{FactsDb, Version, is_readable};
 use crate::thumbs;
+use crate::turns::Turns;
 
 /// The scorer to begin with: how much each of the model's features says that a photo is upright. `trains` made it from
 /// photos of cameras, which know which way up they are.
@@ -35,7 +36,7 @@ const PIXELS: usize = 640;
 const BATCH: usize = 16;
 
 type Features = [f32; VECTOR_SIZE];
-/// What a photo looks like turned clockwise by 0, 1, 2 and 3 quarter turns.
+/// What a photo looks like turned each way, in the order of `Turns::ALL`.
 type Looks = [Features; 4];
 
 /// What a file says about which way up it is.
@@ -64,27 +65,27 @@ struct Kept {
   tag: Tag,
   /// As `vector::encode` stores them. Empty if a camera knows, or the photo can't be read.
   looks: Vec<u8>,
-  /// Quarter turns clockwise that make it upright, once that's settled.
-  turns: Option<u8>,
+  /// What makes it upright, once that's settled.
+  turns: Option<Turns>,
 }
 
 impl Kept {
   fn looks(&self) -> Option<Box<Looks>> {
     let mut looks = Box::new([[0.0; VECTOR_SIZE]; 4]);
-    for (turns, look) in looks.iter_mut().enumerate() {
-      for (feature, value) in look.iter_mut().zip(vector::decode(self.look(turns as u8)?)) {
+    for (turns, look) in Turns::ALL.into_iter().zip(looks.iter_mut()) {
+      for (feature, value) in look.iter_mut().zip(vector::decode(self.look(turns)?)) {
         *feature = value as f32;
       }
     }
     Some(looks)
   }
 
-  fn look(&self, turns: u8) -> Option<&[u8]> {
+  fn look(&self, turns: Turns) -> Option<&[u8]> {
     self
       .looks
       .as_chunks::<ENCODED_LEN>()
       .0
-      .get(usize::from(turns))
+      .get(turns as usize)
       .map(|look| look.as_slice())
   }
 }
@@ -100,17 +101,17 @@ impl FactsDb {
           _ => Tag::Scan,
         },
         looks: row.get(2)?,
-        turns: row.get(3)?,
+        turns: row.get::<_, Option<u8>>(3)?.map(Turns::from),
       };
       Ok((row.get(0)?, kept))
     })?;
     Ok(kept.collect::<rusqlite::Result<_>>()?)
   }
 
-  /// The photos that aren't shown as they are, going by the scorer, and how many quarter turns clockwise that takes.
-  pub fn turns(&self) -> Result<HashMap<String, u8>> {
+  /// The photos that aren't shown as they are, going by the scorer, and how far to turn them.
+  pub fn turns(&self) -> Result<HashMap<String, Turns>> {
     let mut statement = self.0.prepare("SELECT path, turns FROM rotations WHERE turns > 0")?;
-    let turns = statement.query_map([], |row| Ok((row.get(0)?, row.get(1)?)))?;
+    let turns = statement.query_map([], |row| Ok((row.get(0)?, Turns::from(row.get::<_, u8>(1)?))))?;
     Ok(turns.collect::<rusqlite::Result<_>>()?)
   }
 }
@@ -128,7 +129,7 @@ pub fn find(
   engine: &Engine,
   facts: &mut FactsDb,
   photos: &[String],
-  turned: &HashMap<String, u8>,
+  turned: &HashMap<String, Turns>,
   workers: usize,
   cancel: &AtomicBool,
   progress: impl Fn(usize, usize),
@@ -148,7 +149,7 @@ pub fn find(
   Ok(true)
 }
 
-fn missing<'a>(facts: &FactsDb, photos: &'a [String], turned: &HashMap<String, u8>) -> Result<Vec<New<'a>>> {
+fn missing<'a>(facts: &FactsDb, photos: &'a [String], turned: &HashMap<String, Turns>) -> Result<Vec<New<'a>>> {
   let mut is_kept = facts.0.prepare(
     "SELECT 1 FROM rotations WHERE path = ? AND modified_at = ? AND size = ? AND (NOT ? OR length(looks) > 0)",
   )?;
@@ -272,15 +273,13 @@ fn chances(scorer: &Features, looks: &Looks) -> [f32; 4] {
   chances.map(|chance| chance / sum)
 }
 
-fn sure(chances: [f32; 4]) -> Option<u8> {
-  chances
-    .iter()
-    .position(|chance| *chance > SURE)
-    .map(|turns| turns as u8)
+fn sure(chances: [f32; 4]) -> Option<Turns> {
+  let mut chances = Turns::ALL.into_iter().zip(chances);
+  chances.find_map(|(turns, chance)| (chance > SURE).then_some(turns))
 }
 
 /// The scorer after learning from these photos and the turns that make them upright.
-fn learn(first: &Features, examples: &[(Box<Looks>, u8)], hold: f32, steps: i32, rate: f32) -> Features {
+fn learn(first: &Features, examples: &[(Box<Looks>, Turns)], hold: f32, steps: i32, rate: f32) -> Features {
   // Adam, on the whole of them.
   const FORGET: [f32; 2] = [0.9, 0.999];
   let mut scorer = *first;
@@ -290,7 +289,7 @@ fn learn(first: &Features, examples: &[(Box<Looks>, u8)], hold: f32, steps: i32,
     for (looks, turns) in examples {
       let chances = chances(&scorer, looks);
       for (way, look) in looks.iter().enumerate() {
-        let off = chances[way] - f32::from(way == usize::from(*turns));
+        let off = chances[way] - f32::from(way == *turns as usize);
         for (sum, feature) in gradient.iter_mut().zip(look) {
           *sum += off * feature;
         }
@@ -309,8 +308,8 @@ fn learn(first: &Features, examples: &[(Box<Looks>, u8)], hold: f32, steps: i32,
 }
 
 /// How well the scorer does on photos that are known to be upright after these turns.
-fn grade(scorer: &Features, known: &[(Box<Looks>, u8)]) -> i64 {
-  let grade = |(looks, turns): &(Box<Looks>, u8)| match sure(chances(scorer, looks)) {
+fn grade(scorer: &Features, known: &[(Box<Looks>, Turns)]) -> i64 {
+  let grade = |(looks, turns): &(Box<Looks>, Turns)| match sure(chances(scorer, looks)) {
     Some(found) if found == *turns => 1,
     Some(_) => -WRONG,
     None => 0,
@@ -327,7 +326,7 @@ fn first_scorer() -> Features {
 }
 
 /// The scorer that has learned from what someone turned, unless it does worse on the photos whose rotation is known.
-fn scorer(kept: &HashMap<String, Kept>, turned: &HashMap<String, u8>) -> Features {
+fn scorer(kept: &HashMap<String, Kept>, turned: &HashMap<String, Turns>) -> Features {
   let first = first_scorer();
   // In the same order every time, as the sums depend on it.
   let mut photos: Vec<_> = kept.iter().collect();
@@ -342,7 +341,7 @@ fn scorer(kept: &HashMap<String, Kept>, turned: &HashMap<String, u8>) -> Feature
       match turned {
         Some(turns) => examples.push((looks, *turns)),
         // Shown the way its tag says.
-        None => known.push((looks, 0)),
+        None => known.push((looks, Turns::Zero)),
       }
     }
   }
@@ -380,7 +379,7 @@ fn folder(photo: &str) -> &str {
 }
 
 /// Settles which way up photos are, for those where that's clear by now. What was settled before stays.
-fn settle(facts: &mut FactsDb, kept: &mut HashMap<String, Kept>, turned: &HashMap<String, u8>) -> Result<()> {
+fn settle(facts: &mut FactsDb, kept: &mut HashMap<String, Kept>, turned: &HashMap<String, Turns>) -> Result<()> {
   let scorer = scorer(kept, turned);
   let mut open = Vec::new();
   let mut sides: HashMap<String, [usize; 4]> = HashMap::new();
@@ -394,7 +393,7 @@ fn settle(facts: &mut FactsDb, kept: &mut HashMap<String, Kept>, turned: &HashMa
       open.push((photo.clone(), chances));
     }
     if let Some(turns) = turns {
-      sides.entry(folder(photo).to_string()).or_default()[usize::from(turns % 4)] += 1;
+      sides.entry(folder(photo).to_string()).or_default()[turns as usize] += 1;
     }
   }
   let transaction = facts.0.transaction()?;
@@ -404,7 +403,7 @@ fn settle(facts: &mut FactsDb, kept: &mut HashMap<String, Kept>, turned: &HashMa
     if let Some(turns) = found {
       transaction
         .prepare_cached("UPDATE rotations SET turns = ? WHERE path = ?")?
-        .execute(params![turns, photo])?;
+        .execute(params![turns as u8, photo])?;
       if let Some(kept) = kept.get_mut(&photo) {
         kept.turns = Some(turns);
       }
@@ -418,19 +417,20 @@ fn tell_index(
   engine: &Engine,
   kept: &HashMap<String, Kept>,
   photos: &[String],
-  turned: &HashMap<String, u8>,
+  turned: &HashMap<String, Turns>,
 ) -> Result<()> {
   for photo in photos {
     let Some(kept) = kept.get(photo).filter(|kept| !kept.looks.is_empty()) else {
       continue;
     };
-    let turns = turned.get(photo).copied().or(kept.turns).unwrap_or(0) % 4;
+    let turns = turned.get(photo).copied().or(kept.turns).unwrap_or_default();
     let (Some(old), Some(new)) = (engine.db.vector(photo)?, kept.look(turns)) else {
       continue;
     };
     // The indexer's own is as good for a photo that's shown as it is.
-    let is_turned = (1..4).any(|turns| kept.look(turns) == Some(&old));
-    if old != new && (turns != 0 || is_turned) {
+    let mut ways = Turns::ALL[1..].iter();
+    let is_turned = ways.any(|turns| kept.look(*turns) == Some(&old));
+    if old != new && (turns != Turns::Zero || is_turned) {
       engine.db.set_vector(photo, new)?;
     }
   }
@@ -442,9 +442,9 @@ mod tests {
   use super::*;
 
   /// Photos in a space where feature `turns` of a look says that it's upright.
-  fn looks(turns: u8, strength: f32) -> Box<Looks> {
+  fn looks(turns: Turns, strength: f32) -> Box<Looks> {
     let mut looks = Box::new([[0.0; VECTOR_SIZE]; 4]);
-    looks[usize::from(turns)][0] = strength;
+    looks[turns as usize][0] = strength;
     looks
   }
 
@@ -469,7 +469,7 @@ mod tests {
 
   #[test]
   fn learns_what_it_didnt_know() {
-    let examples: Vec<_> = (0..4).map(|turns| (looks(turns, 1.0), turns)).collect();
+    let examples = Turns::ALL.map(|turns| (looks(turns, 1.0), turns));
     let first = [0.0; VECTOR_SIZE];
     assert_eq!(grade(&first, &examples), 0);
     let learned = learn(&first, &examples, 0.01, 300, 0.05);
@@ -480,8 +480,8 @@ mod tests {
   fn others_in_the_folder_tell_which_side_is_up() {
     let unsure = [0.1, 0.45, 0.0, 0.45];
     assert_eq!(sure(lean(unsure, 0, 0)), None);
-    assert_eq!(sure(lean(unsure, 20, 0)), Some(1));
-    assert_eq!(sure(lean(unsure, 0, 20)), Some(3));
+    assert_eq!(sure(lean(unsure, 20, 0)), Some(Turns::Once));
+    assert_eq!(sure(lean(unsure, 0, 20)), Some(Turns::Thrice));
     // But not whether it's on its side at all.
     assert_eq!(lean([0.7, 0.2, 0.0, 0.1], 0, 20)[0], 0.7);
   }
@@ -506,17 +506,20 @@ mod tests {
         .unwrap();
       all.insert(photo.to_string(), kept(&sideways, tag));
     }
-    let turned = HashMap::from([("/a/2".to_string(), 0)]);
+    let turned = HashMap::from([("/a/2".to_string(), Turns::Zero)]);
     settle(&mut facts, &mut all, &turned).unwrap();
-    let found = HashMap::from([("/a/1".to_string(), 1)]);
+    let found = HashMap::from([("/a/1".to_string(), Turns::Once)]);
     assert_eq!(facts.turns().unwrap(), found);
     // Even if it would be another way by now.
-    all.get_mut("/a/1").unwrap().looks = kept(&looks(3, 1.0), Tag::None).looks;
+    all.get_mut("/a/1").unwrap().looks = kept(&looks(Turns::Thrice, 1.0), Tag::None).looks;
     settle(&mut facts, &mut all, &turned).unwrap();
     assert_eq!(facts.turns().unwrap(), found);
     // It goes with the photo.
     facts.move_photos("/a", "/b").unwrap();
-    assert_eq!(facts.turns().unwrap(), HashMap::from([("/b/1".to_string(), 1)]));
+    assert_eq!(
+      facts.turns().unwrap(),
+      HashMap::from([("/b/1".to_string(), Turns::Once)])
+    );
     facts.keep_only("/b", &Default::default()).unwrap();
     assert!(facts.turns().unwrap().is_empty());
   }
@@ -533,30 +536,33 @@ mod tests {
     let photos = lists.iter().flat_map(|list| list.lines());
     let photos: Vec<String> = photos.map(|line| line.rsplit('\t').next().unwrap().into()).collect();
     // As if all were turned, so as to look at cameras' too.
-    let turned = photos.iter().map(|photo| (photo.clone(), 0)).collect();
+    let turned = photos.iter().map(|photo| (photo.clone(), Turns::Zero)).collect();
     let engine = Engine::open().unwrap();
     let mut encoder = None;
     for some in missing(&facts, &photos, &turned).unwrap().chunks(BATCH) {
       look_at(&engine, &mut encoder, &mut facts, some, 8).unwrap();
     }
     let kept = facts.kept().unwrap();
-    let list = |name: &str| -> Vec<(String, Box<Looks>, u8)> {
+    let list = |name: &str| -> Vec<(String, Box<Looks>, Turns)> {
       let list = std::fs::read_to_string(folder.join(name)).unwrap();
       let photos = list.lines().map(|line| line.split_once('\t').unwrap_or(("0", line)));
       photos
-        .filter_map(|(turns, photo)| Some((photo.to_string(), kept.get(photo)?.looks()?, turns.parse().unwrap())))
+        .filter_map(|(turns, photo)| {
+          let turns: u8 = turns.parse().unwrap();
+          Some((photo.to_string(), kept.get(photo)?.looks()?, turns.into()))
+        })
         .collect()
     };
-    let known = |list: Vec<(String, Box<Looks>, u8)>| -> Vec<_> {
+    let known = |list: Vec<(String, Box<Looks>, Turns)>| -> Vec<_> {
       list.into_iter().map(|(_, looks, turns)| (looks, turns)).collect()
     };
-    let report = |name: &str, scorer: &Features, photos: &[(Box<Looks>, u8)]| {
+    let report = |name: &str, scorer: &Features, photos: &[(Box<Looks>, Turns)]| {
       let found: Vec<_> = photos
         .iter()
         .map(|(looks, turns)| (sure(chances(scorer, looks)), *turns))
         .collect();
       let count =
-        |is: &dyn Fn(Option<u8>, u8) -> bool| found.iter().filter(|(found, turns)| is(*found, *turns)).count();
+        |is: &dyn Fn(Option<Turns>, Turns) -> bool| found.iter().filter(|(found, turns)| is(*found, *turns)).count();
       println!(
         "{name}: {} photos, {} right, {} wrong",
         found.len(),
@@ -617,8 +623,8 @@ mod tests {
       count(&|kept| kept.tag == Tag::None && kept.turns.is_none())
     );
     for (photo, kept) in &kept {
-      if let Some(turns @ 1..) = kept.turns {
-        println!("{turns}\t{photo}");
+      if let Some(turns) = kept.turns.filter(|turns| *turns != Turns::Zero) {
+        println!("{}\t{photo}", turns as u8);
       }
     }
   }

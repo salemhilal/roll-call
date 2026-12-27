@@ -6,6 +6,7 @@ use anyhow::{Context, Result, bail};
 use serde::{Deserialize, Serialize};
 
 use crate::thumbs;
+use crate::turns::Turns;
 
 /// What the files in the folder are.
 #[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
@@ -38,15 +39,14 @@ pub struct Exported {
 #[derive(Clone, Debug)]
 pub struct Item {
   pub photo: String,
-  /// Quarter turns clockwise that it's shown at.
-  pub turns: u8,
+  /// How far it's turned, which only JPEGs are: copies are the files as they are.
+  pub turns: Turns,
   /// What to call its file.
   pub name: String,
 }
 
 /// Copies the photos into a new folder at `folder`, or beside it as "name 2" if something is there already.
-/// Photos with the same name get numbers too. Nothing is ever replaced. `progress` hears how many are done. The photos
-/// come with the quarter turns they're shown at, which only JPEGs get: copies are the files as they are.
+/// Photos with the same name get numbers too. Nothing is ever replaced. `progress` hears how many are done.
 pub fn export(photos: &[Item], folder: &Path, options: Options, mut progress: impl FnMut(usize)) -> Result<Exported> {
   let folder = create(folder).with_context(|| format!("cannot create {}", folder.display()))?;
   let mut exported = Exported {
@@ -127,7 +127,7 @@ fn free(path: &Path) -> Result<PathBuf> {
 mod tests {
   use super::*;
 
-  fn item(photo: String, turns: u8) -> Item {
+  fn item(photo: String, turns: Turns) -> Item {
     let name = photo.rsplit('/').next().unwrap().to_string();
     Item { photo, turns, name }
   }
@@ -144,7 +144,7 @@ mod tests {
     std::fs::write(path("b/1.JPG"), "b").unwrap();
     std::fs::write(path("Trip/1.jpg"), "mine").unwrap();
     let mut steps = Vec::new();
-    let photos = [photo("a/1.jpg"), photo("gone.jpg"), photo("b/1.JPG")].map(|photo| item(photo, 1));
+    let photos = [photo("a/1.jpg"), photo("gone.jpg"), photo("b/1.JPG")].map(|photo| item(photo, Turns::Once));
     let originals = Options {
       jpeg: false,
       ..Default::default()
@@ -175,7 +175,7 @@ mod tests {
     }
     let source = path.with_extension("tga");
     std::fs::write(&source, bytes).unwrap();
-    thumbs::save_jpeg(&source, None, 0, path).unwrap();
+    thumbs::save_jpeg(&source, None, Turns::Zero, path).unwrap();
     std::fs::remove_file(source).unwrap();
   }
 
@@ -190,11 +190,11 @@ mod tests {
     std::fs::rename(path("small.jpg"), path("small.JPEG")).unwrap();
     std::fs::write(path("broken.jpg"), "not a photo").unwrap();
     let photos = [
-      item(photo("wide.jpg"), 0),
-      item(photo("tall.jpg"), 0),
-      item(photo("wide.jpg"), 1),
-      item(photo("small.JPEG"), 0),
-      item(photo("broken.jpg"), 0),
+      item(photo("wide.jpg"), Turns::Zero),
+      item(photo("tall.jpg"), Turns::Zero),
+      item(photo("wide.jpg"), Turns::Once),
+      item(photo("small.JPEG"), Turns::Zero),
+      item(photo("broken.jpg"), Turns::Zero),
     ];
     let options = Options {
       jpeg: true,

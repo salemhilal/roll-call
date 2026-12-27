@@ -26,6 +26,7 @@ use crate::native;
 use crate::order::{self, Order};
 use crate::status::{About, Activity, Status};
 use crate::thumbs::{self, Images, Shape};
+use crate::turns::Turns;
 use crate::watch::Watch;
 use crate::{export, store, upkeep};
 
@@ -141,7 +142,7 @@ pub struct Request {
   layers: Vec<Layer>,
   hide_blank: bool,
   hide_duplicates: bool,
-  turns: Arc<HashMap<String, u8>>,
+  turns: Arc<HashMap<String, Turns>>,
 }
 
 /// Selects or a gallery, for the grouping thread to group.
@@ -150,15 +151,15 @@ pub struct Collection {
   number: u64,
   photos: Vec<String>,
   layers: Vec<Layer>,
-  turns: Arc<HashMap<String, u8>>,
+  turns: Arc<HashMap<String, Turns>>,
 }
 
 /// What's known about photos, for grouping them.
 struct Known<'a> {
   db: &'a Db,
   facts: &'a mut FactsDb,
-  /// Quarter turns clockwise that they're shown at.
-  turns: &'a HashMap<String, u8>,
+  /// How far they're turned.
+  turns: &'a HashMap<String, Turns>,
   /// What they were found in, which tells where they're shown.
   sources: &'a [Source],
 }
@@ -267,8 +268,8 @@ pub enum Update {
   /// An export is over, whether it worked or not.
   Exported(ExportStatus),
   Copied(Copied),
-  /// The photos that turned out to be on their side or upside down, and the quarter turns clockwise to show them at.
-  Upright(HashMap<String, u8>),
+  /// The photos that turned out to be on their side or upside down, and how far to turn them.
+  Upright(HashMap<String, Turns>),
   /// Photos in this folder or catalog did.
   Changed(String),
   Watching(Result<(), String>),
@@ -343,11 +344,11 @@ pub struct Library {
   dropped: Option<tempfile::TempDir>,
   scores: HashMap<String, f32>,
   shapes: HashMap<String, Shape>,
-  /// Quarter turns clockwise that photos are shown at. The files stay as they are.
-  turns: HashMap<String, u8>,
+  /// How far photos are turned. The files stay as they are.
+  turns: HashMap<String, Turns>,
   turns_file: PathBuf,
   /// The same for photos that nobody turned, but that the indexer found to need it.
-  found_turns: HashMap<String, u8>,
+  found_turns: HashMap<String, Turns>,
   /// How often photos were turned, to tell when that's over.
   turned: u64,
   /// Photos being measured, or that can't be.
@@ -454,7 +455,7 @@ fn search(
   measured: &mut HashSet<String>,
 ) -> anyhow::Result<Option<Request>> {
   let start = Instant::now();
-  let turned = |photo: &str| request.turns.get(photo).copied().unwrap_or(0);
+  let turned = |photo: &str| request.turns.get(photo).copied().unwrap_or_default();
   let filtering = request.hide_blank || request.hide_duplicates;
   // More, to have enough left once some are hidden.
   let ranked = if filtering { request.limit * 3 } else { request.limit };
@@ -670,7 +671,7 @@ fn features(
     features.extend(some.iter().zip(facts).map(|(photo, facts)| match by {
       Likeness::Colors => facts.as_ref().map(Facts::colors),
       _ => {
-        let turns = known.turns.get(photo).copied().unwrap_or(0);
+        let turns = known.turns.get(photo).copied().unwrap_or_default();
         facts.and_then(|facts| facts.turned(turns).composition())
       }
     }));
@@ -1033,30 +1034,30 @@ impl Library {
     cx.notify();
   }
 
-  /// Quarter turns clockwise that the photo is shown at.
-  pub fn turns(&self, photo: &str) -> u8 {
+  /// How far the photo is turned.
+  pub fn turns(&self, photo: &str) -> Turns {
     let turns = self.turns.get(photo).or_else(|| self.found_turns.get(photo));
-    turns.copied().unwrap_or(0)
+    turns.copied().unwrap_or_default()
   }
 
   /// The same for all photos that are turned.
-  fn all_turns(&self) -> Arc<HashMap<String, u8>> {
+  fn all_turns(&self) -> Arc<HashMap<String, Turns>> {
     let mut turns = self.found_turns.clone();
     turns.extend(self.turns.iter().map(|(photo, turns)| (photo.clone(), *turns)));
     turns.into()
   }
 
   /// Shows photos the way the indexer found to be upright, other than those that someone turned.
-  fn set_found_turns(&mut self, turns: HashMap<String, u8>, cx: &mut Context<Self>) {
+  fn set_found_turns(&mut self, turns: HashMap<String, Turns>, cx: &mut Context<Self>) {
     if turns == self.found_turns {
       return;
     }
     let old = std::mem::replace(&mut self.found_turns, turns);
     let photos: HashSet<&String> = old.keys().chain(self.found_turns.keys()).collect();
     for photo in photos.into_iter().filter(|photo| !self.turns.contains_key(*photo)) {
-      let turns = |all: &HashMap<String, u8>| all.get(photo).copied().unwrap_or(0);
-      let further = (turns(&self.found_turns) + 4 - turns(&old)) % 4;
-      if further != 0 {
+      let turns = |all: &HashMap<String, Turns>| all.get(photo).copied().unwrap_or_default();
+      let further = turns(&self.found_turns) - turns(&old);
+      if further != Turns::Zero {
         for images in [&mut self.thumbs, &mut self.large, &mut self.full] {
           if let Some(image) = images.turn(photo, further) {
             cx.drop_image(image, None);
@@ -1093,13 +1094,13 @@ impl Library {
     .detach();
   }
 
-  /// Shows the photos turned further, by quarter turns clockwise. Returns the images that are no longer drawn.
-  pub fn turn(&mut self, photos: &[String], turns: u8, cx: &mut Context<Self>) -> Vec<Arc<RenderImage>> {
+  /// Shows the photos turned further. Returns the images that are no longer drawn.
+  pub fn turn(&mut self, photos: &[String], turns: Turns, cx: &mut Context<Self>) -> Vec<Arc<RenderImage>> {
     let mut old = Vec::new();
     for photo in photos {
-      match (self.turns(photo) + turns) % 4 {
+      match self.turns(photo) + turns {
         // Unless that's to say that what was found is wrong.
-        0 if !self.found_turns.contains_key(photo) => self.turns.remove(photo),
+        Turns::Zero if !self.found_turns.contains_key(photo) => self.turns.remove(photo),
         turns => self.turns.insert(photo.to_string(), turns),
       };
       let sizes = [&mut self.thumbs, &mut self.large, &mut self.full];
@@ -1147,7 +1148,7 @@ impl Library {
   /// Width and height as shown, once they've been read.
   pub fn size(&self, photo: &str) -> Option<(u32, u32)> {
     let Shape { width, height, .. } = *self.shapes.get(photo)?;
-    Some(if self.turns(photo) % 2 == 1 {
+    Some(if self.turns(photo).is_sideways() {
       (height, width)
     } else {
       (width, height)
@@ -1158,7 +1159,7 @@ impl Library {
   pub fn aspect(&self, photo: &str) -> f32 {
     match self.size(photo) {
       Some((width, height)) => width as f32 / height as f32,
-      None if self.turns(photo) % 2 == 1 => 1.0 / USUAL_ASPECT,
+      None if self.turns(photo).is_sideways() => 1.0 / USUAL_ASPECT,
       None => USUAL_ASPECT,
     }
   }
@@ -2361,7 +2362,10 @@ mod tests {
     assert_eq!(saved.settings.unchecked, ["/new"]);
     assert_eq!(saved.collections.selects, ["/new/1.jpg", "/b/2.jpg"]);
     assert_eq!(saved.collections.galleries[0].photos, ["/new/in/3.jpg"]);
-    assert_eq!((saved.turns("/new/1.jpg"), saved.turns("/b/2.jpg")), (1, 2));
+    assert_eq!(
+      (saved.turns("/new/1.jpg"), saved.turns("/b/2.jpg")),
+      (Turns::Once, Turns::Twice)
+    );
     assert_eq!(saved.turns.len(), 2);
   }
 

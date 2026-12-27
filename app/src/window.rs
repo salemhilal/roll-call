@@ -36,6 +36,7 @@ use crate::order::Order;
 use crate::photos_library::{self, is_library};
 use crate::promises::Promised;
 use crate::style::{self, AMBER, BACK, BLUE, BLUE_BACK, DIM, EDGE, HOVER, INK, LINE, PANEL, TEXT, button, check, key};
+use crate::turns::Turns;
 use crate::{folders, native, upkeep};
 
 const SIDEBAR: f32 = 232.0;
@@ -761,8 +762,8 @@ impl SearchWindow {
     }
   }
 
-  /// Turns the selected photos by quarter turns clockwise.
-  fn turn(&mut self, turns: u8, window: &mut Window, cx: &mut Context<Self>) {
+  /// Turns the selected photos further.
+  fn turn(&mut self, turns: Turns, window: &mut Window, cx: &mut Context<Self>) {
     let photos = self.targets(cx);
     for image in self.library.update(cx, |library, cx| library.turn(&photos, turns, cx)) {
       let _ = window.drop_image(image);
@@ -842,8 +843,8 @@ impl SearchWindow {
           cx.notify();
         }
       }))
-      .on_action(cx.listener(|this, _: &TurnLeft, window, cx| this.turn(3, window, cx)))
-      .on_action(cx.listener(|this, _: &TurnRight, window, cx| this.turn(1, window, cx)))
+      .on_action(cx.listener(|this, _: &TurnLeft, window, cx| this.turn(Turns::Thrice, window, cx)))
+      .on_action(cx.listener(|this, _: &TurnRight, window, cx| this.turn(Turns::Once, window, cx)))
       .on_action(cx.listener(|this, _: &ToggleSelect, window, cx| {
         this.pick(&this.targets(cx), window, cx);
       }))
@@ -1555,12 +1556,12 @@ impl SearchWindow {
           .child(Self::control(
             turn_button("turn-left", "↺")
               .tooltip(tip("rotate left", &TurnLeft))
-              .on_click(cx.listener(|this, _, window, cx| this.turn(3, window, cx))),
+              .on_click(cx.listener(|this, _, window, cx| this.turn(Turns::Thrice, window, cx))),
           ))
           .child(Self::control(
             turn_button("turn-right", "↻")
               .tooltip(tip("rotate right", &TurnRight))
-              .on_click(cx.listener(|this, _, window, cx| this.turn(1, window, cx))),
+              .on_click(cx.listener(|this, _, window, cx| this.turn(Turns::Once, window, cx))),
           ))
           .child(Self::control(
             switch("in-selects", "selects", picked)
@@ -2617,10 +2618,11 @@ mod tests {
   #[::gpui::test]
   fn turning_a_photo_is_remembered_and_changes_its_shape(cx: &mut ::gpui::TestAppContext) {
     let (window, directory, cx) = open(cx);
-    let turns =
-      || -> std::collections::HashMap<String, u8> { crate::store::load(&directory.path().join("turns.json")).unwrap() };
+    let turns = || -> std::collections::HashMap<String, Turns> {
+      crate::store::load(&directory.path().join("turns.json")).unwrap()
+    };
     cx.simulate_keystrokes("right space cmd-[");
-    assert_eq!(turns(), [("/photos/2.jpg".to_string(), 3)].into());
+    assert_eq!(turns(), [("/photos/2.jpg".to_string(), Turns::Thrice)].into());
     window.read_with(cx, |this, cx| {
       assert_eq!(this.library.read(cx).aspect("/photos/2.jpg"), 1.0 / 1.5);
       assert_eq!(this.library.read(cx).aspect("/photos/1.jpg"), 1.5);
@@ -3213,7 +3215,7 @@ mod tests {
     library.update(cx, |library, cx| {
       library.results = photos.clone();
       library.updates = updates;
-      library.turn(&photos[..1], 1, cx);
+      library.turn(&photos[..1], Turns::Once, cx);
       cx.notify();
     });
     cx.run_until_parked();

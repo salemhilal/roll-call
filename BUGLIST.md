@@ -44,8 +44,8 @@ some of them. Take an item out, or check it off, in the commit that settles it.
 ## Stronger types
 
 - [x] **A `Status` instead of `index_status: String`.** Done, with 8.
-- [ ] **`Turns` instead of `u8`** for quarter turns. The arithmetic is spread over `library.rs`, `thumbs.rs`, `upright.rs`
-  and `facts.rs`, and what's in `turns.json` isn't checked.
+- [x] **`Turns` instead of `u8`** for quarter turns. Done, in `turns.rs`. Any number in `turns.json` is understood, less its
+  whole turns.
 - [ ] **Catalogs that are `Unread` or `Read`**, instead of one that's empty until it's read, with
   `is_read` to tell.
 - [ ] **A `GalleryId`** instead of an index (`View::Gallery`, the menus) or its name.
