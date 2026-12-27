@@ -1,9 +1,7 @@
 //! What outlives the window: the folders, the collections, the results, and the search thread and indexer process.
 
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
-use std::io::BufRead;
 use std::path::{Path, PathBuf};
-use std::process::{Child, Command, Stdio};
 use std::sync::{Arc, mpsc};
 use std::time::{Duration, Instant, SystemTime};
 
@@ -20,6 +18,7 @@ use crate::facts::{Enough, Facts, FactsDb, Picker, Version};
 use crate::folders::{self, Source};
 use crate::group::{self, Example, Found, LAYERS, Layer, Likeness, Place};
 use crate::indexer::Message;
+use crate::indexing::{Indexing, Step};
 use crate::missing;
 use crate::missing::Missing;
 use crate::native;
@@ -112,9 +111,18 @@ impl Default for Settings {
 
 impl Settings {
   /// Whether searches need to know more about photos than what's in the index.
-  fn needs_facts(&self) -> bool {
+  pub fn needs_facts(&self) -> bool {
     let by_facts = self.layers.iter().any(|layer| layer.by != Likeness::Anything);
     self.hide_blank || self.hide_duplicates || by_facts
+  }
+
+  /// The ignored folders that it's too late to undo that for.
+  pub fn to_purge(&self) -> Vec<String> {
+    let ignored = self.ignored.iter();
+    ignored
+      .filter(|folder| !self.ignored_at.contains_key(*folder))
+      .cloned()
+      .collect()
   }
 }
 
@@ -263,23 +271,9 @@ pub struct Library {
   pub folders: Vec<SourcePath>,
   /// The same, with what's in the catalogs that have been read.
   pub sources: Vec<Source>,
-  queue: VecDeque<SourcePath>,
-  indexing: Option<(SourcePath, Child)>,
-  /// Sources that are somewhere else now, which the index doesn't know yet.
-  moves: VecDeque<Move>,
-  /// What's known about the photos of removed sources should be forgotten. The settings say so until it's done.
-  is_forgetting_due: bool,
-  /// The same for ignored folders, other than those ignored just now.
-  is_purge_due: bool,
-  /// The indexer mustn't run meanwhile.
-  is_changing_index: bool,
-  is_low_power: bool,
-  /// Someone asked for what's in the queue, so nothing pauses it.
-  is_asked_for: bool,
+  indexing: Indexing,
   missing: HashMap<SourcePath, Missing>,
   watcher: Option<Watch>,
-  /// When all folders were last checked, or began to be.
-  pub checked: Option<SystemTime>,
   status: Status,
   engine: EngineState,
   /// To the search thread, to open the engine again after that failed.
@@ -638,7 +632,7 @@ fn put_in_order(
 }
 
 /// Reports which photos the indexer has found to be on their side or upside down.
-fn report_turns(updates: &UnboundedSender<Update>) {
+pub fn report_turns(updates: &UnboundedSender<Update>) {
   let turns = engine::facts_file().and_then(|file| FactsDb::open(&file)?.turns());
   match turns {
     Ok(turns) => drop(updates.unbounded_send(Update::Upright(turns))),
@@ -659,13 +653,6 @@ fn remove_copies(folder: &Path, now: SystemTime) {
   }
 }
 
-/// What went wrong with a process, if anything did.
-fn succeeded(ended: std::io::Result<std::process::ExitStatus>) -> anyhow::Result<()> {
-  let ended = ended?;
-  anyhow::ensure!(ended.success(), "it ended early, with {ended}");
-  Ok(())
-}
-
 impl Library {
   /// Reads the saved state and starts the search thread.
   pub fn open(cx: &mut App) -> anyhow::Result<Entity<Self>> {
@@ -674,7 +661,7 @@ impl Library {
     let _ = std::fs::remove_dir_all(engine::scratch()?);
     std::thread::spawn(|| remove_copies(&std::env::temp_dir(), SystemTime::now()));
     let mut library = Self::load(&engine::datadir()?, searches, updates.clone())?;
-    library.is_low_power = native::is_low_power();
+    library.indexing.set_low_power(native::is_low_power());
     let power = updates.clone();
     native::on_low_power_change(move || {
       let _ = power.unbounded_send(Update::Power);
@@ -725,18 +712,9 @@ impl Library {
       turns_file,
       found_turns: HashMap::new(),
       turn_number: TurnNumber::default(),
-      queue: VecDeque::new(),
-      indexing: None,
-      moves: VecDeque::new(),
-      // An earlier run may have ended before these.
-      is_forgetting_due: settings.is_forgetting_due,
-      is_purge_due: !settings.ignored.is_empty(),
-      is_changing_index: false,
-      is_low_power: false,
-      is_asked_for: false,
+      indexing: Indexing::new(&settings),
       missing: HashMap::new(),
       watcher: None,
-      checked: None,
       status: Status::default(),
       engine: EngineState::opening(datadir),
       retries: None,
@@ -1079,7 +1057,7 @@ impl Library {
 
   /// Whether something is going on, or has gone wrong, that `status` is about.
   pub fn is_busy(&self) -> bool {
-    self.engine != EngineState::Ready || self.indexing.is_some() || self.status.text().is_some()
+    self.engine != EngineState::Ready || self.indexing.checking().is_some() || self.status.text().is_some()
   }
 
   /// What's going on, or what has gone wrong.
@@ -1408,7 +1386,7 @@ impl Library {
       }
       Update::Missing(missing) => self.set_missing(missing, cx),
       Update::Moved(change, moved) => {
-        self.is_changing_index = false;
+        self.indexing.end_change();
         self.status.activity = Activity::Nothing;
         match moved {
           Ok(()) => self.finish_move(&change, cx),
@@ -1418,17 +1396,17 @@ impl Library {
       }
       Update::Forgotten(what, forgotten) => {
         // Unless another source was removed in the meantime.
-        if what == Forgotten::Removed && forgotten.is_ok() && !self.is_forgetting_due {
+        if what == Forgotten::Removed && forgotten.is_ok() && !self.indexing.is_forgetting_due() {
           self.settings.is_forgetting_due = false;
           self.save_settings();
         }
-        self.is_changing_index = false;
+        self.indexing.end_change();
         self.status.activity = Activity::Nothing;
         self.status.note(About::CleaningUp, forgotten);
         self.index_next();
       }
       Update::Power => {
-        self.is_low_power = native::is_low_power();
+        self.indexing.set_low_power(native::is_low_power());
         self.pause_or_go_on();
       }
       Update::Watching(started) => self.status.note(About::Watching, started),
@@ -1446,24 +1424,22 @@ impl Library {
       }
       Update::Index(Message::Warning { message }) => eprintln!("{message}"),
       Update::Index(Message::Done) => {
-        if let Some((folder, _)) = &self.indexing {
-          self.status.settle(&About::Indexing(folder.clone()));
+        if let Some(source) = self.indexing.checking() {
+          self.status.settle(&About::Indexing(source.clone()));
         }
       }
       // It says no more after this.
       Update::Index(Message::Cancelled) => {}
       Update::IndexerExited => {
-        let indexed = self.indexing.take();
         self.status.activity = Activity::Nothing;
-        if let Some((folder, _)) = &indexed {
+        if let Some((source, ended)) = self.indexing.end_check() {
           // Nothing said so if the folders aren't watched.
-          self.find_edited(folder);
-        }
-        if let Some((folder, mut child)) = indexed
-          && let Err(error) = succeeded(child.wait())
-          && self.is_there(&folder)
-        {
-          self.status.fail(About::Indexing(folder), error);
+          self.find_edited(&source);
+          if let Err(error) = ended
+            && self.is_there(&source)
+          {
+            self.status.fail(About::Indexing(source), error);
+          }
         }
         self.index_next();
         // Photos may be known now that weren't.
@@ -1532,7 +1508,7 @@ impl Library {
         }
         self.folders.push(source.clone());
         self.sources.push(Source::added(&source));
-        self.queue.push_back(source);
+        self.indexing.add(source);
       }
     }
     let saved = store::save(&self.folders, &self.folders_file);
@@ -1593,7 +1569,7 @@ impl Library {
         cx.background_executor().timer(Duration::from_secs(60)).await;
         let checked = this.update(cx, |this, cx| {
           this.purge_ignored(SystemTime::now());
-          if this.is_check_due(SystemTime::now()) {
+          if this.indexing.is_check_due(&this.settings, SystemTime::now()) {
             this.reindex();
             cx.notify();
           }
@@ -1616,19 +1592,14 @@ impl Library {
     });
     if self.settings.ignored_at.len() < before {
       self.save_settings();
-      self.is_purge_due = true;
-      self.interrupt();
+      self.indexing.purge();
       self.index_next();
     }
   }
 
-  fn is_check_due(&self, now: SystemTime) -> bool {
-    let (Some(hours), Some(checked)) = (self.settings.check_hours, self.checked) else {
-      return false;
-    };
-    let is_idle = self.indexing.is_none() && self.queue.is_empty();
-    let every = Duration::from_secs(3600) * hours.max(1);
-    is_idle && now.duration_since(checked).is_ok_and(|time| time >= every)
+  /// When all sources were last checked for changes, or began to be.
+  pub fn checked(&self) -> Option<SystemTime> {
+    self.indexing.checked()
   }
 
   /// What's missing of a source, if anything is.
@@ -1687,7 +1658,7 @@ impl Library {
 
   /// Takes a folder or catalog out of the app, and forgets what's known about its photos.
   pub fn remove(&mut self, source: &SourcePath, cx: &mut Context<Self>) {
-    self.interrupt();
+    self.indexing.remove(source);
     self.folders.retain(|folder| folder != source);
     let removed = self.sources.iter().position(|other| other.path() == source);
     if let Some(removed) = removed.map(|index| self.sources.remove(index)) {
@@ -1704,15 +1675,10 @@ impl Library {
         .retain(|folder| !removed.has_folder(folder) || is_elsewhere(folder));
     }
     self.settings.unchecked.retain(|other| other != source);
-    self.queue.retain(|other| other != source);
-    self.moves.retain(|change| change.from != *source);
     self.missing.remove(source);
     let ignored = &self.settings.ignored;
     self.settings.ignored_at.retain(|folder, _| ignored.contains(folder));
-    self.is_forgetting_due = true;
     self.settings.is_forgetting_due = true;
-    // It may have been in an ignored folder.
-    self.is_purge_due = true;
     let saved =
       store::save(&self.folders, &self.folders_file).and_then(|()| store::save(&self.settings, &self.settings_file));
     self.watch();
@@ -1738,7 +1704,7 @@ impl Library {
       return;
     }
     // The indexer goes on without it.
-    let is_indexing = self.indexing.as_ref().is_some_and(|(path, _)| {
+    let is_indexing = self.indexing.checking().is_some_and(|path| {
       let source = self.sources.iter().find(|source| source.path() == path);
       source.is_some_and(|source| source.has_folder(&folder))
     });
@@ -1747,7 +1713,7 @@ impl Library {
     self.settings.ignored.sort();
     self.save_settings();
     if is_indexing {
-      self.interrupt();
+      self.indexing.interrupt();
     }
     self.watch();
     self.search(self.query.clone(), cx);
@@ -1773,13 +1739,12 @@ impl Library {
 
   /// Has a source that's somewhere else now, or whose drive has another name, keep what's known about its photos.
   pub fn relocate(&mut self, change: Move, cx: &mut Context<Self>) {
-    let is_waiting = self.moves.iter().any(|other| other.from == change.from);
+    let is_waiting = self.indexing.is_to_move(&change.from);
     if change.from == change.to || !self.folders.contains(&change.from) || is_waiting {
       return;
     }
     self.status.settle(&About::Moving(change.from.clone()));
-    self.moves.push_back(change);
-    self.interrupt();
+    self.indexing.relocate(change);
     self.index_next();
     cx.notify();
   }
@@ -1812,7 +1777,7 @@ impl Library {
         .map(|(photo, turns)| (change.now(photo), turns))
         .collect();
     }
-    self.queue.retain(|path| self.folders.contains(path));
+    self.indexing.keep_sources(&self.folders);
     self.missing.retain(|path, _| self.folders.contains(path));
     self.photos.retry();
     self.status.keep_sources(&self.folders);
@@ -1830,26 +1795,9 @@ impl Library {
     self.search(self.query.clone(), cx);
   }
 
-  /// Stops the indexer, and has it go on later. What it has done so far is kept.
-  fn interrupt(&mut self) {
-    if let Some((folder, child)) = &mut self.indexing
-      // It stops once this closes.
-      && child.stdin.take().is_some()
-      && !self.queue.contains(folder)
-    {
-      self.queue.push_front(folder.clone());
-    }
-  }
-
-  fn is_paused(&self) -> bool {
-    self.is_low_power && self.settings.pause_in_low_power && !self.is_asked_for
-  }
-
   /// Stops the indexer if it should pause now, and has it go on if it no longer should.
   fn pause_or_go_on(&mut self) {
-    if self.is_paused() {
-      self.interrupt();
-    }
+    self.indexing.pause_if_due(&self.settings);
     self.index_next();
   }
 
@@ -1868,145 +1816,76 @@ impl Library {
     if is_catalog(source.as_str()) {
       self.read_catalog(source.clone());
     }
-    if !self.queue.contains(&source) {
-      self.queue.push_back(source);
-    }
+    self.indexing.add(source);
     self.index_next();
   }
 
   /// Checks all folders for changes now, even in Low Power Mode.
   pub fn update_index(&mut self, cx: &mut Context<Self>) {
-    self.is_asked_for = true;
+    self.indexing.ask();
     self.retry(cx);
     self.reindex();
     cx.notify();
   }
 
   fn reindex(&mut self) {
-    self.checked = Some(SystemTime::now());
+    self.indexing.add_all(&self.folders);
     self.read_catalogs();
-    self.queue = self.folders.iter().cloned().collect();
     self.index_next();
   }
 
-  /// Starts the indexer on the next folder, unless it's running.
+  /// Begins what there is to do next for the index, unless something is being done.
   fn index_next(&mut self) {
-    if self.indexing.is_some() || self.engine != EngineState::Ready || self.is_changing_index {
+    if self.engine != EngineState::Ready {
       return;
     }
-    if let Some(change) = self.moves.pop_front() {
-      self.is_changing_index = true;
-      self.status.activity = Activity::Busy("updating the location".into());
-      let updates = self.updates.clone();
-      std::thread::spawn(move || {
-        let moved = upkeep::move_folder(&change);
-        let _ = updates.unbounded_send(Update::Moved(change, moved));
-      });
+    let is_missing = |source: &SourcePath| self.missing.get(source).is_some_and(|missing| missing.is_all);
+    let Some(step) = self.indexing.next(&self.sources, &self.settings, is_missing) else {
       return;
-    }
-    if self.is_forgetting_due
-      // Otherwise this waits until all catalogs have been read, so as not to forget their photos.
-      && let Some(folders) = self.sources.iter().map(Source::indexed).collect::<Option<Vec<_>>>()
-    {
-      self.is_forgetting_due = false;
-      self.is_changing_index = true;
-      self.status.activity = Activity::Busy("cleaning up".into());
-      let folders = folders.into_iter().flatten().collect();
-      let keep = self.collected();
-      let updates = self.updates.clone();
-      std::thread::spawn(move || {
-        let _ = updates.unbounded_send(Update::Forgotten(
-          Forgotten::Removed,
-          upkeep::forget_others(&folders, &keep),
-        ));
-      });
-      return;
-    }
-    if std::mem::take(&mut self.is_purge_due) {
-      let ignored = self.to_purge();
-      if !ignored.is_empty() {
-        self.is_changing_index = true;
-        self.status.activity = Activity::Busy("cleaning up".into());
+    };
+    self.status.activity = match &step {
+      Step::Move(_) => Activity::Busy("updating the location".into()),
+      Step::ForgetOthers(_) | Step::ForgetIgnored(_) => Activity::Busy("cleaning up".into()),
+      Step::Check(_) => Activity::Busy("checking for changes".into()),
+      Step::Pause => Activity::Paused,
+      Step::Rest => Activity::Nothing,
+    };
+    let updates = self.updates.clone();
+    match step {
+      Step::Move(change) => {
+        std::thread::spawn(move || {
+          let moved = upkeep::move_folder(&change);
+          let _ = updates.unbounded_send(Update::Moved(change, moved));
+        });
+      }
+      Step::ForgetOthers(folders) => {
+        let keep = self.collected();
+        std::thread::spawn(move || {
+          let forgotten = upkeep::forget_others(&folders, &keep);
+          let _ = updates.unbounded_send(Update::Forgotten(Forgotten::Removed, forgotten));
+        });
+      }
+      Step::ForgetIgnored(ignored) => {
         let (sources, keep) = (self.sources.clone(), self.collected());
-        let updates = self.updates.clone();
         std::thread::spawn(move || {
           let forgotten = upkeep::forget_ignored(&ignored, &sources, &keep);
           let _ = updates.unbounded_send(Update::Forgotten(Forgotten::Ignored, forgotten));
         });
-        return;
       }
-    }
-    if self.queue.is_empty() {
-      self.is_asked_for = false;
-      self.status.activity = Activity::Nothing;
-      return;
-    }
-    if self.is_paused() {
-      self.status.activity = Activity::Paused;
-      return;
-    }
-    let Some(folder) = self.queue.pop_front() else { return };
-    if self.is_missing(&folder) {
-      return self.index_next();
-    }
-    match self.spawn_indexer(&folder) {
-      Ok(child) => {
-        self.status.activity = Activity::Busy("checking for changes".into());
-        self.indexing = Some((folder, child));
+      Step::Check(source) => {
+        if let Err(error) = self.indexing.check(&source, &self.settings, updates) {
+          self.status.fail(About::Indexing(source), error);
+          self.index_next();
+        }
       }
-      Err(error) => {
-        self.status.fail(About::Indexing(folder), error);
-        self.index_next();
-      }
+      Step::Pause | Step::Rest => {}
     }
-  }
-
-  /// The ignored folders that it's too late to undo that for.
-  fn to_purge(&self) -> Vec<String> {
-    let ignored = self.settings.ignored.iter();
-    ignored
-      .filter(|folder| !self.settings.ignored_at.contains_key(*folder))
-      .cloned()
-      .collect()
   }
 
   /// The photos in Selects and galleries. Searches for photos like those need to know them, wherever they are.
   fn collected(&self) -> HashSet<PhotoPath> {
     let galleries = self.collections.galleries.iter().flat_map(|gallery| &gallery.photos);
     galleries.chain(&self.collections.selects).cloned().collect()
-  }
-
-  fn spawn_indexer(&self, source: &SourcePath) -> anyhow::Result<Child> {
-    // At "utility" priority it uses an idle Mac fully but gives way to apps. "Background" is over ten times slower.
-    let mut child = Command::new("/usr/sbin/taskpolicy")
-      .args(["-c", "utility"])
-      .arg(std::env::current_exe()?)
-      .args(["index", source.as_str(), "--upright"])
-      .args(self.settings.needs_facts().then_some("--facts"))
-      .args(
-        self
-          .settings
-          .ignored
-          .iter()
-          .map(|ignored| format!("--ignore={ignored}")),
-      )
-      // It stops once this closes, which happens when the app quits, however it quits.
-      .stdin(Stdio::piped())
-      .stdout(Stdio::piped())
-      .spawn()?;
-    if let Some(stdout) = child.stdout.take() {
-      let updates = self.updates.clone();
-      std::thread::spawn(move || {
-        for line in std::io::BufReader::new(stdout).lines().map_while(Result::ok) {
-          if let Ok(message) = serde_json::from_str(&line) {
-            let _ = updates.unbounded_send(Update::Index(message));
-          }
-        }
-        report_turns(&updates);
-        let _ = updates.unbounded_send(Update::IndexerExited);
-      });
-    }
-    Ok(child)
   }
 }
 
@@ -2052,31 +1931,15 @@ mod tests {
   }
 
   #[test]
-  fn low_power_mode_pauses_indexing_unless_it_was_asked_for() {
+  fn low_power_mode_is_mentioned_while_theres_something_to_do() {
     let directory = tempfile::tempdir().unwrap();
     let mut library = Library::load(directory.path(), mpsc::channel().0, unbounded().0).unwrap();
     library.engine = EngineState::Ready;
-    // Stands in for the indexer: it ends when its stdin closes, as the indexer does.
-    let indexer = Command::new("/bin/cat").stdin(Stdio::piped()).spawn().unwrap();
-    library.indexing = Some(("/a".into(), indexer));
-    library.queue.push_back("/b".into());
-    library.is_low_power = true;
+    library.indexing.add("/a".into());
+    library.indexing.set_low_power(true);
     library.pause_or_go_on();
-    library.pause_or_go_on();
-    assert_eq!(library.queue, ["/a", "/b"]);
-    let (_, mut indexer) = library.indexing.take().unwrap();
-    assert!(indexer.wait().unwrap().success());
-    library.index_next();
-    assert!(library.indexing.is_none());
     assert_eq!(library.status.activity, Activity::Paused);
-
-    library.is_asked_for = true;
-    assert!(!library.is_paused());
-    library.is_asked_for = false;
-    library.settings.pause_in_low_power = false;
-    assert!(!library.is_paused());
-    // With nothing left to do, there's nothing to pause.
-    library.queue.clear();
+    library.indexing.clear();
     library.index_next();
     assert_eq!(library.status.text(), None);
   }
@@ -2098,8 +1961,7 @@ mod tests {
 
       // Neither another source nor a search changes that this one couldn't be indexed.
       let run = |library: &mut Library, source: &str, program: &str| {
-        let indexer = Command::new(program).stdin(Stdio::null()).spawn().unwrap();
-        library.indexing = Some((source.into(), indexer));
+        library.indexing.pretend_to_check(source, program);
       };
       let failed = format!("Couldn't index {folder}: it ended early, with exit status: 1");
       run(library, &folder, "/usr/bin/false");
@@ -2286,20 +2148,19 @@ mod tests {
     let library = cx.new(|_| load());
     library.update(cx, |library, cx| {
       // Stands in for the indexer, which has to stop first.
-      let indexer = Command::new("/bin/cat").stdin(Stdio::piped()).spawn().unwrap();
-      library.indexing = Some(("/b".into(), indexer));
+      library.indexing.pretend_to_check("/b", "/bin/cat");
       let change = Move {
         from: "/old".into(),
         to: "/new".into(),
       };
       library.relocate(change.clone(), cx);
-      assert!(!library.is_changing_index && library.moves.len() == 1);
-      assert_eq!(library.queue, ["/b"]);
-      assert!(library.indexing.as_mut().unwrap().1.wait().unwrap().success());
+      assert!(library.indexing.is_to_move(&"/old".into()));
+      assert_eq!(library.indexing.queue(), ["/b"]);
+      assert!(library.indexing.end_check().unwrap().1.is_ok());
 
       library.query.like = Some(library.collections.galleries[0].to_named());
       library.apply(Update::Moved(change, Ok(())), cx);
-      assert_eq!(library.queue, ["/b", "/new", "/new/in"]);
+      assert_eq!(library.indexing.queue(), ["/b", "/new", "/new/in"]);
       // The search goes on with the photos where they are now.
       assert_eq!(library.query.like, Some(library.collections.galleries[0].to_named()));
     });
@@ -2346,37 +2207,36 @@ mod tests {
     let load = || Library::load(directory.path(), mpsc::channel().0, unbounded().0).unwrap();
     let library = cx.new(|_| load());
     library.update(cx, |library, cx| {
-      let indexer = Command::new("/bin/cat").stdin(Stdio::piped()).spawn().unwrap();
-      library.indexing = Some(("/a".into(), indexer));
-      library.queue.push_back("/b".into());
+      library.indexing.pretend_to_check("/a", "/bin/cat");
+      library.indexing.add("/b".into());
       library.engine = EngineState::Ready;
       library.remove(&"/a".into(), cx);
       // It was being indexed, which stops, and doesn't start again.
-      assert!(library.indexing.take().unwrap().1.wait().unwrap().success());
-      assert_eq!(library.queue, ["/b"]);
+      assert!(library.indexing.end_check().unwrap().1.is_ok());
+      assert_eq!(library.indexing.queue(), ["/b"]);
       // Nothing is forgotten before it's known what the catalog has.
-      assert!(library.is_forgetting_due && !library.is_changing_index);
+      assert!(library.indexing.is_forgetting_due());
     });
     let saved = load();
     assert_eq!(saved.folders, ["/b", "/c.lrcat"]);
     assert_eq!(saved.settings.unchecked, ["/b"]);
     // If the app quits before that, it's for the next run.
-    assert!(saved.is_forgetting_due);
+    assert!(saved.indexing.is_forgetting_due());
     // A catalog without photos has nothing to wait for, once it's read.
     assert_eq!(Source::added(&"/c.lrcat".into()).indexed(), None);
     let empty = Catalog::of_library(&"/c.lrcat".into(), HashMap::new(), HashSet::new());
     assert_eq!(Source::Catalog(empty.into()).indexed(), Some(Vec::new()));
     library.update(cx, |library, cx| {
       library.engine = EngineState::opening(directory.path());
-      library.is_forgetting_due = false;
+      library.indexing.clear();
       library.apply(Update::Forgotten(Forgotten::Ignored, Ok(())), cx);
       library.apply(
         Update::Forgotten(Forgotten::Removed, Err(anyhow::anyhow!("locked"))),
         cx,
       );
-      assert!(load().is_forgetting_due);
+      assert!(load().indexing.is_forgetting_due());
       library.apply(Update::Forgotten(Forgotten::Removed, Ok(())), cx);
-      assert!(!load().is_forgetting_due);
+      assert!(!load().indexing.is_forgetting_due());
     });
   }
 
@@ -2396,15 +2256,14 @@ mod tests {
       }
       assert_eq!(load().request().ignored, ["/a/1", "/a/3", "/b/2"]);
       // The indexer stops if it's in the way, and goes on without the folder.
-      let indexer = Command::new("/bin/cat").stdin(Stdio::piped()).spawn().unwrap();
-      library.indexing = Some(("/a".into(), indexer));
+      library.indexing.pretend_to_check("/a", "/bin/cat");
       library.ignore("/b/4".into(), cx);
-      assert!(library.queue.is_empty());
+      assert!(library.indexing.queue().is_empty());
       library.ignore("/a/5".into(), cx);
-      assert!(library.indexing.take().unwrap().1.wait().unwrap().success());
-      assert_eq!(library.queue, ["/a"]);
+      assert!(library.indexing.end_check().unwrap().1.is_ok());
+      assert_eq!(library.indexing.queue(), ["/a"]);
       library.stop_ignoring("/b/4", cx);
-      assert_eq!(library.queue, ["/a", "/b"]);
+      assert_eq!(library.indexing.queue(), ["/a", "/b"]);
       // Adding one, or removing what it's in, is the end of that.
       library.add_folders(vec!["/a/1".into()], cx);
       library.remove(&"/b".into(), cx);
@@ -2423,27 +2282,27 @@ mod tests {
     let minutes = |minutes: u64| SystemTime::now() + Duration::from_secs(60 * minutes);
     library.update(cx, |library, cx| {
       // Ignored by an earlier run.
-      assert!(library.is_purge_due);
-      library.is_purge_due = false;
+      assert!(library.indexing.is_purge_due());
+      library.indexing.clear();
       library.ignore("/a/1".into(), cx);
       library.ignore("/a/2".into(), cx);
       library.purge_ignored(minutes(4));
-      assert!(!library.is_purge_due);
+      assert!(!library.indexing.is_purge_due());
       // It's still possible after opening the app again.
-      assert_eq!(load().to_purge(), ["/a/old"]);
+      assert_eq!(load().settings.to_purge(), ["/a/old"]);
 
       library.stop_ignoring("/a/1", cx);
-      assert_eq!(library.queue, ["/a"]);
+      assert_eq!(library.indexing.queue(), ["/a"]);
       library.purge_ignored(minutes(6));
-      assert!(library.is_purge_due);
-      assert_eq!(library.to_purge(), ["/a/2", "/a/old"]);
-      assert_eq!(load().to_purge(), ["/a/2", "/a/old"]);
+      assert!(library.indexing.is_purge_due());
+      assert_eq!(library.settings.to_purge(), ["/a/2", "/a/old"]);
+      assert_eq!(load().settings.to_purge(), ["/a/2", "/a/old"]);
 
       // Its photos are indexed again after that.
-      library.queue.clear();
+      library.indexing.clear();
       library.stop_ignoring("/a/2", cx);
-      assert_eq!(library.queue, ["/a"]);
-      assert_eq!(library.to_purge(), ["/a/old"]);
+      assert_eq!(library.indexing.queue(), ["/a"]);
+      assert_eq!(library.settings.to_purge(), ["/a/old"]);
     });
   }
 
@@ -2480,7 +2339,7 @@ mod tests {
       let request = library.request();
       assert!(request.checked.is_empty() && request.unchecked.is_empty());
       assert_eq!(request.missing.len(), 3);
-      assert!(library.queue.is_empty());
+      assert!(library.indexing.queue().is_empty());
 
       library.apply(Update::Missing(HashMap::new()), cx);
       let request = library.request();
@@ -2489,7 +2348,7 @@ mod tests {
       assert_eq!(paths(&request.unchecked), ["/Volumes/Gone/c"]);
       assert!(request.missing.is_empty());
       // And they're checked for changes.
-      assert_eq!(library.queue.len(), 3);
+      assert_eq!(library.indexing.queue().len(), 3);
     });
   }
 }

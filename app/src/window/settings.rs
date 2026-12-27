@@ -68,7 +68,7 @@ impl SearchWindow {
     let note = if library.is_busy() {
       library.status()
     } else {
-      let checked = library.checked.and_then(|checked| checked.elapsed().ok());
+      let checked = library.checked().and_then(|checked| checked.elapsed().ok());
       checked.map_or(UP_TO_DATE.into(), |time| format!("checked {}", ago(time)))
     };
     let watching = row("on changes").children([("update", true), ("wait", false)].map(|(label, on)| {

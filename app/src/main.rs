@@ -11,6 +11,7 @@ mod facts;
 mod folders;
 mod group;
 mod indexer;
+mod indexing;
 mod layout;
 mod library;
 mod missing;

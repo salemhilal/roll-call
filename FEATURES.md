@@ -137,8 +137,9 @@ A line covers what it says, not everything around it. Change this file in the sa
 - In a process of its own, at a lower priority, while searches go on: **by hand**
 - When it happens
   - When photos change, once they stop changing: `hears_of_a_new_photo`, `waits_until_changes_stop_but_not_forever`, `only_photos_and_folders_matter`, `asks_about_no_folder_inside_another`
-  - At launch, and every 6 hours or as set: `the_settings_dialog_sets_the_schedule` for the setting; the checks themselves, **by hand**
-  - Not in Low Power Mode, unless it was asked for: `low_power_mode_pauses_indexing_unless_it_was_asked_for`
+  - At launch, and every 6 hours or as set: `the_settings_dialog_sets_the_schedule`, `sources_are_checked_again_after_the_hours_that_are_set`; at launch, **by hand**
+  - Not in Low Power Mode, unless it was asked for: `low_power_mode_pauses_indexing_unless_it_was_asked_for`, `low_power_mode_is_mentioned_while_theres_something_to_do`
+  - Never while the app itself changes the index, such as for a source that has moved: `the_index_is_changed_by_one_thing_at_a_time`
 - Photos that are gone are dropped, if that's sure: `drops_only_photos_that_are_surely_gone`, `keeps_the_photos_of_a_missing_folder`, `a_link_that_leads_nowhere_isnt_gone`
 - A photo is only read again when it changes: `reads_a_photo_once_until_it_changes`
   - Or if it couldn't be opened before: `tries_a_photo_again_that_couldnt_be_opened`

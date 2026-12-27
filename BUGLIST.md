@@ -61,8 +61,9 @@ some of them. Take an item out, or check it off, in the commit that settles it.
 
 - [x] **A photo cache** with the shapes and the three sizes of images, instead of the loops over `thumbs`, `large` and
   `full`. Done, in `photo_cache.rs`.
-- [ ] **An `Indexing` struct** taken out of `Library`: the queue, the process, the moves, and the flags about them.
-  `Library` has over 50 fields, and this part has the most complicated states.
+- [x] **An `Indexing` struct** taken out of `Library`: the queue, the process, the moves, and the flags about them.
+  `Library` has over 50 fields, and this part has the most complicated states. Done, in `indexing.rs`: it says what to do
+  next, `Library` does it, and only one thing at a time can change the index.
 - [x] **One worker that runs only the newest request.** `search_thread` and `grouping_thread` have the same loop. Done, in
   `newest.rs`: `Requests` gives a thread the newest one, and tells it when that's outdated.
 - [x] **One way to read photos on several threads.** `FactsDb::facts` and `upright::look_at` do the same. Done, in
@@ -71,4 +72,4 @@ some of them. Take an item out, or check it off, in the commit that settles it.
 
 ## Order
 
-No bugs are left, and the stronger types are done. The abstractions are next.
+Everything here is done.
