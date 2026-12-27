@@ -18,7 +18,7 @@ use crate::collections::Collections;
 use crate::engine::{self, Engine, Query};
 use crate::facts::{Enough, Facts, FactsDb, Picker, Version};
 use crate::folders::{self, Source};
-use crate::group::{self, Example, Found, LAYERS, Layer, Likeness, Pairs, Place};
+use crate::group::{self, Example, Found, LAYERS, Layer, Likeness, Place};
 use crate::indexer::Message;
 use crate::missing;
 use crate::missing::Missing;
@@ -177,31 +177,9 @@ struct Grouped {
 }
 
 impl Grouped {
-  /// Photos that are gone leave their places, and new ones are by themselves until all are grouped again.
   fn change(&mut self, photos: &[String]) {
-    let there: HashSet<&String> = photos.iter().collect();
-    let old = std::mem::take(&mut self.found);
-    let is_grouped = old.places.len() == old.photos.len();
-    let (mut kept, mut places) = (Vec::new(), Vec::new());
-    for (photo, place) in old.photos.into_iter().zip(old.places).filter(|_| is_grouped) {
-      if there.contains(&photo) {
-        kept.push(photo);
-        places.push(place);
-      }
-    }
-    let known: HashSet<String> = kept.iter().cloned().collect();
-    let next = places.iter().map(|place| place.stack + 1).max().unwrap_or(0);
-    let new = photos.iter().filter(|photo| !known.contains(*photo));
-    for (stack, photo) in (next..).zip(new) {
-      kept.push(photo.clone());
-      places.push(Place { stack, group: None });
-    }
+    self.found = std::mem::take(&mut self.found).changed(photos);
     self.photos = photos.to_vec();
-    self.found = Found {
-      photos: kept,
-      places,
-      examples: Vec::new(),
-    };
   }
 }
 
@@ -316,16 +294,14 @@ pub struct Library {
   datadir: PathBuf,
   pub query: Query,
   search_number: u64,
-  pub results: Vec<String>,
+  /// The results.
+  found: Found,
   /// The search that found them.
   pub results_query: Query,
   /// The order they're in.
   pub results_order: Order,
   /// How they're grouped.
   results_layers: Vec<Layer>,
-  /// See `Found`.
-  places: Vec<Place>,
-  examples: Vec<Option<Pairs>>,
   pub collections: Collections,
   collections_file: PathBuf,
   folders_file: PathBuf,
@@ -498,7 +474,7 @@ fn search(
       Ok(found) => found,
       Err(newer) => return Ok(Some(newer)),
     };
-    ranked = found.photos.clone();
+    ranked = found.photos().to_vec();
   }
   let mut picker = Picker::new(request.hide_blank, request.hide_duplicates);
   // In another order, the first ones aren't known before all are.
@@ -638,12 +614,9 @@ fn arrange<T>(
   };
   let index: HashMap<&String, usize> = tops.iter().zip(0..).collect();
   let order: Vec<usize> = ordered.iter().map(|photo| index[photo]).collect();
-  let (order, places) = group::arrange(&stacks, &groups, &order);
-  Ok(Ok(Found {
-    photos: order.into_iter().map(|index| photos[index].clone()).collect(),
-    places,
-    examples,
-  }))
+  let placed = group::arrange(&stacks, &groups, &order).into_iter();
+  let placed = placed.map(|(index, place)| (photos[index].clone(), place)).collect();
+  Ok(Ok(Found::grouped(placed, Some(examples))))
 }
 
 /// What the photos are compared by, or nothing once `stop` says so.
@@ -817,12 +790,10 @@ impl Library {
       datadir: datadir.to_path_buf(),
       query: Query::default(),
       search_number: 0,
-      results: Vec::new(),
+      found: Found::default(),
       results_query: Query::default(),
       results_order: settings.order,
       results_layers: settings.layers.clone(),
-      places: Vec::new(),
-      examples: Vec::new(),
       collections: store::load(&collections_file)?,
       collections_file,
       folders_file,
@@ -927,9 +898,14 @@ impl Library {
     self.search(self.query.clone(), cx);
   }
 
-  /// Where each of the results is, if they're grouped.
-  pub fn places(&self) -> Option<&[Place]> {
-    (!self.places.is_empty() && self.places.len() == self.results.len()).then_some(&self.places)
+  /// The results.
+  pub fn results(&self) -> &[String] {
+    self.found.photos()
+  }
+
+  /// The results and the place of each, if they're grouped.
+  pub fn grouped_results(&self) -> Option<(&[String], &[Place])> {
+    self.found.places()
   }
 
   /// Has Selects or a gallery grouped the way results are, unless it is already.
@@ -965,7 +941,7 @@ impl Library {
   pub fn grouped(&self, photos: &[String]) -> Option<(&[String], &[Place])> {
     let grouped = &self.grouped;
     let is_this = !photos.is_empty() && !self.settings.layers.is_empty() && grouped.photos == photos;
-    (is_this && grouped.found.places.len() == photos.len()).then_some((&grouped.found.photos, &grouped.found.places))
+    grouped.found.places().filter(|_| is_this)
   }
 
   /// How the results are grouped now, or the collection last grouped.
@@ -977,32 +953,14 @@ impl Library {
     }
   }
 
-  /// Two photos at each end of each layer's range, of the results or of the collection last grouped.
-  pub fn examples(&self, of_results: bool) -> &[Option<Pairs>] {
-    if of_results {
-      &self.examples
-    } else {
-      &self.grouped.found.examples
-    }
-  }
-
-  /// How many stacks and groups have more than one photo, or stack, in the results or in the collection last grouped.
-  /// Nothing until they're grouped.
-  pub fn count_groups(&self, of_results: bool) -> Option<(usize, usize)> {
-    let places = if of_results {
-      self.places()?
-    } else {
-      let found = &self.grouped.found;
-      (!found.examples.is_empty()).then_some(&found.places)?
-    };
-    let stacks = places.chunk_by(|a, b| a.stack == b.stack);
-    let groups: HashSet<u32> = places.iter().filter_map(|place| place.group).collect();
-    Some((stacks.filter(|stack| stack.len() > 1).count(), groups.len()))
+  /// What's known about the groups of the results, or of the collection last grouped.
+  pub fn found(&self, of_results: bool) -> &Found {
+    if of_results { &self.found } else { &self.grouped.found }
   }
 
   #[cfg(test)]
-  pub fn set_found(&mut self, found: Found) {
-    (self.results, self.places) = (found.photos, found.places);
+  pub fn set_found(&mut self, found: impl Into<Found>) {
+    self.found = found.into();
   }
 
   #[cfg(test)]
@@ -1480,15 +1438,13 @@ impl Library {
           match results {
             Ok(found) => {
               self.status.settle(&About::Searching);
-              self.results = found.photos;
-              self.places = found.places;
-              self.examples = found.examples;
+              self.found = found;
               self.results_order = self.settings.order;
               self.results_layers = self.settings.layers.clone();
               self.results_query = self.query.clone();
             }
             Err(error) => {
-              self.results.clear();
+              self.found = Found::default();
               self.results_query = self.query.clone();
               self.status.fail(About::Searching, error);
             }
@@ -1618,7 +1574,7 @@ impl Library {
     self.search_number += 1;
     let request = self.request();
     if request.query.is_empty() || request.checked.is_empty() {
-      self.results.clear();
+      self.found = Found::default();
       self.results_query = request.query;
       self.status.settle(&About::Searching);
     } else {
@@ -2491,24 +2447,6 @@ mod tests {
       assert_eq!(library.queue, ["/a"]);
       assert_eq!(library.to_purge(), ["/a/old"]);
     });
-  }
-
-  #[test]
-  fn a_grouped_collection_keeps_its_groups_until_its_grouped_again() {
-    let strings = |photos: &[&str]| photos.iter().map(|photo| photo.to_string()).collect::<Vec<_>>();
-    let place = |stack, group| Place { stack, group };
-    let mut grouped = Grouped {
-      found: Found {
-        photos: strings(&["1", "4", "2", "3"]),
-        places: vec![place(0, Some(0)), place(0, Some(0)), place(1, Some(0)), place(2, None)],
-        examples: Vec::new(),
-      },
-      ..Grouped::default()
-    };
-    grouped.change(&strings(&["5", "2", "3", "4"]));
-    assert_eq!(grouped.found.photos, ["4", "2", "3", "5"]);
-    let places = [place(0, Some(0)), place(1, Some(0)), place(2, None), place(3, None)];
-    assert_eq!(grouped.found.places, places);
   }
 
   #[::gpui::test]

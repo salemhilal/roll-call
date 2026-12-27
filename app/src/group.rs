@@ -1,5 +1,7 @@
 //! Grouping photos by how alike they are, within a range: at least, and also at most.
 
+use std::collections::HashSet;
+
 use serde::{Deserialize, Serialize};
 
 use crate::order::dot;
@@ -241,28 +243,111 @@ pub struct Place {
 /// Two photos at each end of a layer's range, and how alike they are in percent.
 pub type Pairs = [(u8, String, String); 2];
 
-/// What a search found, in the order it's shown in.
-#[derive(Clone, Debug, Default, PartialEq)]
-pub struct Found {
-  pub photos: Vec<String>,
-  /// Where each photo is, or nothing if they aren't grouped. Stacks and groups are together.
-  pub places: Vec<Place>,
-  /// For each layer.
-  pub examples: Vec<Option<Pairs>>,
+/// What a search found, or what's in Selects or a gallery, in the order it's shown in.
+#[derive(Clone, Debug, PartialEq)]
+pub enum Found {
+  Plain(Vec<String>),
+  Grouped(Groups),
+}
+
+/// Photos in stacks, and those in groups.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Groups {
+  photos: Vec<String>,
+  /// Where each photo is. There are as many, which is why both are private. Stacks and groups are together.
+  places: Vec<Place>,
+  /// For each layer. Nothing if photos came or went since they were grouped.
+  examples: Option<Vec<Option<Pairs>>>,
+}
+
+impl Default for Found {
+  fn default() -> Self {
+    Found::Plain(Vec::new())
+  }
 }
 
 impl From<Vec<String>> for Found {
   fn from(photos: Vec<String>) -> Self {
-    Found {
-      photos,
-      ..Default::default()
+    Found::Plain(photos)
+  }
+}
+
+impl Found {
+  /// Photos and the place of each. No photos aren't grouped.
+  pub fn grouped(photos: Vec<(String, Place)>, examples: Option<Vec<Option<Pairs>>>) -> Self {
+    if photos.is_empty() {
+      return Found::default();
     }
+    let (photos, places) = photos.into_iter().unzip();
+    Found::Grouped(Groups {
+      photos,
+      places,
+      examples,
+    })
+  }
+
+  pub fn photos(&self) -> &[String] {
+    match self {
+      Found::Plain(photos) => photos,
+      Found::Grouped(groups) => &groups.photos,
+    }
+  }
+
+  /// The photos and the place of each, if they're grouped.
+  pub fn places(&self) -> Option<(&[String], &[Place])> {
+    match self {
+      Found::Plain(_) => None,
+      Found::Grouped(groups) => Some((&groups.photos, &groups.places)),
+    }
+  }
+
+  /// Two photos at each end of each layer's range.
+  pub fn examples(&self) -> &[Option<Pairs>] {
+    match self {
+      Found::Plain(_) => &[],
+      Found::Grouped(groups) => groups.examples.as_deref().unwrap_or_default(),
+    }
+  }
+
+  /// How many stacks and groups have more than one photo, or stack. Nothing until all photos are grouped.
+  pub fn count_groups(&self) -> Option<(usize, usize)> {
+    let Found::Grouped(Groups {
+      places,
+      examples: Some(_),
+      ..
+    }) = self
+    else {
+      return None;
+    };
+    let stacks = places.chunk_by(|a, b| a.stack == b.stack);
+    let groups: HashSet<u32> = places.iter().filter_map(|place| place.group).collect();
+    Some((stacks.filter(|stack| stack.len() > 1).count(), groups.len()))
+  }
+
+  /// The same for these photos: those that are gone leave their places, and new ones are by themselves until all are
+  /// grouped again.
+  pub fn changed(self, photos: &[String]) -> Self {
+    let there: HashSet<&String> = photos.iter().collect();
+    let mut placed: Vec<(String, Place)> = match self {
+      Found::Plain(_) => Vec::new(),
+      Found::Grouped(groups) => groups.photos.into_iter().zip(groups.places).collect(),
+    };
+    placed.retain(|(photo, _)| there.contains(photo));
+    let known: HashSet<&String> = placed.iter().map(|(photo, _)| photo).collect();
+    let next = placed.iter().map(|(_, place)| place.stack + 1).max().unwrap_or(0);
+    let new = photos.iter().filter(|photo| !known.contains(photo));
+    let new: Vec<_> = (next..)
+      .zip(new)
+      .map(|(stack, photo)| (photo.clone(), Place { stack, group: None }))
+      .collect();
+    placed.extend(new);
+    Found::grouped(placed, None)
   }
 }
 
 /// Puts the photos of each stack together, and the stacks of each group, with what's in no group at the end.
-/// `order` has the stacks' indexes in the order that they're otherwise shown in.
-pub fn arrange(stacks: &[Vec<usize>], groups: &[Vec<usize>], order: &[usize]) -> (Vec<usize>, Vec<Place>) {
+/// `order` has the stacks' indexes in the order that they're otherwise shown in. Returns the photos and their places.
+pub fn arrange(stacks: &[Vec<usize>], groups: &[Vec<usize>], order: &[usize]) -> Vec<(usize, Place)> {
   let mut group_of = vec![None; stacks.len()];
   let mut rank = vec![0; stacks.len()];
   for (place, &stack) in order.iter().enumerate() {
@@ -282,17 +367,14 @@ pub fn arrange(stacks: &[Vec<usize>], groups: &[Vec<usize>], order: &[usize]) ->
     Some(group) => (first[group as usize], rank[stack]),
     None => (usize::MAX, rank[stack]),
   });
-  let (mut photos, mut places) = (Vec::new(), Vec::new());
-  for stack in order {
-    for &photo in &stacks[stack] {
-      photos.push(photo);
-      places.push(Place {
-        stack: stack as u32,
-        group: group_of[stack],
-      });
-    }
-  }
-  (photos, places)
+  let place = |stack: usize| Place {
+    stack: stack as u32,
+    group: group_of[stack],
+  };
+  let placed = order
+    .into_iter()
+    .flat_map(|stack| stacks[stack].iter().map(move |&photo| (photo, place(stack))));
+  placed.collect()
 }
 
 #[cfg(test)]
@@ -337,15 +419,47 @@ mod tests {
     let stacks = [vec![0, 3], vec![1], vec![2], vec![4, 5]];
     let groups = [vec![0], vec![1, 3], vec![2]];
     let place = |stack, group| Place { stack, group };
-    let (photos, places) = arrange(&stacks, &groups, &[0, 1, 2, 3]);
+    let (photos, places): (Vec<_>, Vec<_>) = arrange(&stacks, &groups, &[0, 1, 2, 3]).into_iter().unzip();
     assert_eq!(photos, [1, 4, 5, 0, 3, 2]);
     let grouped = [place(1, Some(0)), place(3, Some(0)), place(3, Some(0))];
     assert_eq!(
       places,
       [&grouped[..], &[place(0, None), place(0, None), place(2, None)]].concat()
     );
-    let (photos, _) = arrange(&stacks, &[], &[2, 3, 1, 0]);
-    assert_eq!(photos, [2, 4, 5, 1, 0, 3]);
+    let photos = arrange(&stacks, &[], &[2, 3, 1, 0]).into_iter().map(|(photo, _)| photo);
+    assert_eq!(photos.collect::<Vec<_>>(), [2, 4, 5, 1, 0, 3]);
+  }
+
+  #[test]
+  fn a_grouped_collection_keeps_its_groups_until_its_grouped_again() {
+    let place = |stack, group| Place { stack, group };
+    let placed = |photos: &[(&str, Place)]| {
+      photos
+        .iter()
+        .map(|(photo, place)| (photo.to_string(), *place))
+        .collect()
+    };
+    let found = Found::grouped(
+      placed(&[
+        ("1", place(0, Some(0))),
+        ("4", place(0, Some(0))),
+        ("2", place(1, Some(0))),
+        ("3", place(2, None)),
+      ]),
+      Some(vec![None]),
+    );
+    assert_eq!(found.count_groups(), Some((1, 1)));
+    let changed = found.changed(&["5", "2", "3", "4"].map(String::from));
+    let expected = placed(&[
+      ("4", place(0, Some(0))),
+      ("2", place(1, Some(0))),
+      ("3", place(2, None)),
+      ("5", place(3, None)),
+    ]);
+    assert_eq!(changed, Found::grouped(expected, None));
+    // It isn't known until then.
+    assert_eq!(changed.count_groups(), None);
+    assert_eq!(changed.changed(&[]), Found::default());
   }
 
   /// Works out `SCALE` from copies of an index and its facts in the folder `RCLIP_MAC_SIM`, reading its photos.

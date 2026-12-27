@@ -50,8 +50,7 @@ some of them. Take an item out, or check it off, in the commit that settles it.
   one that hasn't been read is a `Source::Unread`, and a `Catalog` always has been.
 - [x] **A `GalleryId`** instead of an index (`View::Gallery`, the menus) or its name. Done. It isn't saved. What's searched
   for or exported is `Named` photos, which needn't be a gallery's.
-- [ ] **Grouped results as an enum.** `Found` has `photos` and `places` side by side, and comparing their lengths tells
-  whether they're grouped.
+- [x] **Grouped results as an enum.** Done: `Found` is `Plain` photos or `Grouped` ones, each of which has a place.
 - [ ] **A number type for each kind of request**: searches, collections and copies are all `u64`.
 - [ ] **`SourcePath` and `PhotoPath`.** Sources, folders and photos are all `String`, so swapping `from` and `to`, or a
   folder and its source, compiles. Last: it touches nearly every file and fixes nothing today.

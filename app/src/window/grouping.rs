@@ -203,7 +203,8 @@ impl SearchWindow {
     let examples = self
       .library
       .read(cx)
-      .examples(self.view == View::Search)
+      .found(self.view == View::Search)
+      .examples()
       .get(index)
       .cloned()
       .flatten();
@@ -333,7 +334,8 @@ impl SearchWindow {
     }
     let library = self.library.read(cx);
     let layers = library.settings().layers.clone();
-    let counts = library.count_groups(self.view == View::Search).map(|(stacks, groups)| {
+    let counts = library.found(self.view == View::Search).count_groups();
+    let counts = counts.map(|(stacks, groups)| {
       let counts = [(stacks, "stack"), (groups, "group")];
       counts.map(|(count, name)| format!("{count} {name}{}", if count == 1 { "" } else { "s" }))
     });

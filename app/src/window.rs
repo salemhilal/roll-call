@@ -280,7 +280,7 @@ impl SearchWindow {
   /// a later search finds something there.
   fn shown_folder(&self, cx: &App) -> Option<Place> {
     let library = self.library.read(cx);
-    folders::nearest_shown(self.folder.as_ref()?, &library.sources, &library.results)
+    folders::nearest_shown(self.folder.as_ref()?, &library.sources, library.results())
   }
 
   /// The photos in the grid. Those under others in closed stacks aren't.
@@ -1055,7 +1055,7 @@ impl SearchWindow {
     let tree = folders::tree(
       &library.sources,
       &library.settings().unchecked,
-      &library.results,
+      library.results(),
       &selected,
       (!condensed).then_some(&self.collapsed),
     );
@@ -1075,7 +1075,7 @@ impl SearchWindow {
         self.sidebar_scroll.scroll_to_item(above + index);
       }
     }
-    let results = library.results.len();
+    let results = library.results().len();
     let folders: Vec<_> = tree
       .into_iter()
       .enumerate()
@@ -1982,6 +1982,7 @@ mod tests {
   use std::sync::mpsc;
 
   use super::*;
+  use crate::group::Found;
   use crate::promises::Files;
 
   /// A window on a library whose search found five photos, with the grid focused.
@@ -1997,7 +1998,7 @@ mod tests {
     std::fs::write(directory.path().join("folders.json"), r#"["/photos", "/other"]"#).unwrap();
     let (updates, _) = futures::channel::mpsc::unbounded();
     let mut library = Library::load(directory.path(), searches, updates).unwrap();
-    library.results = (1..=5).map(|n| format!("/photos/{n}.jpg")).collect();
+    library.set_found((1..=5).map(|n| format!("/photos/{n}.jpg")).collect::<Vec<_>>());
     let library = cx.new(|_| library);
     let (window, cx) = cx.add_window_view(|window, cx| SearchWindow::new(library, window, cx));
     window.update_in(cx, |this, window, cx| window.focus(&this.photos_focus, cx));
@@ -2010,7 +2011,7 @@ mod tests {
     let (window, _directory, cx) = open(cx);
     window.update(cx, |this, cx| {
       this.library.update(cx, |library, cx| {
-        library.results = (100..300).map(|n| format!("/photos/{n}/a.jpg")).collect();
+        library.set_found((100..300).map(|n| format!("/photos/{n}/a.jpg")).collect::<Vec<_>>());
         cx.notify();
       })
     });
@@ -2047,7 +2048,7 @@ mod tests {
       }
       window.update(cx, |this, cx| {
         this.library.update(cx, |library, cx| {
-          library.results = results;
+          library.set_found(results);
           library.results_order = order;
           cx.notify();
         })
@@ -2218,7 +2219,7 @@ mod tests {
   fn many(window: &Entity<SearchWindow>, cx: &mut ::gpui::VisualTestContext) {
     window.update(cx, |this, cx| {
       this.library.update(cx, |library, _| {
-        library.results = (0..400).map(|n| format!("/photos/{n}.jpg")).collect()
+        library.set_found((0..400).map(|n| format!("/photos/{n}.jpg")).collect::<Vec<_>>())
       });
       cx.notify();
     });
@@ -2267,9 +2268,8 @@ mod tests {
     let (window, _directory, cx) = open(cx);
     window.update_in(cx, |this, window, cx| {
       this.library.update(cx, |library, cx| {
-        library.results = ["/photos/a/1.jpg", "/photos/b/2.jpg", "/photos/a/c/3.jpg"]
-          .map(String::from)
-          .to_vec();
+        let results = ["/photos/a/1.jpg", "/photos/b/2.jpg", "/photos/a/c/3.jpg"];
+        library.set_found(results.map(String::from).to_vec());
         cx.notify();
       });
       this.show_folder(Some(place("/photos/a")), window, cx);
@@ -2279,7 +2279,7 @@ mod tests {
     window.update(cx, |this, cx| {
       assert_eq!(this.library.read(cx).collections.selects, ["/photos/a/c/3.jpg"]);
       this.library.update(cx, |library, cx| {
-        library.results.retain(|photo| photo.contains("/b/"));
+        library.set_found(vec!["/photos/b/2.jpg".to_string()]);
         cx.notify();
       });
     });
@@ -2287,9 +2287,9 @@ mod tests {
     window.read_with(cx, |this, cx| assert_eq!(this.shown_folder(cx), Some(place("/photos"))));
     // Once there are results in it again, it's back.
     window.update(cx, |this, cx| {
-      this
-        .library
-        .update(cx, |library, _| library.results.push("/photos/a/1.jpg".into()));
+      this.library.update(cx, |library, _| {
+        library.set_found(["/photos/b/2.jpg", "/photos/a/1.jpg"].map(String::from).to_vec())
+      });
       assert_eq!(this.photos(cx), ["/photos/a/1.jpg"]);
     });
   }
@@ -2310,7 +2310,11 @@ mod tests {
         library.edit_collections(cx, |collections| collections.save_selects("Taxis"))
       });
       this.select(1, cx);
-      this.library.update(cx, |library, _| library.results.rotate_left(1));
+      this.library.update(cx, |library, _| {
+        let mut results = library.results().to_vec();
+        results.rotate_left(1);
+        library.set_found(results);
+      });
     });
     cx.run_until_parked();
     window.update(cx, |this, cx| {
@@ -2380,7 +2384,7 @@ mod tests {
     let mut find = |photos: &[&str], query: &str| {
       window.update(cx, |this, cx| {
         this.library.update(cx, |library, cx| {
-          library.results = photos.iter().map(|photo| photo.to_string()).collect();
+          library.set_found(photos.iter().map(|photo| photo.to_string()).collect::<Vec<_>>());
           library.results_query = Query {
             text: query.into(),
             like: None,
@@ -2657,11 +2661,8 @@ mod tests {
     });
     window.update(cx, |this, cx| {
       this.library.update(cx, |library, cx| {
-        library.set_found(crate::group::Found {
-          photos: photos.map(|photo| format!("/photos/{photo}.jpg")).into(),
-          places: places.into(),
-          examples: Vec::new(),
-        });
+        let photos = photos.map(|photo| format!("/photos/{photo}.jpg"));
+        library.set_found(Found::grouped(photos.into_iter().zip(places).collect(), None));
         cx.notify();
       })
     });
@@ -2801,11 +2802,7 @@ mod tests {
     assert_eq!(shown(&window, cx), "12345");
     window.update(cx, |this, cx| {
       let places = [0, 0, 0, 1, 2].map(|stack| crate::group::Place { stack, group: None });
-      let found = crate::group::Found {
-        photos: photos("15423"),
-        places: places.into(),
-        examples: vec![None],
-      };
+      let found = Found::grouped(photos("15423").into_iter().zip(places).collect(), Some(vec![None]));
       this.library.update(cx, |library, cx| library.set_grouped(found, cx));
     });
     assert_eq!((shown(&window, cx), targets(&window, cx)), ("123".into(), "154".into()));
@@ -2848,8 +2845,8 @@ mod tests {
     stacks(&window, cx);
     window.update(cx, |this, cx| {
       this.library.update(cx, |library, _| {
-        let photos = library.results.clone();
-        library.set_found(photos.into());
+        let photos = library.results().to_vec();
+        library.set_found(photos);
       });
       this.select(5, cx);
     });
@@ -3066,7 +3063,7 @@ mod tests {
     window.update(cx, |this, cx| {
       this.grid.finish_moving();
       this.library.update(cx, |library, _| {
-        library.results = [9, 1, 2, 5].map(|n| format!("/photos/{n}.jpg")).to_vec()
+        library.set_found([9, 1, 2, 5].map(|n| format!("/photos/{n}.jpg")).to_vec())
       });
       cx.notify();
     });
@@ -3218,7 +3215,7 @@ mod tests {
     let (updates, mut received) = futures::channel::mpsc::unbounded();
     let library = window.read_with(cx, |this, _| this.library.clone());
     library.update(cx, |library, cx| {
-      library.results = photos.clone();
+      library.set_found(photos.clone());
       library.updates = updates;
       library.turn(&photos[..1], Turns::Once, cx);
       cx.notify();

@@ -4,6 +4,7 @@ use std::collections::{HashMap, HashSet};
 use std::time::{Duration, Instant};
 
 use super::*;
+use crate::group;
 use crate::layout::{self, Rect};
 use crate::style::{BLUE, HOVER, INK, SMALL, tick};
 
@@ -171,9 +172,18 @@ impl SearchWindow {
   fn collection<'a>(&self, cx: &'a App) -> &'a [String] {
     let library = self.library.read(cx);
     match self.view {
-      View::Search => &library.results,
+      View::Search => library.results(),
       View::Selects => &library.collections.selects,
       View::Gallery(id) => library.collections.gallery(id).map_or(&[], |gallery| &gallery.photos),
+    }
+  }
+
+  /// The same in the order of their groups, and the place of each, if they're grouped.
+  fn grouped<'a>(&self, cx: &'a App) -> Option<(&'a [String], &'a [group::Place])> {
+    let library = self.library.read(cx);
+    match self.view {
+      View::Search => library.grouped_results(),
+      _ => library.grouped(self.collection(cx)),
     }
   }
 
@@ -185,19 +195,15 @@ impl SearchWindow {
       under: Vec::new(),
       info: TileInfo::default(),
     };
-    let photos = self.collection(cx);
-    let grouped = match self.view {
-      View::Search => library.places().map(|places| (photos, places)),
-      _ => library.grouped(photos),
-    };
     let folder = self.shown_folder(cx).filter(|_| self.view == View::Search);
     let is_in = |photo: &String| {
       folder
         .as_ref()
         .is_none_or(|folder| folder.contains(&library.sources, photo))
     };
-    let Some((photos, places)) = grouped else {
-      return photos.iter().filter(|photo| is_in(photo)).map(plain).collect();
+    let Some((photos, places)) = self.grouped(cx) else {
+      let photos = self.collection(cx).iter();
+      return photos.filter(|photo| is_in(photo)).map(plain).collect();
     };
     let mut tiles = Vec::new();
     let mut start = 0;
@@ -235,11 +241,7 @@ impl SearchWindow {
     let Some(info) = tiles.get(index).map(|tile| tile.info).filter(|info| info.size > 1) else {
       return;
     };
-    let library = self.library.read(cx);
-    let (photos, places) = match self.view {
-      View::Search => (&library.results[..], library.places().unwrap_or_default()),
-      _ => library.grouped(self.collection(cx)).unwrap_or_default(),
-    };
+    let (photos, places) = self.grouped(cx).unwrap_or_default();
     let Some(first) = places.iter().position(|place| place.stack == info.stack) else {
       return;
     };
