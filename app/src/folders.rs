@@ -4,26 +4,39 @@ use std::collections::{BTreeMap, HashSet};
 use std::path::Path;
 use std::sync::Arc;
 
-use crate::catalog::Catalog;
+use crate::catalog::{Catalog, is_catalog};
 use crate::photos_library::is_library;
 
 #[derive(Clone, Debug)]
 pub enum Source {
   Folder(String),
+  /// The path of a catalog that hasn't been read yet: which photos it has isn't known.
+  Unread(String),
   Catalog(Arc<Catalog>),
 }
 
 impl Source {
+  /// What was added at this path, before anything is read.
+  pub fn added(path: &str) -> Self {
+    if is_catalog(path) {
+      Source::Unread(path.to_string())
+    } else {
+      Source::Folder(path.to_string())
+    }
+  }
+
   pub fn path(&self) -> &str {
     match self {
-      Source::Folder(path) => path,
+      Source::Folder(path) | Source::Unread(path) => path,
       Source::Catalog(catalog) => &catalog.path,
     }
   }
 
+  /// Whether it has the photo, as far as is known.
   pub fn contains(&self, photo: &str) -> bool {
     match self {
       Source::Folder(path) => holds(path, photo),
+      Source::Unread(_) => false,
       Source::Catalog(catalog) => catalog.contains(photo),
     }
   }
@@ -32,14 +45,16 @@ impl Source {
   pub fn indexed(&self) -> Option<Vec<String>> {
     match self {
       Source::Folder(path) => Some(vec![path.clone()]),
-      Source::Catalog(catalog) => catalog.is_read.then(|| catalog.folders().to_vec()),
+      Source::Unread(_) => None,
+      Source::Catalog(catalog) => Some(catalog.folders().to_vec()),
     }
   }
 
-  /// Whether this folder is somewhere inside it, as far as is known: a catalog may not have been read yet.
+  /// Whether this folder is somewhere inside it, as far as is known.
   pub fn has_folder(&self, folder: &str) -> bool {
     match self {
       Source::Folder(path) => contains(path, folder),
+      Source::Unread(_) => false,
       Source::Catalog(catalog) => catalog
         .roots
         .iter()
@@ -51,7 +66,7 @@ impl Source {
   pub fn shown<'a>(&'a self, photo: &'a str) -> &'a str {
     match self {
       Source::Catalog(catalog) => catalog.shown(photo).unwrap_or(photo),
-      Source::Folder(_) => photo,
+      Source::Folder(_) | Source::Unread(_) => photo,
     }
   }
 
@@ -68,6 +83,7 @@ impl Source {
   fn roots(&self) -> Vec<(Option<&str>, &str)> {
     match self {
       Source::Folder(path) => vec![(None, path)],
+      Source::Unread(_) => Vec::new(),
       Source::Catalog(catalog) if catalog.is_library() => vec![(None, &catalog.path)],
       Source::Catalog(catalog) => catalog
         .roots

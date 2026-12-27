@@ -290,7 +290,7 @@ pub enum Update {
 pub struct Library {
   /// The paths of the folders and Lightroom catalogs added.
   pub folders: Vec<String>,
-  /// The same. A catalog is empty until it has been read.
+  /// The same, with what's in the catalogs that have been read.
   pub sources: Vec<Source>,
   queue: VecDeque<String>,
   indexing: Option<(String, Child)>,
@@ -740,14 +740,6 @@ fn succeeded(ended: std::io::Result<std::process::ExitStatus>) -> anyhow::Result
   Ok(())
 }
 
-fn source(path: &str) -> Source {
-  if is_catalog(path) {
-    Source::Catalog(Catalog::unread(path).into())
-  } else {
-    Source::Folder(path.to_string())
-  }
-}
-
 impl Library {
   /// Reads the saved state and starts the search thread.
   pub fn open(cx: &mut App) -> anyhow::Result<Entity<Self>> {
@@ -801,7 +793,7 @@ impl Library {
     let folders: Vec<String> = store::load(&folders_file)?;
     let turns_file = datadir.join("turns.json");
     Ok(Library {
-      sources: folders.iter().map(|path| source(path)).collect(),
+      sources: folders.iter().map(|path| Source::added(path)).collect(),
       folders,
       turns: store::load(&turns_file)?,
       turns_file,
@@ -1645,7 +1637,7 @@ impl Library {
           self.save_settings();
         }
         self.folders.push(folder.clone());
-        self.sources.push(source(&folder));
+        self.sources.push(Source::added(&folder));
         self.queue.push_back(folder);
       }
     }
@@ -1909,7 +1901,7 @@ impl Library {
     self.sources = self
       .folders
       .iter()
-      .map(|path| kept(path).unwrap_or_else(|| source(path)))
+      .map(|path| kept(path).unwrap_or_else(|| Source::added(path)))
       .collect();
     upkeep::move_all(&mut self.settings.unchecked, from, to);
     upkeep::move_all(&mut self.settings.ignored, from, to);
@@ -2417,7 +2409,7 @@ mod tests {
     // If the app quits before that, it's for the next run.
     assert!(saved.is_forgetting_due);
     // A catalog without photos has nothing to wait for, once it's read.
-    assert_eq!(source("/c.lrcat").indexed(), None);
+    assert_eq!(Source::added("/c.lrcat").indexed(), None);
     let empty = Catalog::of_library("/c.lrcat", HashMap::new(), HashSet::new());
     assert_eq!(Source::Catalog(empty.into()).indexed(), Some(Vec::new()));
     library.update(cx, |library, cx| {

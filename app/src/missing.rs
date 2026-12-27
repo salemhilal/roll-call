@@ -91,7 +91,7 @@ fn find(source: &Source, volumes: &Path) -> Option<Missing> {
     is_missing
   };
   let is_all = match source {
-    Source::Folder(path) => check(path),
+    Source::Folder(path) | Source::Unread(path) => check(path),
     Source::Catalog(catalog) => {
       let is_gone = check(&catalog.path);
       let roots = catalog.roots.iter().filter(|root| check(&root.path)).count();
@@ -104,6 +104,8 @@ fn find(source: &Source, volumes: &Path) -> Option<Missing> {
 
 #[cfg(test)]
 mod tests {
+  use std::collections::HashSet;
+
   use super::*;
   use crate::catalog::{Catalog, Root};
 
@@ -136,7 +138,7 @@ mod tests {
     let here = directory.path().to_string_lossy().into_owned();
     let volumes = directory.path().join("Volumes");
     let catalog = |roots: &[&str]| {
-      let mut catalog = Catalog::unread(&here);
+      let mut catalog = Catalog::of_library(&here, HashMap::new(), HashSet::new());
       catalog.roots = roots
         .iter()
         .map(|root| Root {

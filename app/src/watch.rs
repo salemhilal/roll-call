@@ -13,6 +13,7 @@ use rclip::walk::{PathFilter, is_image};
 
 use crate::folders::Source;
 use crate::library::Update;
+use crate::photos_library::is_library;
 use crate::{missing, native};
 
 /// How long nothing has to happen before a folder is checked, so that copying a card's photos leads to one check.
@@ -119,8 +120,10 @@ fn places(sources: &[Source], filter: &PathFilter) -> BTreeSet<Watched> {
     };
     match source {
       Source::Folder(path) => add(path, false),
+      // Photos writes to its database all the time, but a new or edited photo is also a new file.
+      Source::Unread(path) if !is_library(path.as_ref()) => add(path, true),
+      Source::Unread(_) => {}
       Source::Catalog(catalog) => {
-        // Photos writes to its database all the time, but a new or edited photo is also a new file.
         if !catalog.is_library() {
           add(&catalog.path, true);
         }

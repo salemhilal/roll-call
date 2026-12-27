@@ -46,8 +46,8 @@ some of them. Take an item out, or check it off, in the commit that settles it.
 - [x] **A `Status` instead of `index_status: String`.** Done, with 8.
 - [x] **`Turns` instead of `u8`** for quarter turns. Done, in `turns.rs`. Any number in `turns.json` is understood, less its
   whole turns.
-- [ ] **Catalogs that are `Unread` or `Read`**, instead of one that's empty until it's read, with
-  `is_read` to tell.
+- [x] **Catalogs that are `Unread` or `Read`**, instead of one that's empty until it's read, with `is_read` to tell. Done:
+  one that hasn't been read is a `Source::Unread`, and a `Catalog` always has been.
 - [ ] **A `GalleryId`** instead of an index (`View::Gallery`, the menus) or its name.
 - [ ] **Grouped results as an enum.** `Found` has `photos` and `places` side by side, and comparing their lengths tells
   whether they're grouped.
