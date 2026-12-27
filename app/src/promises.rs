@@ -19,6 +19,7 @@ use objc2_foundation::{NSArray, NSDictionary, NSError, NSOperationQueue, NSPoint
 use raw_window_handle::HasWindowHandle;
 use tempfile::TempDir;
 
+use crate::numbers::DropNumber;
 use crate::{engine, native};
 
 /// What happens with promised photos.
@@ -27,10 +28,10 @@ pub enum Promised {
   Over(usize),
   /// They left it.
   Left,
-  /// They were dropped, and are being written. Later drops have higher numbers.
-  Dropped(u64),
+  /// They were dropped, and are being written.
+  Dropped(DropNumber),
   /// All of that drop were written, or couldn't be.
-  Written(u64, Result<Files>),
+  Written(DropNumber, Result<Files>),
 }
 
 /// The files of one drop, which are there as long as the folder is.
@@ -43,7 +44,7 @@ pub struct Files {
 struct Target {
   sender: UnboundedSender<Promised>,
   queue: Retained<NSOperationQueue>,
-  drops: Cell<u64>,
+  last_drop: Cell<DropNumber>,
   /// What the drag that's over the window would do.
   operation: Cell<NSDragOperation>,
 }
@@ -84,8 +85,9 @@ define_class!(
     #[unsafe(method(performDragOperation:))]
     fn perform_drag_operation(&self, info: &ProtocolObject<dyn NSDraggingInfo>) -> bool {
       let target = self.ivars();
-      let drop = target.drops.get() + 1;
-      target.drops.set(drop);
+      let mut last = target.last_drop.get();
+      let drop = last.advance();
+      target.last_drop.set(drop);
       self.send(Promised::Dropped(drop));
       let sender = target.sender.clone();
       let written = move |files| {
@@ -122,7 +124,7 @@ pub fn accept(window: &impl HasWindowHandle) -> Result<UnboundedReceiver<Promise
   let view = PromiseView::alloc(mtm).set_ivars(Target {
     sender,
     queue: NSOperationQueue::new(),
-    drops: Cell::new(0),
+    last_drop: Cell::default(),
     operation: Cell::new(NSDragOperation::None),
   });
   let frame: NSRect = under.bounds();

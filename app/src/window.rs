@@ -32,6 +32,7 @@ use crate::folders::Place;
 use crate::group::Layer;
 use crate::layout::Layout;
 use crate::library::{ExportStatus, Library, ROW_HEIGHTS, Settings, Update};
+use crate::numbers::DropNumber;
 use crate::order::Order;
 use crate::photos_library::{self, is_library};
 use crate::promises::Promised;
@@ -209,7 +210,7 @@ pub struct SearchWindow {
   /// How many are that the other app only promises to write.
   promised: usize,
   /// The last drop of those.
-  awaited: u64,
+  awaited: DropNumber,
   /// Over the window while there are any. Tests' windows don't have one.
   pub drop_hint: Option<DropHint>,
 }
@@ -271,7 +272,7 @@ impl SearchWindow {
       grouping: Grouping::default(),
       dropping: Vec::new(),
       promised: 0,
-      awaited: 0,
+      awaited: DropNumber::default(),
       drop_hint: None,
     }
   }
@@ -2600,14 +2601,16 @@ mod tests {
     };
     hear(Promised::Over(1), cx);
     assert_eq!(window.read_with(cx, |this, _| this.promised), 1);
-    hear(Promised::Dropped(1), cx);
-    hear(Promised::Dropped(2), cx);
+    let mut last = DropNumber::default();
+    let drops = [last.advance(), last.advance(), last.advance()];
+    hear(Promised::Dropped(drops[0]), cx);
+    hear(Promised::Dropped(drops[1]), cx);
     assert_eq!(window.read_with(cx, |this, _| this.promised), 0);
     let (first, second) = (files(), files());
     let (photos, folder) = (second.photos.clone(), second.folder.path().to_path_buf());
     // The later drop is what counts, whichever is there first.
-    hear(Promised::Written(2, Ok(second)), cx);
-    hear(Promised::Written(1, Ok(first)), cx);
+    hear(Promised::Written(drops[1], Ok(second)), cx);
+    hear(Promised::Written(drops[0], Ok(first)), cx);
     assert_eq!(like(cx), Some(photos.clone()));
     // Words narrow it, and it's searched for again when the index changes.
     window.update_in(cx, |this, window, cx| {
@@ -2618,8 +2621,8 @@ mod tests {
     assert!(folder.exists());
     window.update_in(cx, |this, window, cx| this.search_like(None, window, cx));
     assert!(!folder.exists());
-    hear(Promised::Dropped(3), cx);
-    hear(Promised::Written(3, Err(anyhow::anyhow!("offline"))), cx);
+    hear(Promised::Dropped(drops[2]), cx);
+    hear(Promised::Written(drops[2], Err(anyhow::anyhow!("offline"))), cx);
     let status = window.read_with(cx, |this, cx| this.library.read(cx).export_status.clone().unwrap());
     assert!(status.is_done && status.text.contains("offline"));
   }

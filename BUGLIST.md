@@ -51,7 +51,8 @@ some of them. Take an item out, or check it off, in the commit that settles it.
 - [x] **A `GalleryId`** instead of an index (`View::Gallery`, the menus) or its name. Done. It isn't saved. What's searched
   for or exported is `Named` photos, which needn't be a gallery's.
 - [x] **Grouped results as an enum.** Done: `Found` is `Plain` photos or `Grouped` ones, each of which has a place.
-- [ ] **A number type for each kind of request**: searches, collections and copies are all `u64`.
+- [x] **A number type for each kind of request**: searches, collections and copies are all `u64`. Done, in `numbers.rs`,
+  also for drops of promised photos.
 - [ ] **`SourcePath` and `PhotoPath`.** Sources, folders and photos are all `String`, so swapping `from` and `to`, or a
   folder and its source, compiles. Last: it touches nearly every file and fixes nothing today.
 

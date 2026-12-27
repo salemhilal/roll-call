@@ -23,6 +23,7 @@ use crate::indexer::Message;
 use crate::missing;
 use crate::missing::Missing;
 use crate::native;
+use crate::numbers::{CopyNumber, GroupingNumber, SearchNumber, TurnNumber};
 use crate::order::{self, Order};
 use crate::status::{About, Activity, Status};
 use crate::thumbs::{self, Images, Shape};
@@ -129,8 +130,7 @@ pub enum Forgotten {
 
 /// A search for the search thread to run.
 pub struct Request {
-  /// Later searches have higher numbers.
-  number: u64,
+  number: SearchNumber,
   query: Query,
   checked: Vec<Source>,
   unchecked: Vec<Source>,
@@ -147,8 +147,7 @@ pub struct Request {
 
 /// Selects or a gallery, for the grouping thread to group.
 pub struct Collection {
-  /// Later ones have higher numbers.
-  number: u64,
+  number: GroupingNumber,
   photos: Vec<String>,
   layers: Vec<Layer>,
   turns: Arc<HashMap<String, Turns>>,
@@ -167,7 +166,7 @@ struct Known<'a> {
 /// Selects or a gallery, grouped like results. Its first photos count as the best matches.
 #[derive(Default)]
 struct Grouped {
-  number: u64,
+  number: GroupingNumber,
   photos: Vec<String>,
   layers: Vec<Layer>,
   /// What's known so far. It has the same photos, but may be grouped as before.
@@ -195,8 +194,7 @@ pub struct ExportStatus {
 
 /// Photos made ready for the clipboard.
 pub struct Copied {
-  /// Later ones have higher numbers.
-  number: u64,
+  number: CopyNumber,
   /// The clipboard's count when they were asked for.
   clipboard: isize,
   /// Has the files, until this is dropped.
@@ -231,13 +229,11 @@ impl EngineState {
 pub enum Update {
   Ready,
   Failed(anyhow::Error),
-  /// For the search with this number.
-  Results(u64, Result<Found, String>),
-  /// For the collection with this number.
-  Grouped(u64, Result<Found, String>),
+  Results(SearchNumber, Result<Found, String>),
+  Grouped(GroupingNumber, Result<Found, String>),
   Catalog(String, anyhow::Result<Arc<Catalog>>),
   /// How well the photos that this search may show match it.
-  Scores(u64, HashMap<String, f32>),
+  Scores(SearchNumber, HashMap<String, f32>),
   /// For photos measured since the last ones.
   Shapes(Vec<(String, Shape)>),
   /// These photos changed after they were read for the window. Their shapes now follow, for those that can be read.
@@ -293,7 +289,7 @@ pub struct Library {
   retries: Option<mpsc::Sender<()>>,
   datadir: PathBuf,
   pub query: Query,
-  search_number: u64,
+  search_number: SearchNumber,
   /// The results.
   found: Found,
   /// The search that found them.
@@ -313,7 +309,7 @@ pub struct Library {
   exports: usize,
   /// Someone wants to quit whatever is going on.
   is_quitting: bool,
-  copies: u64,
+  copy_number: CopyNumber,
   /// What was copied last, and before that, which an app may still be reading.
   copied: VecDeque<Copied>,
   /// Files another app wrote for the current search, for photos dropped here.
@@ -325,8 +321,8 @@ pub struct Library {
   turns_file: PathBuf,
   /// The same for photos that nobody turned, but that the indexer found to need it.
   found_turns: HashMap<String, Turns>,
-  /// How often photos were turned, to tell when that's over.
-  turned: u64,
+  /// To tell when turning photos is over.
+  turn_number: TurnNumber,
   /// Photos being measured, or that can't be.
   measuring: HashSet<String>,
   /// Photos at the grid's two sizes, and at the window's.
@@ -336,7 +332,7 @@ pub struct Library {
   searches: mpsc::Sender<Request>,
   /// The collection last shown while there were layers.
   grouped: Grouped,
-  collection_number: u64,
+  grouping_number: GroupingNumber,
   /// To the thread that groups those.
   groups: Option<mpsc::Sender<Collection>>,
   pub updates: UnboundedSender<Update>,
@@ -771,7 +767,7 @@ impl Library {
       turns: store::load(&turns_file)?,
       turns_file,
       found_turns: HashMap::new(),
-      turned: 0,
+      turn_number: TurnNumber::default(),
       queue: VecDeque::new(),
       indexing: None,
       moves: VecDeque::new(),
@@ -789,7 +785,7 @@ impl Library {
       retries: None,
       datadir: datadir.to_path_buf(),
       query: Query::default(),
-      search_number: 0,
+      search_number: SearchNumber::default(),
       found: Found::default(),
       results_query: Query::default(),
       results_order: settings.order,
@@ -802,7 +798,7 @@ impl Library {
       export_status: None,
       exports: 0,
       is_quitting: false,
-      copies: 0,
+      copy_number: CopyNumber::default(),
       copied: VecDeque::new(),
       dropped: None,
       scores: HashMap::new(),
@@ -815,7 +811,7 @@ impl Library {
       full: Images::new(FULL_PIXELS, 4),
       searches,
       grouped: Grouped::default(),
-      collection_number: 0,
+      grouping_number: GroupingNumber::default(),
       groups: None,
       updates,
     })
@@ -922,11 +918,10 @@ impl Library {
     if !is_same {
       self.grouped.change(photos);
     }
-    self.collection_number += 1;
-    self.grouped.number = self.collection_number;
+    self.grouped.number = self.grouping_number.advance();
     self.grouped.layers = layers.clone();
     let collection = Collection {
-      number: self.collection_number,
+      number: self.grouped.number,
       photos: photos.to_vec(),
       layers: layers.clone(),
       turns: self.all_turns(),
@@ -1022,8 +1017,7 @@ impl Library {
 
   /// Has the indexer learn from the photos that were turned, once that's over.
   fn learn_soon(&mut self, photos: &[String], cx: &mut Context<Self>) {
-    self.turned += 1;
-    let turned = self.turned;
+    let number = self.turn_number.advance();
     let sources = self
       .sources
       .iter()
@@ -1033,7 +1027,7 @@ impl Library {
       cx.background_executor().timer(LEARNED_AFTER).await;
       let _ = this.update(cx, |this, cx| {
         // The last one is enough: the indexer reads all turns, whichever source it's on.
-        if this.turned == turned
+        if this.turn_number == number
           && let Some(source) = sources.into_iter().find(|source| !this.is_missing(source))
         {
           this.recheck(source);
@@ -1282,8 +1276,7 @@ impl Library {
     if photos.is_empty() {
       return;
     }
-    self.copies += 1;
-    let (number, clipboard) = (self.copies, native::clipboard_count());
+    let (number, clipboard) = (self.copy_number.advance(), native::clipboard_count());
     let (photos, updates) = (self.with_turns(photos), self.updates.clone());
     let progress = move |done, count| ExportStatus {
       text: format!("copying {done}/{count}"),
@@ -1326,7 +1319,7 @@ impl Library {
 
   /// Puts them on the clipboard, unless something newer is there or on its way.
   fn finish_copy(&mut self, copied: Copied, cx: &mut Context<Self>) {
-    if copied.number != self.copies {
+    if copied.number != self.copy_number {
       return;
     }
     if copied.clipboard != native::clipboard_count() {
@@ -1571,7 +1564,7 @@ impl Library {
       self.dropped = None;
     }
     self.query = query;
-    self.search_number += 1;
+    self.search_number.advance();
     let request = self.request();
     if request.query.is_empty() || request.checked.is_empty() {
       self.found = Found::default();
