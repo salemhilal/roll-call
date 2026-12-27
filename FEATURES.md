@@ -14,6 +14,7 @@ A line covers what it says, not everything around it. Change this file in the sa
 
 - By words
   - Finds the photos that best fit a description, as it's typed: rclip's own tests, in `vendor/rclip`; as it's typed, **by hand**
+  - While typing, only the newest search counts: `only_the_newest_request_counts`, `the_threads_answer_the_newest_request`\*
   - Letters that are shortcuts elsewhere only type in the search field: `typing_letters_that_are_shortcuts_only_searches`
   - Command-F goes to the search field and back, also from a gallery: `command_f_goes_to_the_search_field_and_back`, `command_f_comes_back_to_the_search_from_a_gallery`
 - By example

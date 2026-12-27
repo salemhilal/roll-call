@@ -15,6 +15,7 @@ mod layout;
 mod library;
 mod missing;
 mod native;
+mod newest;
 mod numbers;
 mod order;
 mod paths;

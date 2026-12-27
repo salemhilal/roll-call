@@ -23,6 +23,7 @@ use crate::indexer::Message;
 use crate::missing;
 use crate::missing::Missing;
 use crate::native;
+use crate::newest::Requests;
 use crate::numbers::{CopyNumber, GroupingNumber, SearchNumber, TurnNumber};
 use crate::order::{self, Order};
 use crate::paths::{Move, Photo, PhotoPath, SourcePath};
@@ -355,7 +356,7 @@ fn keep_opening<T>(
 }
 
 /// Keeps the models loaded, and runs the newest search asked for.
-fn search_thread(searches: mpsc::Receiver<Request>, retries: mpsc::Receiver<()>, updates: UnboundedSender<Update>) {
+fn search_thread(searches: Requests<Request>, retries: mpsc::Receiver<()>, updates: UnboundedSender<Update>) {
   let open = || {
     let engine = Engine::open()?;
     engine.model.load_text()?;
@@ -366,28 +367,18 @@ fn search_thread(searches: mpsc::Receiver<Request>, retries: mpsc::Receiver<()>,
   };
   let _ = updates.unbounded_send(Update::Ready);
   let mut measured = HashSet::new();
-  let mut newer = None;
-  while let Some(mut request) = newer.take().or_else(|| searches.recv().ok()) {
-    while let Ok(newer) = searches.try_recv() {
-      request = newer;
-    }
-    match search(&engine, &mut facts, &request, &searches, &updates, &mut measured) {
-      Ok(interrupted) => newer = interrupted,
-      Err(error) => {
-        let _ = updates.unbounded_send(Update::Results(request.number, Err(format!("{error:#}"))));
-      }
+  while let Some(request) = searches.next() {
+    let is_outdated = || searches.is_outdated();
+    if let Err(error) = search(&engine, &mut facts, &request, &is_outdated, &updates, &mut measured) {
+      let _ = updates.unbounded_send(Update::Results(request.number, Err(format!("{error:#}"))));
     }
   }
 }
 
 /// Groups the newest collection asked for. It's a thread of its own, so as not to hold up searches or wait for them.
-fn grouping_thread(collections: mpsc::Receiver<Collection>, updates: UnboundedSender<Update>) {
+fn grouping_thread(collections: Requests<Collection>, updates: UnboundedSender<Update>) {
   let mut opened = None;
-  let mut newer = None;
-  while let Some(mut collection) = newer.take().or_else(|| collections.recv().ok()) {
-    while let Ok(newer) = collections.try_recv() {
-      collection = newer;
-    }
+  while let Some(collection) = collections.next() {
     let number = collection.number;
     let grouped = (|| {
       let (db, facts) = match &mut opened {
@@ -403,30 +394,28 @@ fn grouping_thread(collections: mpsc::Receiver<Collection>, updates: UnboundedSe
         facts,
         turns: &turns,
       };
-      arrange(&mut known, photos, Order::Match, &layers, &collections, &mut |_| {})
+      let is_outdated = || collections.is_outdated();
+      arrange(&mut known, photos, Order::Match, &layers, &is_outdated, &mut |_| {})
     })();
     let grouped = match grouped {
-      Ok(Ok(found)) => Ok(found),
-      Ok(Err(interrupted)) => {
-        newer = Some(interrupted);
-        continue;
-      }
+      Ok(Some(found)) => Ok(found),
+      Ok(None) => continue,
       Err(error) => Err(format!("{error:#}")),
     };
     let _ = updates.unbounded_send(Update::Grouped(number, grouped));
   }
 }
 
-/// Runs a search and reports the results: first those a window shows, then all of them. Returns a newer search if one
-/// was asked for in the meantime, and leaves this one unfinished.
+/// Runs a search and reports the results: first those a window shows, then all of them. Leaves it
+/// unfinished once it's outdated.
 fn search(
   engine: &Engine,
   facts: &mut FactsDb,
   request: &Request,
-  searches: &mpsc::Receiver<Request>,
+  is_outdated: &dyn Fn() -> bool,
   updates: &UnboundedSender<Update>,
   measured: &mut HashSet<PhotoPath>,
-) -> anyhow::Result<Option<Request>> {
+) -> anyhow::Result<()> {
   let start = Instant::now();
   let turned = |photo: &Photo| request.turns.get(photo).copied().unwrap_or_default();
   let filtering = request.hide_blank || request.hide_duplicates;
@@ -465,11 +454,11 @@ fn search(
       ranked,
       order,
       layers,
-      searches,
+      is_outdated,
       &mut early,
     )? {
-      Ok(found) => found,
-      Err(newer) => return Ok(Some(newer)),
+      Some(found) => found,
+      None => return Ok(()),
     };
     ranked = found.photos().to_vec();
   }
@@ -477,10 +466,8 @@ fn search(
   // In another order, the first ones aren't known before all are.
   let mut shown = request.order != Order::Match || !request.layers.is_empty();
   for (index, photos) in ranked.chunks(FIRST_SHOWN).enumerate() {
-    if index > 0
-      && let Ok(newer) = searches.try_recv()
-    {
-      return Ok(Some(newer));
+    if index > 0 && is_outdated() {
+      return Ok(());
     }
     // The shapes come first, so that what's on screen doesn't shift once it's there.
     if filtering {
@@ -524,7 +511,7 @@ fn search(
   }
   if filtering || ranked.is_empty() {
     picker.photos.truncate(request.limit);
-    match arrange(
+    if let Some(found) = arrange(
       &mut Known {
         db: &engine.db,
         facts,
@@ -534,26 +521,25 @@ fn search(
       picker.photos,
       order,
       layers,
-      searches,
+      is_outdated,
       &mut early,
     )? {
-      Ok(found) => report(found)?,
-      Err(newer) => return Ok(Some(newer)),
+      report(found)?;
     }
   }
-  Ok(None)
+  Ok(())
 }
 
 /// Groups the photos, best match first, and puts them in the order asked for. If that takes long, `early` gets them as
-/// they are, once. Returns a newer request if there was one in the meantime.
-fn arrange<T>(
+/// they are, once. Nothing once it's outdated.
+fn arrange(
   known: &mut Known,
   photos: Vec<PhotoPath>,
   order: Order,
   layers: &[Layer],
-  requests: &mpsc::Receiver<T>,
+  is_outdated: &dyn Fn() -> bool,
   early: &mut dyn FnMut(&[PhotoPath]),
-) -> anyhow::Result<Result<Found, T>> {
+) -> anyhow::Result<Option<Found>> {
   let start = Instant::now();
   let mut shown = photos.is_empty();
   if order == Order::Similar && photos.len() > order::MANY {
@@ -561,59 +547,48 @@ fn arrange<T>(
     early(&photos);
   }
   let Some(first) = layers.first() else {
-    return Ok(put_in_order(known, photos, order, requests)?.map(Found::from));
+    return Ok(put_in_order(known, photos, order, is_outdated)?.map(Found::from));
   };
 
-  let mut newer = None;
   let mut stop = || {
     if !shown && start.elapsed() > SOON {
       shown = true;
       early(&photos);
     }
-    newer = requests.try_recv().ok();
-    newer.is_some()
+    is_outdated()
   };
-  let grouped = (|| -> anyhow::Result<Option<_>> {
-    let Some(features) = features(known, &photos, first.by, &mut stop)? else {
+  let Some(features) = features(known, &photos, first.by, &mut stop)? else {
+    return Ok(None);
+  };
+  let Some(stacks) = group::group(&features, *first, &mut stop) else {
+    return Ok(None);
+  };
+
+  let named = |photos: &[PhotoPath], examples: Option<[Example; 2]>| {
+    examples.map(|ends| ends.map(|(percent, a, b)| (percent, photos[a].clone(), photos[b].clone())))
+  };
+  let mut examples = vec![named(&photos, group::examples(&features, *first))];
+  // Of each stack, the best match counts.
+  let tops: Vec<PhotoPath> = stacks.iter().map(|stack| photos[stack[0]].clone()).collect();
+  let mut groups = Vec::new();
+  if let Some(second) = layers.get(1) {
+    let Some(features) = self::features(known, &tops, second.by, &mut stop)? else {
       return Ok(None);
     };
-    let Some(stacks) = group::group(&features, *first, &mut stop) else {
+    let Some(found) = group::group(&features, *second, &mut stop) else {
       return Ok(None);
     };
-    let named = |photos: &[PhotoPath], examples: Option<[Example; 2]>| {
-      examples.map(|ends| ends.map(|(percent, a, b)| (percent, photos[a].clone(), photos[b].clone())))
-    };
-    let mut examples = vec![named(&photos, group::examples(&features, *first))];
-    // Of each stack, the best match counts.
-    let tops: Vec<PhotoPath> = stacks.iter().map(|stack| photos[stack[0]].clone()).collect();
-    let mut groups = Vec::new();
-    if let Some(second) = layers.get(1) {
-      let Some(features) = self::features(known, &tops, second.by, &mut stop)? else {
-        return Ok(None);
-      };
-      let Some(found) = group::group(&features, *second, &mut stop) else {
-        return Ok(None);
-      };
-      groups = found;
-      examples.push(named(&tops, group::examples(&features, *second)));
-    }
-    Ok(Some((stacks, tops, groups, examples)))
-  })()?;
-  let Some((stacks, tops, groups, examples)) = grouped else {
-    return Ok(match newer {
-      Some(newer) => Err(newer),
-      None => Ok(photos.into()),
-    });
-  };
-  let ordered = match put_in_order(known, tops.clone(), order, requests)? {
-    Ok(ordered) => ordered,
-    Err(newer) => return Ok(Err(newer)),
+    groups = found;
+    examples.push(named(&tops, group::examples(&features, *second)));
+  }
+  let Some(ordered) = put_in_order(known, tops.clone(), order, is_outdated)? else {
+    return Ok(None);
   };
   let index: HashMap<&PhotoPath, usize> = tops.iter().zip(0..).collect();
   let order: Vec<usize> = ordered.iter().map(|photo| index[photo]).collect();
   let placed = group::arrange(&stacks, &groups, &order).into_iter();
   let placed = placed.map(|(index, place)| (photos[index].clone(), place)).collect();
-  Ok(Ok(Found::grouped(placed, Some(examples))))
+  Ok(Some(Found::grouped(placed, Some(examples))))
 }
 
 /// What the photos are compared by, or nothing once `stop` says so.
@@ -649,34 +624,25 @@ fn features(
   Ok(Some(features))
 }
 
-/// The photos, best match first, in another order, or a newer request if there was one in the meantime.
-fn put_in_order<T>(
+/// The photos, best match first, in another order. Nothing once it's outdated.
+fn put_in_order(
   known: &Known,
   photos: Vec<PhotoPath>,
   order: Order,
-  requests: &mpsc::Receiver<T>,
-) -> anyhow::Result<Result<Vec<PhotoPath>, T>> {
+  is_outdated: &dyn Fn() -> bool,
+) -> anyhow::Result<Option<Vec<PhotoPath>>> {
   Ok(match order {
-    Order::Match => Ok(photos),
+    Order::Match => Some(photos),
     Order::Folder => {
       let shown = |photo: &Photo| {
         let source = known.sources.iter().find(|source| source.contains(photo));
         source.map_or(photo.as_str(), |source| source.shown(photo)).to_string()
       };
-      Ok(order::by_folder(photos, shown))
+      Some(order::by_folder(photos, shown))
     }
     Order::Similar => {
-      let mut newer = None;
-      let stop = || {
-        newer = requests.try_recv().ok();
-        newer.is_some()
-      };
-      let order = order::by_likeness(engine::features(known.db, &photos)?, stop);
-      match (order, newer) {
-        (Some(order), _) => Ok(order.into_iter().map(|index| photos[index].clone()).collect()),
-        (None, Some(newer)) => Err(newer),
-        (None, None) => Ok(photos),
-      }
+      let order = order::by_likeness(engine::features(known.db, &photos)?, is_outdated);
+      order.map(|order| order.into_iter().map(|index| photos[index].clone()).collect())
     }
   })
 }
@@ -726,14 +692,14 @@ impl Library {
     let (groups, collections) = mpsc::channel();
     library.groups = Some(groups);
     let grouped = updates.clone();
-    std::thread::spawn(move || grouping_thread(collections, grouped));
+    std::thread::spawn(move || grouping_thread(Requests::new(collections), grouped));
     library.watcher = Some(Watch::start(engine::datadir()?, updates.clone()));
     library.watch();
     let found = updates.clone();
     std::thread::spawn(move || report_turns(&found));
     let (retries, retries_rx) = mpsc::channel();
     library.retries = Some(retries);
-    std::thread::spawn(move || search_thread(searches_rx, retries_rx, updates));
+    std::thread::spawn(move || search_thread(Requests::new(searches_rx), retries_rx, updates));
     Ok(cx.new(|cx| {
       Self::listen(received, cx);
       Self::check_regularly(cx);
@@ -2227,6 +2193,66 @@ mod tests {
       assert_eq!(status(cx), ("downloading model, about 1 GB".into(), false));
     }
     assert_eq!(thread.join().unwrap(), Some(()));
+  }
+
+  /// `RCLIP_MAC_DATADIR=… cargo test -- --ignored the_threads_answer`, with an index of a few photos.
+  #[test]
+  #[ignore = "needs the models and an index"]
+  fn the_threads_answer_the_newest_request() {
+    let layer = Layer {
+      by: Likeness::Anything,
+      least: 80,
+      most: 100,
+    };
+    let mut library = Library::load(&engine::datadir().unwrap(), mpsc::channel().0, unbounded().0).unwrap();
+    library.query.text = "a landscape".into();
+    // The threads end once there's nothing more to come.
+    let answers = |received: UnboundedReceiver<Update>| ::futures::executor::block_on(received.collect::<Vec<_>>());
+    let (updates, received) = unbounded();
+    let (searches, searches_rx) = mpsc::channel();
+    let (_, retries) = mpsc::channel();
+    for (layers, order) in [
+      (vec![], Order::Match),
+      (vec![layer], Order::Folder),
+      (vec![layer], Order::Similar),
+    ] {
+      library.search_number.advance();
+      library.settings.layers = layers;
+      library.settings.order = order;
+      searches.send(library.request()).unwrap();
+    }
+    drop(searches);
+    search_thread(Requests::new(searches_rx), retries, updates);
+    let mut results = Vec::new();
+    for answer in answers(received) {
+      match answer {
+        Update::Results(number, found) => results.push((number, found.unwrap())),
+        Update::Failed(error) => panic!("{error:#}"),
+        _ => {}
+      }
+    }
+    let [(number, found)] = &results[..] else {
+      panic!("{} results", results.len())
+    };
+    assert!(*number == library.search_number && found.places().is_some() && found.photos().len() > 1);
+
+    let (updates, received) = unbounded();
+    let (groups, collections) = mpsc::channel();
+    for _ in 0..3 {
+      let collection = Collection {
+        number: library.grouping_number.advance(),
+        photos: found.photos().to_vec(),
+        layers: vec![layer],
+        turns: library.all_turns(),
+      };
+      groups.send(collection).unwrap();
+    }
+    drop(groups);
+    grouping_thread(Requests::new(collections), updates);
+    let [Update::Grouped(number, Ok(grouped))] = &answers(received)[..] else {
+      panic!("not one answer")
+    };
+    assert!(*number == library.grouping_number && grouped.photos().len() == found.photos().len());
   }
 
   #[::gpui::test]
