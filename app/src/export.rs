@@ -5,6 +5,7 @@ use std::path::{Path, PathBuf};
 use anyhow::{Context, Result, bail};
 use serde::{Deserialize, Serialize};
 
+use crate::paths::PhotoPath;
 use crate::thumbs;
 use crate::turns::Turns;
 
@@ -38,7 +39,7 @@ pub struct Exported {
 /// A photo to export.
 #[derive(Clone, Debug)]
 pub struct Item {
-  pub photo: String,
+  pub photo: PhotoPath,
   /// How far it's turned, which only JPEGs are: copies are the files as they are.
   pub turns: Turns,
   /// What to call its file.
@@ -79,7 +80,7 @@ fn create(folder: &Path) -> Result<PathBuf> {
 }
 
 fn save(item: &Item, folder: &Path, options: Options) -> Result<PathBuf> {
-  let photo = Path::new(&item.photo);
+  let photo: &Path = item.photo.as_ref();
   let mut name = PathBuf::from(&item.name);
   if options.jpeg {
     name.set_extension("jpg");
@@ -129,7 +130,11 @@ mod tests {
 
   fn item(photo: String, turns: Turns) -> Item {
     let name = photo.rsplit('/').next().unwrap().to_string();
-    Item { photo, turns, name }
+    Item {
+      photo: photo.into(),
+      turns,
+      name,
+    }
   }
 
   #[test]

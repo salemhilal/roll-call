@@ -113,8 +113,8 @@ pub fn held_quits() -> Result<UnboundedReceiver<()>> {
 }
 
 /// Shows the files in Finder.
-pub fn reveal(paths: &[String]) {
-  let url = |path: &String| NSURL::fileURLWithPath(&NSString::from_str(path));
+pub fn reveal(paths: &[impl AsRef<str>]) {
+  let url = |path: &_| NSURL::fileURLWithPath(&NSString::from_str(AsRef::<str>::as_ref(path)));
   let urls: Vec<_> = paths.iter().map(url).collect();
   NSWorkspace::sharedWorkspace().activateFileViewerSelectingURLs(&NSArray::from_retained_slice(&urls));
 }
@@ -125,7 +125,7 @@ pub fn open_folder(path: &str) {
     // Unlike opening its URL, this never launches anything, even if the folder is an app or a library.
     NSWorkspace::sharedWorkspace().selectFile_inFileViewerRootedAtPath(None, &NSString::from_str(path));
   } else {
-    reveal(&[path.to_string()]);
+    reveal(&[path]);
   }
 }
 

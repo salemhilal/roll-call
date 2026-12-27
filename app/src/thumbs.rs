@@ -21,6 +21,7 @@ use objc2_image_io::{
 };
 
 use crate::facts::Version;
+use crate::paths::{Photo, PhotoPath};
 use crate::turns::Turns;
 use crate::upright::Tag;
 
@@ -28,7 +29,7 @@ use crate::upright::Tag;
 pub struct Images {
   pixels: usize,
   capacity: usize,
-  entries: HashMap<String, Entry>,
+  entries: HashMap<PhotoPath, Entry>,
   uses: u64,
   /// `uses` when the window last began drawing.
   frame: u64,
@@ -61,18 +62,18 @@ impl Images {
   /// there. `images` finds this cache in its owner.
   pub fn get<T: 'static>(
     &mut self,
-    path: &str,
+    photo: &Photo,
     turns: Turns,
     images: fn(&mut T) -> &mut Images,
     cx: &mut Context<T>,
   ) -> Option<Arc<RenderImage>> {
     self.uses += 1;
-    if let Some(entry) = self.entries.get_mut(path) {
+    if let Some(entry) = self.entries.get_mut(photo) {
       entry.used = self.uses;
       return entry.image.clone();
     }
     self.entries.insert(
-      path.to_string(),
+      photo.to_owned(),
       Entry {
         image: None,
         version: None,
@@ -82,19 +83,19 @@ impl Images {
       },
     );
     let began = self.uses;
-    let (path, pixels) = (path.to_string(), self.pixels);
-    let file = path.clone();
+    let (photo, pixels) = (photo.to_owned(), self.pixels);
+    let file = photo.clone();
     let reading = cx.background_executor().spawn(async move {
       // First, so that a change in the meantime isn't missed.
       let version = Version::at(&file);
-      let image = load(Path::new(&file), pixels).map(|image| turned(image, turns));
+      let image = load(file.as_ref(), pixels).map(|image| turned(image, turns));
       (version, image)
     });
     cx.spawn(async move |owner, cx| {
       let (version, image) = reading.await;
       let _ = owner.update(cx, |owner, cx| {
         let cache = images(owner);
-        if let Some(entry) = cache.entries.get_mut(&path).filter(|entry| entry.began == began) {
+        if let Some(entry) = cache.entries.get_mut(&photo).filter(|entry| entry.began == began) {
           entry.version = version;
           // It may have been turned further in the meantime.
           entry.image = image.map(|image| turned(image, entry.turns - turns));
@@ -116,19 +117,19 @@ impl Images {
   }
 
   /// The photos that have been read, and the version of each.
-  pub fn versions(&self) -> impl Iterator<Item = (&String, Version)> {
+  pub fn versions(&self) -> impl Iterator<Item = (&PhotoPath, Version)> {
     let entries = self.entries.iter();
-    entries.filter_map(|(path, entry)| Some((path, entry.version?)))
+    entries.filter_map(|(photo, entry)| Some((photo, entry.version?)))
   }
 
   /// Forgets the photo, so that it's read again, and returns the image that is no longer drawn.
-  pub fn forget(&mut self, path: &str) -> Option<Arc<RenderImage>> {
-    self.entries.remove(path)?.image
+  pub fn forget(&mut self, photo: &Photo) -> Option<Arc<RenderImage>> {
+    self.entries.remove(photo)?.image
   }
 
   /// Turns the photo, if it's here, and returns the image that is no longer drawn.
-  pub fn turn(&mut self, path: &str, turns: Turns) -> Option<Arc<RenderImage>> {
-    let entry = self.entries.get_mut(path)?;
+  pub fn turn(&mut self, photo: &Photo, turns: Turns) -> Option<Arc<RenderImage>> {
+    let entry = self.entries.get_mut(photo)?;
     entry.turns = entry.turns + turns;
     let old = entry.image.take()?;
     entry.image = Some(turned(old.clone(), turns));
@@ -142,8 +143,8 @@ impl Images {
   }
 
   /// The photo, only if it's already here.
-  pub fn peek(&self, path: &str) -> Option<Arc<RenderImage>> {
-    self.entries.get(path)?.image.clone()
+  pub fn peek(&self, photo: &Photo) -> Option<Arc<RenderImage>> {
+    self.entries.get(photo)?.image.clone()
   }
 
   /// Forgets the photos used longest ago, past the capacity.
@@ -155,7 +156,7 @@ impl Images {
         .iter()
         .filter(|(_, entry)| entry.used <= self.frame)
         .min_by_key(|(_, entry)| entry.used)
-        .map(|(path, _)| path.clone())
+        .map(|(photo, _)| photo.clone())
       else {
         break;
       };
@@ -354,14 +355,14 @@ pub fn size(path: &Path) -> Option<(u32, u32)> {
 }
 
 /// The shape of each photo that can be read, on several threads: most of the time goes to waiting for the disk.
-pub fn shapes(photos: &[String]) -> Vec<(String, Shape)> {
-  let shape = |photo: &str| {
+pub fn shapes(photos: &[PhotoPath]) -> Vec<(PhotoPath, Shape)> {
+  let shape = |photo: &Photo| {
     // First, so that a change in the meantime isn't missed.
     let version = Version::at(photo)?;
-    let (width, height) = size(Path::new(photo))?;
+    let (width, height) = size(photo.as_ref())?;
     Some(Shape { width, height, version })
   };
-  let measure = |photos: &[String]| -> Vec<(String, Shape)> {
+  let measure = |photos: &[PhotoPath]| -> Vec<(PhotoPath, Shape)> {
     photos
       .iter()
       .filter_map(|photo| Some((photo.clone(), shape(photo)?)))

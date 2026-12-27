@@ -34,6 +34,7 @@ use crate::layout::Layout;
 use crate::library::{ExportStatus, Library, ROW_HEIGHTS, Settings, Update};
 use crate::numbers::DropNumber;
 use crate::order::Order;
+use crate::paths::{Move, Photo, PhotoPath, SourcePath};
 use crate::photos_library::{self, is_library};
 use crate::promises::Promised;
 use crate::style::{self, AMBER, BACK, BLUE, BLUE_BACK, DIM, EDGE, HOVER, INK, LINE, PANEL, TEXT, button, check, key};
@@ -104,11 +105,11 @@ struct DeleteGallery(GalleryId);
 /// Asks where this missing folder or catalog is now.
 #[derive(Clone, PartialEq, Debug, Action)]
 #[action(namespace = photos, no_json)]
-struct LocateSource(String);
+struct LocateSource(SourcePath);
 
 #[derive(Clone, PartialEq, Debug, Action)]
 #[action(namespace = photos, no_json)]
-struct RemoveSource(String);
+struct RemoveSource(SourcePath);
 
 #[derive(Clone, PartialEq, Debug, Action)]
 #[action(namespace = photos, no_json)]
@@ -188,7 +189,7 @@ pub struct SearchWindow {
   viewer: FocusHandle,
   viewing: bool,
   /// The photo that the viewer shows of the current tile's stack, and which of them it is, while it's in there.
-  inside: Option<(String, usize)>,
+  inside: Option<(PhotoPath, usize)>,
   view: View,
   /// The search view shows only results in this folder, if there is one. See `shown_folder`.
   folder: Option<Place>,
@@ -206,7 +207,7 @@ pub struct SearchWindow {
   moving_window: bool,
   grouping: Grouping,
   /// Photos that are being dragged over the window from another app.
-  dropping: Vec<String>,
+  dropping: Vec<PhotoPath>,
   /// How many are that the other app only promises to write.
   promised: usize,
   /// The last drop of those.
@@ -285,12 +286,12 @@ impl SearchWindow {
   }
 
   /// The photos in the grid. Those under others in closed stacks aren't.
-  fn photos<'a>(&self, cx: &'a App) -> Vec<&'a String> {
+  fn photos<'a>(&self, cx: &'a App) -> Vec<&'a PhotoPath> {
     self.tiles(cx).into_iter().map(|tile| tile.photo).collect()
   }
 
-  fn selected_photo(&self, cx: &App) -> Option<String> {
-    self.photos(cx).get(self.selected).map(|photo| photo.to_string())
+  fn selected_photo(&self, cx: &App) -> Option<PhotoPath> {
+    self.photos(cx).get(self.selected).map(|photo| (*photo).clone())
   }
 
   fn show(&mut self, view: View, cx: &mut Context<Self>) {
@@ -335,7 +336,7 @@ impl SearchWindow {
   }
 
   /// Adds the photos to Selects or, if they're all there, takes them out.
-  fn pick(&mut self, photos: &[String], window: &mut Window, cx: &mut Context<Self>) {
+  fn pick(&mut self, photos: &[PhotoPath], window: &mut Window, cx: &mut Context<Self>) {
     if photos.is_empty() {
       return;
     }
@@ -347,7 +348,7 @@ impl SearchWindow {
 
   fn remove_from_gallery(&mut self, window: &mut Window, cx: &mut Context<Self>) {
     let View::Gallery(id) = self.view else { return };
-    let photos: HashSet<String> = self.targets(cx).into_iter().collect();
+    let photos: HashSet<PhotoPath> = self.targets(cx).into_iter().collect();
     self.library.update(cx, |library, cx| {
       library.edit_collections(cx, |collections| {
         if let Some(gallery) = collections.gallery_mut(id) {
@@ -479,8 +480,8 @@ impl SearchWindow {
   }
 
   /// Asks where a missing folder or catalog is now.
-  fn locate_source(&mut self, source: String, window: &mut Window, cx: &mut Context<Self>) {
-    let is_file = is_catalog(&source);
+  fn locate_source(&mut self, source: SourcePath, window: &mut Window, cx: &mut Context<Self>) {
+    let is_file = is_catalog(source.as_str());
     let chosen = cx.prompt_for_paths(PathPromptOptions {
       files: is_file,
       directories: !is_file,
@@ -490,23 +491,26 @@ impl SearchWindow {
     let library = self.library.clone();
     cx.spawn_in(window, async move |_, cx| {
       let Ok(Ok(Some(paths))) = chosen.await else { return };
-      let Some(to) = paths.first().map(|path| path.to_string_lossy().into_owned()) else {
-        return;
+      let Some(to) = paths.first() else { return };
+      let change = Move {
+        from: source,
+        to: SourcePath::from(to.to_string_lossy().into_owned()),
       };
-      if is_file && !is_catalog(&to) || is_library(to.as_ref()) != is_library(source.as_ref()) {
+      let (from, to) = (&change.from, &change.to);
+      if is_file && !is_catalog(to.as_str()) || is_library(to.as_ref()) != is_library(from.as_ref()) {
         library.update(cx, |library, cx| {
           library.refuse(NOT_A_CATALOG.into(), cx);
         });
         return;
       }
-      let (from, there) = (source.clone(), to.clone());
+      let asked = change.clone();
       let is_same = cx
         .background_executor()
         .spawn(async move {
           if is_file {
             Ok(true)
           } else {
-            upkeep::is_same_folder(&from, &there)
+            upkeep::is_same_folder(&asked)
           }
         })
         .await;
@@ -520,10 +524,9 @@ impl SearchWindow {
         }
       };
       if !is_same {
-        let name = |path: &str| path.rsplit('/').next().unwrap_or_default().to_string();
         let answer = cx.prompt(
           PromptLevel::Warning,
-          &format!("Use “{}” for “{}”?", name(&to), name(&source)),
+          &format!("Use “{}” for “{}”?", file_name(to.as_str()), file_name(from.as_str())),
           Some("None of its photos were found there, so they would be dropped and the folder indexed from scratch."),
           &["Use It Anyway", "Cancel"],
         );
@@ -531,14 +534,14 @@ impl SearchWindow {
           return;
         }
       }
-      library.update(cx, |library, cx| library.relocate(source, to, cx));
+      library.update(cx, |library, cx| library.relocate(change, cx));
     })
     .detach();
   }
 
   /// What can be done with a folder in the sidebar, or with an added catalog. Only what was added can be removed.
   fn show_folder_menu(&self, place: Place, position: Point<Pixels>, window: &mut Window, cx: &mut Context<Self>) {
-    let is_source = place.folder == place.source;
+    let is_source = place.is_source();
     let library = self.library.read(cx);
     let can_locate = is_source && library.can_locate(&place.source);
     let can_open = !library.is_folder_missing(&place);
@@ -557,10 +560,10 @@ impl SearchWindow {
     }
     let library = self.library.read(cx);
     // A source that's in another one is unchecked or removed instead.
-    if !is_source && !library.folders.contains(&folder) {
+    if !is_source && !library.folders.iter().any(|source| *source == *folder) {
       menu = menu.menu("Ignore", Box::new(IgnoreFolder(folder)));
     }
-    let source = library.sources.iter().find(|source| source.path() == place.source);
+    let source = library.sources.iter().find(|source| *source.path() == place.source);
     let mut ignored = library.settings().ignored.iter();
     if is_source && source.is_some_and(|source| ignored.any(|folder| source.has_folder(folder))) {
       menu = menu.menu("Ignored Folders…", Box::new(ShowIgnored));
@@ -575,10 +578,10 @@ impl SearchWindow {
     menu.show(position, window, cx);
   }
 
-  fn remove_source(&mut self, source: String, window: &mut Window, cx: &mut Context<Self>) {
+  fn remove_source(&mut self, source: SourcePath, window: &mut Window, cx: &mut Context<Self>) {
     let answer = window.prompt(
       PromptLevel::Warning,
-      &format!("Remove “{}”?", file_name(&source)),
+      &format!("Remove “{}”?", file_name(source.as_str())),
       Some("Its photos stay where they are, and in your galleries. Adding it again means indexing it again."),
       &["Remove", "Cancel"],
       cx,
@@ -666,7 +669,7 @@ impl SearchWindow {
   fn drag_files(&mut self, files: &ExternalPaths, cx: &mut Context<Self>) {
     let is_photo = |file: &&str| rclip::walk::is_image(&file_name(file));
     let photos = files.paths().iter().filter_map(|file| file.to_str()).filter(is_photo);
-    let photos: Vec<String> = photos.map(str::to_string).collect();
+    let photos: Vec<PhotoPath> = photos.map(PhotoPath::from).collect();
     if self.dropping != photos {
       self.dropping = photos;
       cx.notify();
@@ -731,13 +734,13 @@ impl SearchWindow {
   /// Searches for photos like these, from the folder if that was made for them.
   fn search_like_photos(
     &mut self,
-    photos: Vec<String>,
+    photos: Vec<PhotoPath>,
     folder: Option<TempDir>,
     window: &mut Window,
     cx: &mut Context<Self>,
   ) {
     let name = match &photos[..] {
-      [photo] => file_name(photo).to_string(),
+      [photo] => file_name(photo.as_str()),
       photos => format!("{} photos", photos.len()),
     };
     self.viewing = false;
@@ -861,7 +864,11 @@ impl SearchWindow {
       .on_action(cx.listener(|this, _: &CopyPath, _, cx| {
         let photos = this.targets(cx);
         if !photos.is_empty() {
-          cx.write_to_clipboard(ClipboardItem::new_string(photos.join("\n")));
+          let paths: Vec<_> = photos.iter().map(|photo| photo.as_str()).collect();
+          cx.write_to_clipboard(ClipboardItem::new_string(paths.join(
+            "
+",
+          )));
         }
       }))
       .on_action(cx.listener(|this, _: &ShowInFinder, _, cx| {
@@ -1429,12 +1436,12 @@ impl SearchWindow {
     let inside = self.inside(cx);
     let is_inside = inside.is_some();
     let (photos, index) = inside.unwrap_or((photos, self.selected));
-    let photo = photos.get(index)?.to_string();
+    let photo = PhotoPath::clone(photos.get(index)?);
     let near = [index.checked_add(1), index.checked_sub(1)];
-    let near: Vec<String> = near
+    let near: Vec<PhotoPath> = near
       .into_iter()
       .flatten()
-      .filter_map(|index| photos.get(index).map(|photo| photo.to_string()))
+      .filter_map(|index| photos.get(index).map(|photo| PhotoPath::clone(photo)))
       .collect();
     // Until the photo has been read, its thumbnail stands in. Never another photo.
     let image = self.library.update(cx, |library, cx| {
@@ -1592,7 +1599,7 @@ impl SearchWindow {
     Some(Self::photo_actions(viewer, cx))
   }
 
-  fn score(&self, photo: &str, cx: &App) -> Option<String> {
+  fn score(&self, photo: &Photo, cx: &App) -> Option<String> {
     let score = self
       .library
       .read(cx)
@@ -1785,7 +1792,7 @@ fn label(text: impl Into<SharedString>) -> impl Fn(&mut Window, &mut App) -> Any
 }
 
 /// How many of the group's photos come before this one.
-fn photos_before(photos: &[&String], index: usize, group: &HashSet<String>) -> usize {
+fn photos_before(photos: &[&PhotoPath], index: usize, group: &HashSet<PhotoPath>) -> usize {
   photos
     .iter()
     .take(index)
@@ -1999,7 +2006,7 @@ mod tests {
     std::fs::write(directory.path().join("folders.json"), r#"["/photos", "/other"]"#).unwrap();
     let (updates, _) = futures::channel::mpsc::unbounded();
     let mut library = Library::load(directory.path(), searches, updates).unwrap();
-    library.set_found((1..=5).map(|n| format!("/photos/{n}.jpg")).collect::<Vec<_>>());
+    library.set_found((1..=5).map(photo).collect::<Vec<_>>());
     let library = cx.new(|_| library);
     let (window, cx) = cx.add_window_view(|window, cx| SearchWindow::new(library, window, cx));
     window.update_in(cx, |this, window, cx| window.focus(&this.photos_focus, cx));
@@ -2012,7 +2019,7 @@ mod tests {
     let (window, _directory, cx) = open(cx);
     window.update(cx, |this, cx| {
       this.library.update(cx, |library, cx| {
-        library.set_found((100..300).map(|n| format!("/photos/{n}/a.jpg")).collect::<Vec<_>>());
+        library.set_found((100..300).map(|n| photo(format!("{n}/a"))).collect::<Vec<_>>());
         cx.notify();
       })
     });
@@ -2043,7 +2050,7 @@ mod tests {
   fn another_order_keeps_the_selection_in_view(cx: &mut ::gpui::TestAppContext) {
     let (window, _directory, cx) = open(cx);
     let set_results = |order: Order, count: std::ops::RangeInclusive<usize>, cx: &mut ::gpui::VisualTestContext| {
-      let mut results: Vec<String> = count.map(|n| format!("/photos/{n}.jpg")).collect();
+      let mut results: Vec<_> = count.map(photo).collect();
       if order == Order::Folder {
         results.reverse();
       }
@@ -2062,10 +2069,14 @@ mod tests {
     assert_eq!(window.read_with(cx, |this, _| this.grid.scroll.offset().y), px(0.0));
     set_results(Order::Folder, 1..=200, cx);
     window.read_with(cx, |this, cx| {
-      assert_eq!(this.selected_photo(cx).as_deref(), Some("/photos/3.jpg"));
+      assert_eq!(this.selected_photo(cx), Some(photo(3)));
       assert_eq!(this.selected, 197);
       assert!(this.grid.scroll.offset().y < px(-500.0));
     });
+  }
+
+  fn photo(name: impl std::fmt::Display) -> PhotoPath {
+    format!("/photos/{name}.jpg").into()
   }
 
   /// The first gallery.
@@ -2189,10 +2200,7 @@ mod tests {
     cx.simulate_click(circle, Modifiers::default());
     cx.run_until_parked();
     window.read_with(cx, |window, cx| {
-      assert_eq!(
-        window.library.read(cx).collections.selects,
-        [format!("/photos/{index}.jpg")]
-      );
+      assert_eq!(window.library.read(cx).collections.selects, [photo(index)]);
       assert_eq!(window.selected, index);
       assert_eq!(offset(window), before);
     });
@@ -2220,7 +2228,7 @@ mod tests {
   fn many(window: &Entity<SearchWindow>, cx: &mut ::gpui::VisualTestContext) {
     window.update(cx, |this, cx| {
       this.library.update(cx, |library, _| {
-        library.set_found((0..400).map(|n| format!("/photos/{n}.jpg")).collect::<Vec<_>>())
+        library.set_found((0..400).map(photo).collect::<Vec<_>>())
       });
       cx.notify();
     });
@@ -2250,7 +2258,7 @@ mod tests {
 
   fn selected(window: &Entity<SearchWindow>, cx: &mut ::gpui::VisualTestContext) -> Vec<String> {
     window.read_with(cx, |this, cx| {
-      let name = |photo: &String| file_name(photo).replace(".jpg", "");
+      let name = |photo: &PhotoPath| file_name(photo.as_str()).replace(".jpg", "");
       this.targets(cx).iter().map(name).collect()
     })
   }
@@ -2270,7 +2278,7 @@ mod tests {
     window.update_in(cx, |this, window, cx| {
       this.library.update(cx, |library, cx| {
         let results = ["/photos/a/1.jpg", "/photos/b/2.jpg", "/photos/a/c/3.jpg"];
-        library.set_found(results.map(String::from).to_vec());
+        library.set_found(results.map(PhotoPath::from).to_vec());
         cx.notify();
       });
       this.show_folder(Some(place("/photos/a")), window, cx);
@@ -2280,7 +2288,7 @@ mod tests {
     window.update(cx, |this, cx| {
       assert_eq!(this.library.read(cx).collections.selects, ["/photos/a/c/3.jpg"]);
       this.library.update(cx, |library, cx| {
-        library.set_found(vec!["/photos/b/2.jpg".to_string()]);
+        library.set_found(vec![photo("b/2")]);
         cx.notify();
       });
     });
@@ -2288,9 +2296,9 @@ mod tests {
     window.read_with(cx, |this, cx| assert_eq!(this.shown_folder(cx), Some(place("/photos"))));
     // Once there are results in it again, it's back.
     window.update(cx, |this, cx| {
-      this.library.update(cx, |library, _| {
-        library.set_found(["/photos/b/2.jpg", "/photos/a/1.jpg"].map(String::from).to_vec())
-      });
+      this
+        .library
+        .update(cx, |library, _| library.set_found(["b/2", "a/1"].map(photo).to_vec()));
       assert_eq!(this.photos(cx), ["/photos/a/1.jpg"]);
     });
   }
@@ -2385,7 +2393,7 @@ mod tests {
     let mut find = |photos: &[&str], query: &str| {
       window.update(cx, |this, cx| {
         this.library.update(cx, |library, cx| {
-          library.set_found(photos.iter().map(|photo| photo.to_string()).collect::<Vec<_>>());
+          library.set_found(photos.iter().map(|photo| PhotoPath::from(*photo)).collect::<Vec<_>>());
           library.results_query = Query {
             text: query.into(),
             like: None,
@@ -2426,7 +2434,7 @@ mod tests {
           height: 10,
           version,
         };
-        let portraits = (0..400).map(|n| (format!("/photos/{n}.jpg"), portrait)).collect();
+        let portraits = (0..400).map(|n| (photo(n), portrait)).collect();
         library.apply(crate::library::Update::Shapes(portraits), cx);
       });
     });
@@ -2572,7 +2580,7 @@ mod tests {
     let gallery = |name: &str, photos: &[&str]| {
       Some(Named {
         name: name.into(),
-        photos: photos.iter().map(|photo| photo.to_string()).collect(),
+        photos: photos.iter().map(|photo| PhotoPath::from(*photo)).collect(),
       })
     };
     assert_eq!(drop(&["/elsewhere/a.JPG"], cx), gallery("a.JPG", &["/elsewhere/a.JPG"]));
@@ -2592,7 +2600,7 @@ mod tests {
     };
     let files = || {
       let folder = tempfile::tempdir().unwrap();
-      let photos = vec![folder.path().join("a.png").to_str().unwrap().to_string()];
+      let photos = vec![folder.path().join("a.png").to_str().unwrap().into()];
       Files { photos, folder }
     };
     let like = |cx: &mut ::gpui::VisualTestContext| {
@@ -2630,14 +2638,14 @@ mod tests {
   #[::gpui::test]
   fn turning_a_photo_is_remembered_and_changes_its_shape(cx: &mut ::gpui::TestAppContext) {
     let (window, directory, cx) = open(cx);
-    let turns = || -> std::collections::HashMap<String, Turns> {
+    let turns = || -> std::collections::HashMap<PhotoPath, Turns> {
       crate::store::load(&directory.path().join("turns.json")).unwrap()
     };
     cx.simulate_keystrokes("right space cmd-[");
-    assert_eq!(turns(), [("/photos/2.jpg".to_string(), Turns::Thrice)].into());
+    assert_eq!(turns(), [(photo(2), Turns::Thrice)].into());
     window.read_with(cx, |this, cx| {
-      assert_eq!(this.library.read(cx).aspect("/photos/2.jpg"), 1.0 / 1.5);
-      assert_eq!(this.library.read(cx).aspect("/photos/1.jpg"), 1.5);
+      assert_eq!(this.library.read(cx).aspect(&photo(2)), 1.0 / 1.5);
+      assert_eq!(this.library.read(cx).aspect(&photo(1)), 1.5);
     });
     cx.simulate_keystrokes("cmd-]");
     assert!(turns().is_empty());
@@ -2664,7 +2672,7 @@ mod tests {
     });
     window.update(cx, |this, cx| {
       this.library.update(cx, |library, cx| {
-        let photos = photos.map(|photo| format!("/photos/{photo}.jpg"));
+        let photos = photos.map(photo);
         library.set_found(Found::grouped(photos.into_iter().zip(places).collect(), None));
         cx.notify();
       })
@@ -2676,7 +2684,7 @@ mod tests {
   fn shown(window: &Entity<SearchWindow>, cx: &mut ::gpui::VisualTestContext) -> String {
     cx.run_until_parked();
     window.read_with(cx, |this, cx| {
-      let name = |photo: &String| file_name(photo).replace(".jpg", "");
+      let name = |photo: &PhotoPath| file_name(photo.as_str()).replace(".jpg", "");
       this.photos(cx).into_iter().map(name).collect()
     })
   }
@@ -2684,7 +2692,7 @@ mod tests {
   fn targets(window: &Entity<SearchWindow>, cx: &mut ::gpui::VisualTestContext) -> String {
     cx.run_until_parked();
     window.read_with(cx, |this, cx| {
-      let name = |photo: &String| file_name(photo).replace(".jpg", "");
+      let name = |photo: &PhotoPath| file_name(photo.as_str()).replace(".jpg", "");
       this.targets(cx).iter().map(name).collect()
     })
   }
@@ -2790,7 +2798,7 @@ mod tests {
   #[::gpui::test]
   fn galleries_are_grouped_like_results(cx: &mut ::gpui::TestAppContext) {
     let (window, _directory, cx) = open(cx);
-    let photos = |names: &str| -> Vec<String> { names.chars().map(|name| format!("/photos/{name}.jpg")).collect() };
+    let photos = |names: &str| -> Vec<PhotoPath> { names.chars().map(photo).collect() };
     window.update(cx, |this, cx| {
       this.library.update(cx, |library, cx| {
         library.edit_collections(cx, |collections| collections.add(&photos("12345"), None));
@@ -3065,9 +3073,9 @@ mod tests {
     let (window, _directory, cx) = open(cx);
     window.update(cx, |this, cx| {
       this.grid.finish_moving();
-      this.library.update(cx, |library, _| {
-        library.set_found([9, 1, 2, 5].map(|n| format!("/photos/{n}.jpg")).to_vec())
-      });
+      this
+        .library
+        .update(cx, |library, _| library.set_found([9, 1, 2, 5].map(photo).to_vec()));
       cx.notify();
     });
     cx.run_until_parked();
@@ -3207,12 +3215,12 @@ mod tests {
   fn copies_photos_from_the_grid_and_the_viewer(cx: &mut ::gpui::TestAppContext) {
     let (window, directory, cx) = open(cx);
     // 1.tga and 2.tga, two pixels each.
-    let photos: Vec<String> = (1..=2)
+    let photos: Vec<PhotoPath> = (1..=2)
       .map(|n| {
         let file = directory.path().join(format!("{n}.tga"));
         let header = [0, 0, 2, 0, 0, 0, 0, 0, 0, 0, 0, 0, 2, 0, 1, 0, 24, 0x20];
         std::fs::write(&file, [header.as_slice(), &[0, 0, 255, 255, 0, 0]].concat()).unwrap();
-        file.to_string_lossy().into_owned()
+        file.to_str().unwrap().into()
       })
       .collect();
     let (updates, mut received) = futures::channel::mpsc::unbounded();

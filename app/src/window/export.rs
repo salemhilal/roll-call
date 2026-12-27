@@ -46,9 +46,9 @@ impl SearchWindow {
   }
 
   /// What the choice does to some of the photos that may not be expected.
-  fn export_note(&self, photos: &[String], options: Options, cx: &App) -> Option<String> {
+  fn export_note(&self, photos: &[PhotoPath], options: Options, cx: &App) -> Option<String> {
     let library = self.library.read(cx);
-    let count = |is: &dyn Fn(&String) -> bool| photos.iter().filter(|photo| is(photo)).count();
+    let count = |is: &dyn Fn(&PhotoPath) -> bool| photos.iter().filter(|photo| is(photo)).count();
     if !options.jpeg {
       let turned = count(&|photo| library.turns(photo) != Turns::Zero);
       return (turned > 0).then(|| format!("{turned} rotated here, not in the file"));

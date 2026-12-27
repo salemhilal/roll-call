@@ -12,19 +12,20 @@ use crate::engine;
 use crate::facts::FactsDb;
 use crate::folders::{Source, contains, is_ignored};
 use crate::missing::is_missing;
+use crate::paths::{Move, Photo, PhotoPath, SourcePath, photos};
 use crate::photos_library::is_library;
 
 /// How many of a folder's photos to look for in the place it may have moved to.
 const LOOKED_FOR: usize = 200;
 
 /// Whether the photo was removed, rather than out of reach.
-fn is_gone(photo: &str) -> bool {
+fn is_gone(photo: &Photo) -> bool {
   let not_there = |error: std::io::Error| matches!(error.kind(), ErrorKind::NotFound | ErrorKind::NotADirectory);
   if !std::fs::symlink_metadata(photo).is_err_and(not_there) {
     return false;
   }
   // A link to a folder on an unplugged drive is still there, but leads nowhere.
-  let nearest = Path::new(photo)
+  let nearest = Path::new(photo.as_str())
     .ancestors()
     .skip(1)
     .find(|folder| std::fs::symlink_metadata(folder).is_ok());
@@ -33,46 +34,46 @@ fn is_gone(photo: &str) -> bool {
 
 /// Drops the photos in `folder` that are gone, after it was indexed. `anchor` is the folder itself, or one around it
 /// that has to be there to tell. Photos in the `elsewhere` folders, which are missing but may be found again, are kept.
-pub fn drop_gone(db: &Db, facts: &mut FactsDb, folder: &str, anchor: &str, elsewhere: &[String]) -> Result<usize> {
+pub fn drop_gone(db: &Db, facts: &mut FactsDb, folder: &str, anchor: &str, elsewhere: &[SourcePath]) -> Result<usize> {
   if folder != anchor {
     // Indexing doesn't reach a folder that's gone, so nothing has marked its photos.
-    for photo in db.filepaths(folder)? {
+    for photo in photos(db.filepaths(folder)?) {
       if is_gone(&photo) {
-        db.mark_deleted(&photo)?;
+        db.mark_deleted(photo.as_str())?;
       }
     }
     db.commit()?;
   }
-  let mut gone = db.deleted_filepaths(folder)?;
-  gone.retain(|photo| !elsewhere.iter().any(|other| contains(other, photo)) && !is_missing(photo_drive(photo)));
+  let mut gone = photos(db.deleted_filepaths(folder)?);
+  gone
+    .retain(|photo| !elsewhere.iter().any(|other| contains(other.as_str(), photo)) && !is_missing(photo_drive(photo)));
   gone.retain(|photo| is_gone(photo));
   // Last, because the drive may have been unplugged in the meantime.
   if is_missing(anchor) {
     return Ok(0);
   }
   for photo in &gone {
-    db.forget(photo)?;
+    db.forget(photo.as_str())?;
   }
   db.commit()?;
-  let mut known: HashSet<String> = db.filepaths(folder)?.into_iter().collect();
-  known.extend(db.deleted_filepaths(folder)?);
+  let known: HashSet<PhotoPath> = all_photos(db, folder)?.into_iter().collect();
   facts.keep_only(folder, &known)?;
   Ok(gone.len())
 }
 
 /// Forgets the photos in none of these folders, nor in a folder inside them, other than those to keep. The indexer
 /// mustn't be running.
-pub fn forget_others(folders: &HashSet<String>, keep: &HashSet<String>) -> Result<()> {
+pub fn forget_others(folders: &HashSet<String>, keep: &HashSet<PhotoPath>) -> Result<()> {
   let mut facts = FactsDb::open(&engine::facts_file()?)?;
   forget(&engine::open_index()?, &mut facts, folders, keep)
 }
 
-fn forget(db: &Db, facts: &mut FactsDb, folders: &HashSet<String>, keep: &HashSet<String>) -> Result<()> {
-  let is_known = |photo: &String| {
+fn forget(db: &Db, facts: &mut FactsDb, folders: &HashSet<String>, keep: &HashSet<PhotoPath>) -> Result<()> {
+  let is_known = |photo: &PhotoPath| {
     if keep.contains(photo) {
       return true;
     }
-    for folder in Path::new(photo).ancestors().skip(1) {
+    for folder in Path::new(photo.as_str()).ancestors().skip(1) {
       if folder.to_str().is_some_and(|folder| folders.contains(folder)) {
         return true;
       }
@@ -83,11 +84,10 @@ fn forget(db: &Db, facts: &mut FactsDb, folders: &HashSet<String>, keep: &HashSe
     }
     false
   };
-  let mut photos = db.filepaths("/")?;
-  photos.extend(db.deleted_filepaths("/")?);
-  let (known, others): (HashSet<String>, HashSet<String>) = photos.into_iter().partition(is_known);
+  let photos = all_photos(db, "/")?;
+  let (known, others): (HashSet<PhotoPath>, HashSet<PhotoPath>) = photos.into_iter().partition(is_known);
   for photo in &others {
-    db.forget(photo)?;
+    db.forget(photo.as_str())?;
   }
   db.commit()?;
   facts.keep_only("/", &known)?;
@@ -99,7 +99,7 @@ fn forget(db: &Db, facts: &mut FactsDb, folders: &HashSet<String>, keep: &HashSe
 }
 
 /// Forgets the photos in these ignored folders, other than those to keep. The indexer mustn't be running.
-pub fn forget_ignored(ignored: &[String], sources: &[Source], keep: &HashSet<String>) -> Result<()> {
+pub fn forget_ignored(ignored: &[String], sources: &[Source], keep: &HashSet<PhotoPath>) -> Result<()> {
   let mut facts = FactsDb::open(&engine::facts_file()?)?;
   forget_in(&engine::open_index()?, &mut facts, ignored, sources, keep)
 }
@@ -109,16 +109,15 @@ fn forget_in(
   facts: &mut FactsDb,
   ignored: &[String],
   sources: &[Source],
-  keep: &HashSet<String>,
+  keep: &HashSet<PhotoPath>,
 ) -> Result<()> {
   let mut has_forgotten = false;
   for folder in ignored {
-    let mut photos = db.filepaths(folder)?;
-    photos.extend(db.deleted_filepaths(folder)?);
-    let is_known = |photo: &String| keep.contains(photo) || !is_ignored(photo, ignored, sources);
-    let (known, others): (HashSet<String>, HashSet<String>) = photos.into_iter().partition(is_known);
+    let photos = all_photos(db, folder)?;
+    let is_known = |photo: &PhotoPath| keep.contains(photo) || !is_ignored(photo, ignored, sources);
+    let (known, others): (HashSet<PhotoPath>, HashSet<PhotoPath>) = photos.into_iter().partition(is_known);
     for photo in &others {
-      db.forget(photo)?;
+      db.forget(photo.as_str())?;
     }
     db.commit()?;
     facts.keep_only(folder, &known)?;
@@ -132,7 +131,8 @@ fn forget_in(
 }
 
 /// The drive a photo is on, or the top of the startup disk.
-fn photo_drive(photo: &str) -> &str {
+fn photo_drive(photo: &Photo) -> &str {
+  let photo = photo.as_str();
   let Some(rest) = photo.strip_prefix("/Volumes/") else {
     return "/";
   };
@@ -140,45 +140,30 @@ fn photo_drive(photo: &str) -> &str {
   &photo[..photo.len() - rest.len() + name]
 }
 
-/// Whether `to` looks like the place that the folder `from` moved to: it has some of its photos, or none are known.
-pub fn is_same_folder(from: &str, to: &str) -> Result<bool> {
-  let db = engine::open_index()?;
-  let mut photos = db.filepaths(from)?;
-  photos.extend(db.deleted_filepaths(from)?);
-  Ok(has_some(&photos, from, to))
+/// The folder's photos in the index, also those marked as deleted.
+fn all_photos(db: &Db, folder: &str) -> Result<Vec<PhotoPath>> {
+  let mut all = photos(db.filepaths(folder)?);
+  all.extend(photos(db.deleted_filepaths(folder)?));
+  Ok(all)
 }
 
-fn has_some(photos: &[String], from: &str, to: &str) -> bool {
+/// Whether the folder looks like it moved that way: some of its photos are there, or none are known.
+pub fn is_same_folder(change: &Move) -> Result<bool> {
+  let photos = all_photos(&engine::open_index()?, change.from.as_str())?;
+  Ok(has_some(&photos, change))
+}
+
+fn has_some(photos: &[PhotoPath], change: &Move) -> bool {
   let some = photos.iter().step_by(photos.len().div_ceil(LOOKED_FOR).max(1));
-  let mut moved = some.filter_map(|photo| moved(photo, from, to));
+  let mut moved = some.filter_map(|photo| change.moved(photo.as_str()));
   photos.is_empty() || moved.any(|photo| Path::new(&photo).exists())
 }
 
-/// Moves what's kept about the photos in `from` to the same photos in `to`. The indexer mustn't be running.
-pub fn move_folder(from: &str, to: &str) -> Result<()> {
+/// Moves what's kept about the source's photos along with them. The indexer mustn't be running.
+pub fn move_folder(change: &Move) -> Result<()> {
   let db = engine::open_index()?;
-  db.move_images(from, to)?;
-  FactsDb::open(&engine::facts_file()?)?.move_photos(from, to)
-}
-
-/// Where the file or folder is after `from` became `to`, if that moved it.
-pub fn moved(path: &str, from: &str, to: &str) -> Option<String> {
-  if path == from {
-    return Some(to.to_string());
-  }
-  let rest = path.strip_prefix(from.trim_end_matches('/'))?.strip_prefix('/')?;
-  Some(format!("{}/{rest}", to.trim_end_matches('/')))
-}
-
-/// Changes the paths that moved, and leaves out any that are then there twice.
-pub fn move_all(paths: &mut Vec<String>, from: &str, to: &str) {
-  let mut seen = HashSet::new();
-  for path in paths.iter_mut() {
-    if let Some(moved) = moved(path, from, to) {
-      *path = moved;
-    }
-  }
-  paths.retain(|path| seen.insert(path.clone()));
+  db.move_images(change.from.as_str(), change.to.as_str())?;
+  FactsDb::open(&engine::facts_file()?)?.move_photos(change)
 }
 
 #[cfg(test)]
@@ -215,7 +200,7 @@ mod tests {
           hash: photo,
         };
         kept.db.upsert_image(&image).unwrap();
-        kept.facts.put(&path, &picture(300, 200, 0.0)).unwrap();
+        kept.facts.put(Photo::new(&path), &picture(300, 200, 0.0)).unwrap();
       }
       kept.db.commit().unwrap();
       kept
@@ -228,17 +213,16 @@ mod tests {
     /// Everything known, live or marked, in both databases, which have to agree.
     fn known(&self) -> Vec<String> {
       let root = self.path("");
-      let mut known = self.db.filepaths(&root).unwrap();
-      known.extend(self.db.deleted_filepaths(&root).unwrap());
+      let mut known = all_photos(&self.db, &root).unwrap();
       known.sort();
       let mut facts = self.facts.photos(&root).unwrap();
       facts.sort();
       assert_eq!(known, facts);
-      let short = |path: &String| path.strip_prefix(&root).unwrap().to_string();
+      let short = |path: &PhotoPath| path.as_str().strip_prefix(&root).unwrap().to_string();
       known.iter().map(short).collect()
     }
 
-    fn drop_gone(&mut self, folder: &str, anchor: &str, elsewhere: &[String]) -> usize {
+    fn drop_gone(&mut self, folder: &str, anchor: &str, elsewhere: &[SourcePath]) -> usize {
       let (folder, anchor) = (self.path(folder), self.path(anchor));
       drop_gone(&self.db, &mut self.facts, &folder, &anchor, elsewhere).unwrap()
     }
@@ -254,7 +238,7 @@ mod tests {
     std::fs::remove_file(kept.path("a/gone.jpg")).unwrap();
     std::fs::remove_dir_all(kept.path("a/trip")).unwrap();
     // "a/trip" was added too, so it may be found again. "a/here.jpg" can't be read, but it's there.
-    let elsewhere = [kept.path("a/trip")];
+    let elsewhere = [kept.path("a/trip").into()];
     assert_eq!(kept.drop_gone("a", "a", &elsewhere), 1);
     assert_eq!(
       kept.known(),
@@ -283,26 +267,33 @@ mod tests {
   fn a_link_that_leads_nowhere_isnt_gone() {
     let kept = Kept::new(&["a/1.jpg"]);
     std::os::unix::fs::symlink("/Volumes/Not There/photos", kept.path("a/link")).unwrap();
-    assert!(!is_gone(&kept.path("a/link/2.jpg")));
-    assert!(!is_gone(&kept.path("a/link")));
-    assert!(!is_gone(&kept.path("a/1.jpg")));
-    assert!(is_gone(&kept.path("a/2.jpg")));
-    assert_eq!(photo_drive("/Volumes/My Drive/a/b.jpg"), "/Volumes/My Drive");
-    assert_eq!(photo_drive("/Users/a/b.jpg"), "/");
+    assert!(!is_gone(Photo::new(&kept.path("a/link/2.jpg"))));
+    assert!(!is_gone(Photo::new(&kept.path("a/link"))));
+    assert!(!is_gone(Photo::new(&kept.path("a/1.jpg"))));
+    assert!(is_gone(Photo::new(&kept.path("a/2.jpg"))));
+    assert_eq!(
+      photo_drive(Photo::new("/Volumes/My Drive/a/b.jpg")),
+      "/Volumes/My Drive"
+    );
+    assert_eq!(photo_drive(Photo::new("/Users/a/b.jpg")), "/");
   }
 
   #[test]
   fn what_is_kept_moves_with_the_folder() {
     let kept = Kept::new(&["ä/1.jpg", "ä/in/2.jpg", "ä2/3.jpg", "new/1.jpg"]);
-    let (from, to) = (kept.path("ä"), kept.path("new"));
-    kept.db.move_images(&from, &to).unwrap();
-    kept.facts.move_photos(&from, &to).unwrap();
+    let to = |folder: &str| Move {
+      from: kept.path("ä").into(),
+      to: kept.path(folder).into(),
+    };
+    let change = to("new");
+    kept.db.move_images(change.from.as_str(), change.to.as_str()).unwrap();
+    kept.facts.move_photos(&change).unwrap();
     assert_eq!(kept.known(), ["new/1.jpg", "new/in/2.jpg", "ä2/3.jpg"]);
 
-    let photos = [kept.path("ä/1.jpg"), kept.path("ä/in/2.jpg")];
-    assert!(has_some(&photos, &from, &to));
-    assert!(!has_some(&photos, &from, &kept.path("ä2")));
-    assert!(has_some(&[], &from, &kept.path("ä2")));
+    let photos = ["ä/1.jpg", "ä/in/2.jpg"].map(|photo| PhotoPath::from(kept.path(photo)));
+    assert!(has_some(&photos, &change));
+    assert!(!has_some(&photos, &to("ä2")));
+    assert!(has_some(&[], &to("ä2")));
   }
 
   #[test]
@@ -319,7 +310,7 @@ mod tests {
     kept.db.mark_deleted(&kept.path("b/5.jpg")).unwrap();
     kept.db.commit().unwrap();
     let folders = HashSet::from([kept.path("a"), kept.path("b/in")]);
-    let keep = HashSet::from([kept.path("b/4.jpg")]);
+    let keep = HashSet::from([kept.path("b/4.jpg").into()]);
     forget(&kept.db, &mut kept.facts, &folders, &keep).unwrap();
     assert_eq!(kept.known(), ["a/1.jpg", "a/in/2.jpg", "b/4.jpg", "b/in/6.jpg"]);
   }
@@ -336,24 +327,13 @@ mod tests {
     ]);
     kept.db.mark_deleted(&kept.path("a/in/6.jpg")).unwrap();
     kept.db.commit().unwrap();
-    let sources = ["a", "a/in/own"].map(|folder| Source::Folder(kept.path(folder)));
-    let keep = HashSet::from([kept.path("a/in/3.jpg")]);
+    let sources = ["a", "a/in/own"].map(|folder| Source::Folder(kept.path(folder).into()));
+    let keep = HashSet::from([kept.path("a/in/3.jpg").into()]);
     let ignored = [kept.path("a/in")];
     forget_in(&kept.db, &mut kept.facts, &ignored, &sources, &keep).unwrap();
     assert_eq!(
       kept.known(),
       ["a/1.jpg", "a/in 2/5.jpg", "a/in/3.jpg", "a/in/own/4.jpg"]
-    );
-  }
-
-  #[test]
-  fn paths_move_once() {
-    let mut paths: Vec<String> = ["/a", "/a/1", "/ab/1", "/b/1"].map(String::from).into();
-    move_all(&mut paths, "/a", "/b");
-    assert_eq!(paths, ["/b", "/b/1", "/ab/1"]);
-    assert_eq!(
-      moved("/Volumes/X/1", "/Volumes/X", "/Volumes/Y/").unwrap(),
-      "/Volumes/Y/1"
     );
   }
 }

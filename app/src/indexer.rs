@@ -19,6 +19,7 @@ use crate::engine::{self, Engine};
 use crate::facts::{Enough, FactsDb};
 use crate::folders::{contains, holds};
 use crate::missing::is_missing;
+use crate::paths::{Photo, SourcePath, photos};
 use crate::{store, upkeep, upright};
 
 /// What the indexer tells the app.
@@ -77,7 +78,7 @@ fn without(folder: &str, ignored: &[String]) -> Result<PathFilter> {
 /// `--facts` also works out what the filters need to know about each photo, so that searches don't have to.
 /// `--upright` finds out which way up photos are that don't say so.
 /// `--ignore=FOLDER`, any number of times, leaves out a folder inside. What was indexed there before stays in the index.
-pub fn run(source: &str, options: &[&str]) -> Result<()> {
+pub fn run(source: &SourcePath, options: &[&str]) -> Result<()> {
   let (mut workers, mut facts, mut ignored) = (4, false, Vec::new());
   let mut rotations = false;
   for option in options {
@@ -98,7 +99,7 @@ pub fn run(source: &str, options: &[&str]) -> Result<()> {
   });
 
   let filter = PathFilter::new(&[])?;
-  let catalog = is_catalog(source)
+  let catalog = is_catalog(source.as_str())
     .then(|| Catalog::load(source, &engine::scratch()?))
     .transpose()?
     .map(Arc::new);
@@ -124,8 +125,8 @@ pub fn run(source: &str, options: &[&str]) -> Result<()> {
   let engine = Engine::open()?;
   let mut facts_db = FactsDb::open(&engine::facts_file()?)?;
   // Someone may still tell where these are now.
-  let added: Vec<String> = store::load(&engine::datadir()?.join("folders.json"))?;
-  let elsewhere: Vec<String> = added.into_iter().filter(|source| is_missing(source)).collect();
+  let added: Vec<SourcePath> = store::load(&engine::datadir()?.join("folders.json"))?;
+  let elsewhere: Vec<SourcePath> = added.into_iter().filter(|source| is_missing(source.as_str())).collect();
   // Counted over all of a catalog's folders.
   let catalog_photos = catalog.as_ref().map(|catalog| catalog.len() as u64);
   let before = Arc::new(AtomicU64::new(0));
@@ -154,7 +155,7 @@ pub fn run(source: &str, options: &[&str]) -> Result<()> {
   let library = catalog.clone().filter(|catalog| catalog.is_library());
   let wanted = library
     .clone()
-    .map(|library| -> index::Wanted { Box::new(move |photo| library.contains(photo)) });
+    .map(|library| -> index::Wanted { Box::new(move |photo| library.contains(Photo::new(photo))) });
   let options = IndexOptions {
     batch_size: 8,
     max_pixels: Some(imaging::default_max_image_pixels(workers)),
@@ -203,34 +204,31 @@ pub fn run(source: &str, options: &[&str]) -> Result<()> {
   }
 
   if facts || rotations {
-    let mut photos = Vec::new();
+    let mut all = Vec::new();
     for folder in &folders {
       let ignored: Vec<_> = ignored.iter().filter(|other| contains(folder, other)).collect();
-      let mut inside = engine.db.filepaths(folder)?;
+      let mut inside = photos(engine.db.filepaths(folder)?);
       inside.retain(|photo| !ignored.iter().any(|folder| contains(folder, photo)));
-      photos.extend(inside);
+      all.extend(inside);
     }
-    photos.retain(|photo| catalog.as_ref().is_none_or(|catalog| catalog.contains(photo)));
+    all.retain(|photo| catalog.as_ref().is_none_or(|catalog| catalog.contains(photo)));
     if rotations {
       let turned = store::load(&engine::datadir()?.join("turns.json"))?;
       let progress = |done, total| send(&Message::Rotations { done, total });
-      if !upright::find(&engine, &mut facts_db, &photos, &turned, workers, &cancel, progress)? {
+      if !upright::find(&engine, &mut facts_db, &all, &turned, workers, &cancel, progress)? {
         send(&Message::Cancelled);
         return Ok(());
       }
     }
     let mut done = 0;
-    for some in photos.chunks(64).take_while(|_| facts) {
+    for some in all.chunks(64).take_while(|_| facts) {
       if cancel.load(Ordering::Relaxed) {
         send(&Message::Cancelled);
         return Ok(());
       }
       facts_db.facts(some, workers, Enough::Everything)?;
       done += some.len();
-      send(&Message::Facts {
-        done,
-        total: photos.len(),
-      });
+      send(&Message::Facts { done, total: all.len() });
     }
   }
   if let Some(error) = failed {

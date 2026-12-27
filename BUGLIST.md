@@ -53,8 +53,9 @@ some of them. Take an item out, or check it off, in the commit that settles it.
 - [x] **Grouped results as an enum.** Done: `Found` is `Plain` photos or `Grouped` ones, each of which has a place.
 - [x] **A number type for each kind of request**: searches, collections and copies are all `u64`. Done, in `numbers.rs`,
   also for drops of promised photos.
-- [ ] **`SourcePath` and `PhotoPath`.** Sources, folders and photos are all `String`, so swapping `from` and `to`, or a
-  folder and its source, compiles. Last: it touches nearly every file and fixes nothing today.
+- [x] **`SourcePath` and `PhotoPath`.** Sources, folders and photos are all `String`, so swapping `from` and `to`, or a
+  folder and its source, compiles. Done, in `paths.rs`. Folders inside sources are still text. `from` and `to` are named,
+  in a `Move`.
 
 ## Abstractions
 
@@ -67,4 +68,4 @@ some of them. Take an item out, or check it off, in the commit that settles it.
 
 ## Order
 
-No bugs are left. The stronger types come next.
+No bugs are left, and the stronger types are done. The abstractions are next.

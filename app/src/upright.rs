@@ -16,6 +16,7 @@ use rusqlite::params;
 
 use crate::engine::Engine;
 use crate::facts::{FactsDb, Version, is_readable};
+use crate::paths::{Photo, PhotoPath};
 use crate::thumbs;
 use crate::turns::Turns;
 
@@ -91,7 +92,7 @@ impl Kept {
 }
 
 impl FactsDb {
-  fn kept(&self) -> Result<HashMap<String, Kept>> {
+  fn kept(&self) -> Result<HashMap<PhotoPath, Kept>> {
     let mut statement = self.0.prepare("SELECT path, tag, looks, turns FROM rotations")?;
     let kept = statement.query_map([], |row| {
       let kept = Kept {
@@ -109,7 +110,7 @@ impl FactsDb {
   }
 
   /// The photos that aren't shown as they are, going by the scorer, and how far to turn them.
-  pub fn turns(&self) -> Result<HashMap<String, Turns>> {
+  pub fn turns(&self) -> Result<HashMap<PhotoPath, Turns>> {
     let mut statement = self.0.prepare("SELECT path, turns FROM rotations WHERE turns > 0")?;
     let turns = statement.query_map([], |row| Ok((row.get(0)?, Turns::from(row.get::<_, u8>(1)?))))?;
     Ok(turns.collect::<rusqlite::Result<_>>()?)
@@ -118,7 +119,7 @@ impl FactsDb {
 
 /// A photo that nothing is known about yet, or that has changed since.
 struct New<'a> {
-  photo: &'a String,
+  photo: &'a PhotoPath,
   version: Version,
   is_turned: bool,
 }
@@ -128,8 +129,8 @@ struct New<'a> {
 pub fn find(
   engine: &Engine,
   facts: &mut FactsDb,
-  photos: &[String],
-  turned: &HashMap<String, Turns>,
+  photos: &[PhotoPath],
+  turned: &HashMap<PhotoPath, Turns>,
   workers: usize,
   cancel: &AtomicBool,
   progress: impl Fn(usize, usize),
@@ -149,7 +150,7 @@ pub fn find(
   Ok(true)
 }
 
-fn missing<'a>(facts: &FactsDb, photos: &'a [String], turned: &HashMap<String, Turns>) -> Result<Vec<New<'a>>> {
+fn missing<'a>(facts: &FactsDb, photos: &'a [PhotoPath], turned: &HashMap<PhotoPath, Turns>) -> Result<Vec<New<'a>>> {
   let mut is_kept = facts.0.prepare(
     "SELECT 1 FROM rotations WHERE path = ? AND modified_at = ? AND size = ? AND (NOT ? OR length(looks) > 0)",
   )?;
@@ -190,12 +191,12 @@ fn look_at(
     for _ in 0..workers.clamp(1, photos.len().max(1)) {
       scope.spawn(|| {
         while let Some(new) = photos.get(next.fetch_add(1, Ordering::Relaxed)) {
-          let tag = thumbs::tag(Path::new(new.photo));
+          let tag = thumbs::tag(new.photo.as_ref());
           // What a camera says only has to be looked at if someone disagrees.
           let is_wanted = tag != Tag::Camera || new.is_turned;
-          let input = is_wanted.then(|| input(Path::new(new.photo))).flatten();
+          let input = is_wanted.then(|| input(new.photo.as_ref())).flatten();
           // It's tried again next time.
-          if is_wanted && input.is_none() && !is_readable(Path::new(new.photo)) {
+          if is_wanted && input.is_none() && !is_readable(new.photo.as_ref()) {
             continue;
           }
           let mut read = read.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
@@ -326,7 +327,7 @@ fn first_scorer() -> Features {
 }
 
 /// The scorer that has learned from what someone turned, unless it does worse on the photos whose rotation is known.
-fn scorer(kept: &HashMap<String, Kept>, turned: &HashMap<String, Turns>) -> Features {
+fn scorer(kept: &HashMap<PhotoPath, Kept>, turned: &HashMap<PhotoPath, Turns>) -> Features {
   let first = first_scorer();
   // In the same order every time, as the sums depend on it.
   let mut photos: Vec<_> = kept.iter().collect();
@@ -371,15 +372,15 @@ fn lean(mut chances: [f32; 4], left: usize, right: usize) -> [f32; 4] {
 }
 
 /// The folder of the photo, or itself in an Apple Photos library, whose folders say nothing.
-fn folder(photo: &str) -> &str {
+fn folder(photo: &Photo) -> &str {
   if crate::photos_library::id(photo).is_some() {
-    return photo;
+    return photo.as_str();
   }
-  photo.rsplit_once('/').map_or("", |(folder, _)| folder)
+  photo.as_str().rsplit_once('/').map_or("", |(folder, _)| folder)
 }
 
 /// Settles which way up photos are, for those where that's clear by now. What was settled before stays.
-fn settle(facts: &mut FactsDb, kept: &mut HashMap<String, Kept>, turned: &HashMap<String, Turns>) -> Result<()> {
+fn settle(facts: &mut FactsDb, kept: &mut HashMap<PhotoPath, Kept>, turned: &HashMap<PhotoPath, Turns>) -> Result<()> {
   let scorer = scorer(kept, turned);
   let mut open = Vec::new();
   let mut sides: HashMap<String, [usize; 4]> = HashMap::new();
@@ -415,23 +416,23 @@ fn settle(facts: &mut FactsDb, kept: &mut HashMap<String, Kept>, turned: &HashMa
 /// Has the index know the photos the way they're shown.
 fn tell_index(
   engine: &Engine,
-  kept: &HashMap<String, Kept>,
-  photos: &[String],
-  turned: &HashMap<String, Turns>,
+  kept: &HashMap<PhotoPath, Kept>,
+  photos: &[PhotoPath],
+  turned: &HashMap<PhotoPath, Turns>,
 ) -> Result<()> {
   for photo in photos {
     let Some(kept) = kept.get(photo).filter(|kept| !kept.looks.is_empty()) else {
       continue;
     };
     let turns = turned.get(photo).copied().or(kept.turns).unwrap_or_default();
-    let (Some(old), Some(new)) = (engine.db.vector(photo)?, kept.look(turns)) else {
+    let (Some(old), Some(new)) = (engine.db.vector(photo.as_str())?, kept.look(turns)) else {
       continue;
     };
     // The indexer's own is as good for a photo that's shown as it is.
     let mut ways = Turns::ALL[1..].iter();
     let is_turned = ways.any(|turns| kept.look(*turns) == Some(&old));
     if old != new && (turns != Turns::Zero || is_turned) {
-      engine.db.set_vector(photo, new)?;
+      engine.db.set_vector(photo.as_str(), new)?;
     }
   }
   engine.db.commit()
@@ -504,22 +505,23 @@ mod tests {
           params![photo, tag as u8],
         )
         .unwrap();
-      all.insert(photo.to_string(), kept(&sideways, tag));
+      all.insert(PhotoPath::from(photo), kept(&sideways, tag));
     }
-    let turned = HashMap::from([("/a/2".to_string(), Turns::Zero)]);
+    let turned = HashMap::from([("/a/2".into(), Turns::Zero)]);
     settle(&mut facts, &mut all, &turned).unwrap();
-    let found = HashMap::from([("/a/1".to_string(), Turns::Once)]);
+    let found = HashMap::from([("/a/1".into(), Turns::Once)]);
     assert_eq!(facts.turns().unwrap(), found);
     // Even if it would be another way by now.
-    all.get_mut("/a/1").unwrap().looks = kept(&looks(Turns::Thrice, 1.0), Tag::None).looks;
+    all.get_mut(Photo::new("/a/1")).unwrap().looks = kept(&looks(Turns::Thrice, 1.0), Tag::None).looks;
     settle(&mut facts, &mut all, &turned).unwrap();
     assert_eq!(facts.turns().unwrap(), found);
     // It goes with the photo.
-    facts.move_photos("/a", "/b").unwrap();
-    assert_eq!(
-      facts.turns().unwrap(),
-      HashMap::from([("/b/1".to_string(), Turns::Once)])
-    );
+    let change = crate::paths::Move {
+      from: "/a".into(),
+      to: "/b".into(),
+    };
+    facts.move_photos(&change).unwrap();
+    assert_eq!(facts.turns().unwrap(), HashMap::from([("/b/1".into(), Turns::Once)]));
     facts.keep_only("/b", &Default::default()).unwrap();
     assert!(facts.turns().unwrap().is_empty());
   }
@@ -534,7 +536,7 @@ mod tests {
     let lists = ["cameras.txt", "scans.txt", "turned.txt"].map(|name| std::fs::read_to_string(folder.join(name)));
     let lists: Vec<String> = lists.into_iter().map(Result::unwrap).collect();
     let photos = lists.iter().flat_map(|list| list.lines());
-    let photos: Vec<String> = photos.map(|line| line.rsplit('\t').next().unwrap().into()).collect();
+    let photos: Vec<PhotoPath> = photos.map(|line| line.rsplit('\t').next().unwrap().into()).collect();
     // As if all were turned, so as to look at cameras' too.
     let turned = photos.iter().map(|photo| (photo.clone(), Turns::Zero)).collect();
     let engine = Engine::open().unwrap();
@@ -549,7 +551,7 @@ mod tests {
       photos
         .filter_map(|(turns, photo)| {
           let turns: u8 = turns.parse().unwrap();
-          Some((photo.to_string(), kept.get(photo)?.looks()?, turns.into()))
+          Some((photo.to_string(), kept.get(Photo::new(photo))?.looks()?, turns.into()))
         })
         .collect()
     };
@@ -605,7 +607,7 @@ mod tests {
   fn would_turn() {
     let folder = std::path::PathBuf::from(std::env::var("RCLIP_MAC_DATADIR").unwrap());
     let list = std::fs::read_to_string(std::env::var("RCLIP_MAC_LIST").unwrap()).unwrap();
-    let photos: Vec<String> = list.lines().map(String::from).collect();
+    let photos: Vec<PhotoPath> = list.lines().map(PhotoPath::from).collect();
     let mut facts = FactsDb::open(&folder.join("facts.sqlite3")).unwrap();
     let engine = Engine::open().unwrap();
     let cancel = AtomicBool::new(false);
@@ -630,6 +632,6 @@ mod tests {
   }
 
   fn folder_of(photo: &str) -> String {
-    folder(photo).to_string()
+    folder(Photo::new(photo)).to_string()
   }
 }

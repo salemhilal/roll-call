@@ -25,6 +25,7 @@ use crate::missing::Missing;
 use crate::native;
 use crate::numbers::{CopyNumber, GroupingNumber, SearchNumber, TurnNumber};
 use crate::order::{self, Order};
+use crate::paths::{Move, Photo, PhotoPath, SourcePath};
 use crate::status::{About, Activity, Status};
 use crate::thumbs::{self, Images, Shape};
 use crate::turns::Turns;
@@ -64,7 +65,7 @@ const USUAL_ASPECT: f32 = 1.5;
 pub struct Settings {
   pub row_height: f32,
   /// The added folders and catalogs that searches skip.
-  pub unchecked: Vec<String>,
+  pub unchecked: Vec<SourcePath>,
   /// Folders in the added ones that are neither indexed nor searched.
   pub ignored: Vec<String>,
   /// When those were ignored whose photos are still in the index.
@@ -142,15 +143,15 @@ pub struct Request {
   layers: Vec<Layer>,
   hide_blank: bool,
   hide_duplicates: bool,
-  turns: Arc<HashMap<String, Turns>>,
+  turns: Arc<HashMap<PhotoPath, Turns>>,
 }
 
 /// Selects or a gallery, for the grouping thread to group.
 pub struct Collection {
   number: GroupingNumber,
-  photos: Vec<String>,
+  photos: Vec<PhotoPath>,
   layers: Vec<Layer>,
-  turns: Arc<HashMap<String, Turns>>,
+  turns: Arc<HashMap<PhotoPath, Turns>>,
 }
 
 /// What's known about photos, for grouping them.
@@ -158,7 +159,7 @@ struct Known<'a> {
   db: &'a Db,
   facts: &'a mut FactsDb,
   /// How far they're turned.
-  turns: &'a HashMap<String, Turns>,
+  turns: &'a HashMap<PhotoPath, Turns>,
   /// What they were found in, which tells where they're shown.
   sources: &'a [Source],
 }
@@ -167,7 +168,7 @@ struct Known<'a> {
 #[derive(Default)]
 struct Grouped {
   number: GroupingNumber,
-  photos: Vec<String>,
+  photos: Vec<PhotoPath>,
   layers: Vec<Layer>,
   /// What's known so far. It has the same photos, but may be grouped as before.
   found: Found,
@@ -176,7 +177,7 @@ struct Grouped {
 }
 
 impl Grouped {
-  fn change(&mut self, photos: &[String]) {
+  fn change(&mut self, photos: &[PhotoPath]) {
     self.found = std::mem::take(&mut self.found).changed(photos);
     self.photos = photos.to_vec();
   }
@@ -231,26 +232,26 @@ pub enum Update {
   Failed(anyhow::Error),
   Results(SearchNumber, Result<Found, String>),
   Grouped(GroupingNumber, Result<Found, String>),
-  Catalog(String, anyhow::Result<Arc<Catalog>>),
+  Catalog(SourcePath, anyhow::Result<Arc<Catalog>>),
   /// How well the photos that this search may show match it.
-  Scores(SearchNumber, HashMap<String, f32>),
+  Scores(SearchNumber, HashMap<PhotoPath, f32>),
   /// For photos measured since the last ones.
-  Shapes(Vec<(String, Shape)>),
+  Shapes(Vec<(PhotoPath, Shape)>),
   /// These photos changed after they were read for the window. Their shapes now follow, for those that can be read.
-  Edited(HashSet<String>, Vec<(String, Shape)>),
+  Edited(HashSet<PhotoPath>, Vec<(PhotoPath, Shape)>),
   Exporting(ExportStatus),
   /// An export is over, whether it worked or not.
   Exported(ExportStatus),
   Copied(Copied),
   /// The photos that turned out to be on their side or upside down, and how far to turn them.
-  Upright(HashMap<String, Turns>),
+  Upright(HashMap<PhotoPath, Turns>),
   /// Photos in this folder or catalog did.
-  Changed(String),
+  Changed(SourcePath),
   Watching(Result<(), String>),
   /// What's missing of the sources now, by their paths.
-  Missing(HashMap<String, Missing>),
-  /// What was kept about the first folder or catalog is now about the second.
-  Moved(String, String, anyhow::Result<()>),
+  Missing(HashMap<SourcePath, Missing>),
+  /// What was kept about a source is now about where it is.
+  Moved(Move, anyhow::Result<()>),
   /// What was known about removed sources or ignored folders isn't anymore.
   Forgotten(Forgotten, anyhow::Result<()>),
   /// Low Power Mode was turned on or off.
@@ -263,13 +264,13 @@ pub enum Update {
 /// The state that outlives the window.
 pub struct Library {
   /// The paths of the folders and Lightroom catalogs added.
-  pub folders: Vec<String>,
+  pub folders: Vec<SourcePath>,
   /// The same, with what's in the catalogs that have been read.
   pub sources: Vec<Source>,
-  queue: VecDeque<String>,
-  indexing: Option<(String, Child)>,
-  /// Folders and catalogs that are somewhere else now, and where.
-  moves: VecDeque<(String, String)>,
+  queue: VecDeque<SourcePath>,
+  indexing: Option<(SourcePath, Child)>,
+  /// Sources that are somewhere else now, which the index doesn't know yet.
+  moves: VecDeque<Move>,
   /// What's known about the photos of removed sources should be forgotten. The settings say so until it's done.
   is_forgetting_due: bool,
   /// The same for ignored folders, other than those ignored just now.
@@ -279,7 +280,7 @@ pub struct Library {
   is_low_power: bool,
   /// Someone asked for what's in the queue, so nothing pauses it.
   is_asked_for: bool,
-  missing: HashMap<String, Missing>,
+  missing: HashMap<SourcePath, Missing>,
   watcher: Option<Watch>,
   /// When all folders were last checked, or began to be.
   pub checked: Option<SystemTime>,
@@ -314,17 +315,17 @@ pub struct Library {
   copied: VecDeque<Copied>,
   /// Files another app wrote for the current search, for photos dropped here.
   dropped: Option<tempfile::TempDir>,
-  scores: HashMap<String, f32>,
-  shapes: HashMap<String, Shape>,
+  scores: HashMap<PhotoPath, f32>,
+  shapes: HashMap<PhotoPath, Shape>,
   /// How far photos are turned. The files stay as they are.
-  turns: HashMap<String, Turns>,
+  turns: HashMap<PhotoPath, Turns>,
   turns_file: PathBuf,
   /// The same for photos that nobody turned, but that the indexer found to need it.
-  found_turns: HashMap<String, Turns>,
+  found_turns: HashMap<PhotoPath, Turns>,
   /// To tell when turning photos is over.
   turn_number: TurnNumber,
   /// Photos being measured, or that can't be.
-  measuring: HashSet<String>,
+  measuring: HashSet<PhotoPath>,
   /// Photos at the grid's two sizes, and at the window's.
   pub thumbs: Images,
   pub large: Images,
@@ -424,28 +425,28 @@ fn search(
   request: &Request,
   searches: &mpsc::Receiver<Request>,
   updates: &UnboundedSender<Update>,
-  measured: &mut HashSet<String>,
+  measured: &mut HashSet<PhotoPath>,
 ) -> anyhow::Result<Option<Request>> {
   let start = Instant::now();
-  let turned = |photo: &str| request.turns.get(photo).copied().unwrap_or_default();
+  let turned = |photo: &Photo| request.turns.get(photo).copied().unwrap_or_default();
   let filtering = request.hide_blank || request.hide_duplicates;
   // More, to have enough left once some are hidden.
   let ranked = if filtering { request.limit * 3 } else { request.limit };
-  let is_missing = |photo: &str| request.missing.iter().any(|folder| folders::contains(folder, photo));
+  let is_missing = |photo: &Photo| request.missing.iter().any(|folder| folders::contains(folder, photo));
   let sources = [&request.checked[..], &request.unchecked[..]].concat();
-  let wanted = |photo: &str| {
+  let wanted = |photo: &Photo| {
     folders::is_wanted(photo, &request.checked, &request.unchecked)
       && !is_missing(photo)
       && !folders::is_ignored(photo, &request.ignored, &sources)
   };
   let scores = engine.search(&request.query, &wanted, ranked)?;
-  let mut ranked: Vec<String> = scores.iter().map(|(photo, _)| photo.clone()).collect();
+  let mut ranked: Vec<PhotoPath> = scores.iter().map(|(photo, _)| photo.clone()).collect();
   updates.unbounded_send(Update::Scores(request.number, scores.into_iter().collect()))?;
   let report =
     |found: Found| -> anyhow::Result<()> { Ok(updates.unbounded_send(Update::Results(request.number, Ok(found)))?) };
   // If grouping takes long, they're shown by how well they match in the meantime, with the shapes of the first ones
   // known. If the app is gone, the search ends soon anyway.
-  let mut early = |photos: &[String]| {
+  let mut early = |photos: &[PhotoPath]| {
     let shapes = thumbs::shapes(&photos[..photos.len().min(FIRST_SHOWN)]);
     let _ = updates.unbounded_send(Update::Shapes(shapes));
     let _ = report(photos.to_vec().into());
@@ -547,11 +548,11 @@ fn search(
 /// they are, once. Returns a newer request if there was one in the meantime.
 fn arrange<T>(
   known: &mut Known,
-  photos: Vec<String>,
+  photos: Vec<PhotoPath>,
   order: Order,
   layers: &[Layer],
   requests: &mpsc::Receiver<T>,
-  early: &mut dyn FnMut(&[String]),
+  early: &mut dyn FnMut(&[PhotoPath]),
 ) -> anyhow::Result<Result<Found, T>> {
   let start = Instant::now();
   let mut shown = photos.is_empty();
@@ -579,12 +580,12 @@ fn arrange<T>(
     let Some(stacks) = group::group(&features, *first, &mut stop) else {
       return Ok(None);
     };
-    let named = |photos: &[String], examples: Option<[Example; 2]>| {
+    let named = |photos: &[PhotoPath], examples: Option<[Example; 2]>| {
       examples.map(|ends| ends.map(|(percent, a, b)| (percent, photos[a].clone(), photos[b].clone())))
     };
     let mut examples = vec![named(&photos, group::examples(&features, *first))];
     // Of each stack, the best match counts.
-    let tops: Vec<String> = stacks.iter().map(|stack| photos[stack[0]].clone()).collect();
+    let tops: Vec<PhotoPath> = stacks.iter().map(|stack| photos[stack[0]].clone()).collect();
     let mut groups = Vec::new();
     if let Some(second) = layers.get(1) {
       let Some(features) = self::features(known, &tops, second.by, &mut stop)? else {
@@ -608,7 +609,7 @@ fn arrange<T>(
     Ok(ordered) => ordered,
     Err(newer) => return Ok(Err(newer)),
   };
-  let index: HashMap<&String, usize> = tops.iter().zip(0..).collect();
+  let index: HashMap<&PhotoPath, usize> = tops.iter().zip(0..).collect();
   let order: Vec<usize> = ordered.iter().map(|photo| index[photo]).collect();
   let placed = group::arrange(&stacks, &groups, &order).into_iter();
   let placed = placed.map(|(index, place)| (photos[index].clone(), place)).collect();
@@ -618,7 +619,7 @@ fn arrange<T>(
 /// What the photos are compared by, or nothing once `stop` says so.
 fn features(
   known: &mut Known,
-  photos: &[String],
+  photos: &[PhotoPath],
   by: Likeness,
   stop: &mut dyn FnMut() -> bool,
 ) -> anyhow::Result<Option<group::Features>> {
@@ -651,16 +652,16 @@ fn features(
 /// The photos, best match first, in another order, or a newer request if there was one in the meantime.
 fn put_in_order<T>(
   known: &Known,
-  photos: Vec<String>,
+  photos: Vec<PhotoPath>,
   order: Order,
   requests: &mpsc::Receiver<T>,
-) -> anyhow::Result<Result<Vec<String>, T>> {
+) -> anyhow::Result<Result<Vec<PhotoPath>, T>> {
   Ok(match order {
     Order::Match => Ok(photos),
     Order::Folder => {
-      let shown = |photo: &str| {
+      let shown = |photo: &Photo| {
         let source = known.sources.iter().find(|source| source.contains(photo));
-        source.map_or(photo, |source| source.shown(photo)).to_string()
+        source.map_or(photo.as_str(), |source| source.shown(photo)).to_string()
       };
       Ok(order::by_folder(photos, shown))
     }
@@ -759,10 +760,10 @@ impl Library {
     settings.layers.truncate(LAYERS);
     settings.layers.iter_mut().for_each(|layer| *layer = layer.checked());
     settings.row_height = settings.row_height.clamp(*ROW_HEIGHTS.start(), *ROW_HEIGHTS.end());
-    let folders: Vec<String> = store::load(&folders_file)?;
+    let folders: Vec<SourcePath> = store::load(&folders_file)?;
     let turns_file = datadir.join("turns.json");
     Ok(Library {
-      sources: folders.iter().map(|path| Source::added(path)).collect(),
+      sources: folders.iter().map(Source::added).collect(),
       folders,
       turns: store::load(&turns_file)?,
       turns_file,
@@ -868,15 +869,15 @@ impl Library {
     cx.notify();
   }
 
-  pub fn is_checked(&self, folder: &str) -> bool {
-    !self.settings.unchecked.iter().any(|other| other == folder)
+  pub fn is_checked(&self, source: &SourcePath) -> bool {
+    !self.settings.unchecked.contains(source)
   }
 
   /// Sets whether searches look in an added folder, and searches again.
-  pub fn set_checked(&mut self, folder: &str, checked: bool, cx: &mut Context<Self>) {
-    self.settings.unchecked.retain(|other| other != folder);
+  pub fn set_checked(&mut self, source: &SourcePath, checked: bool, cx: &mut Context<Self>) {
+    self.settings.unchecked.retain(|other| other != source);
     if !checked {
-      self.settings.unchecked.push(folder.to_string());
+      self.settings.unchecked.push(source.clone());
     }
     self.save_settings();
     self.search(self.query.clone(), cx);
@@ -895,17 +896,17 @@ impl Library {
   }
 
   /// The results.
-  pub fn results(&self) -> &[String] {
+  pub fn results(&self) -> &[PhotoPath] {
     self.found.photos()
   }
 
   /// The results and the place of each, if they're grouped.
-  pub fn grouped_results(&self) -> Option<(&[String], &[Place])> {
+  pub fn grouped_results(&self) -> Option<(&[PhotoPath], &[Place])> {
     self.found.places()
   }
 
   /// Has Selects or a gallery grouped the way results are, unless it is already.
-  pub fn group(&mut self, photos: &[String]) {
+  pub fn group(&mut self, photos: &[PhotoPath]) {
     let layers = &self.settings.layers;
     let is_same = self.grouped.photos == photos;
     if is_same && self.grouped.layers == *layers {
@@ -933,7 +934,7 @@ impl Library {
 
   /// These photos, Selects or a gallery, in the order of their groups, and the place of each. Nothing if they aren't
   /// grouped.
-  pub fn grouped(&self, photos: &[String]) -> Option<(&[String], &[Place])> {
+  pub fn grouped(&self, photos: &[PhotoPath]) -> Option<(&[PhotoPath], &[Place])> {
     let grouped = &self.grouped;
     let is_this = !photos.is_empty() && !self.settings.layers.is_empty() && grouped.photos == photos;
     grouped.found.places().filter(|_| is_this)
@@ -980,27 +981,27 @@ impl Library {
   }
 
   /// How far the photo is turned.
-  pub fn turns(&self, photo: &str) -> Turns {
+  pub fn turns(&self, photo: &Photo) -> Turns {
     let turns = self.turns.get(photo).or_else(|| self.found_turns.get(photo));
     turns.copied().unwrap_or_default()
   }
 
   /// The same for all photos that are turned.
-  fn all_turns(&self) -> Arc<HashMap<String, Turns>> {
+  fn all_turns(&self) -> Arc<HashMap<PhotoPath, Turns>> {
     let mut turns = self.found_turns.clone();
     turns.extend(self.turns.iter().map(|(photo, turns)| (photo.clone(), *turns)));
     turns.into()
   }
 
   /// Shows photos the way the indexer found to be upright, other than those that someone turned.
-  fn set_found_turns(&mut self, turns: HashMap<String, Turns>, cx: &mut Context<Self>) {
+  fn set_found_turns(&mut self, turns: HashMap<PhotoPath, Turns>, cx: &mut Context<Self>) {
     if turns == self.found_turns {
       return;
     }
     let old = std::mem::replace(&mut self.found_turns, turns);
-    let photos: HashSet<&String> = old.keys().chain(self.found_turns.keys()).collect();
+    let photos: HashSet<&PhotoPath> = old.keys().chain(self.found_turns.keys()).collect();
     for photo in photos.into_iter().filter(|photo| !self.turns.contains_key(*photo)) {
-      let turns = |all: &HashMap<String, Turns>| all.get(photo).copied().unwrap_or_default();
+      let turns = |all: &HashMap<PhotoPath, Turns>| all.get(photo).copied().unwrap_or_default();
       let further = turns(&self.found_turns) - turns(&old);
       if further != Turns::Zero {
         for images in [&mut self.thumbs, &mut self.large, &mut self.full] {
@@ -1016,13 +1017,13 @@ impl Library {
   }
 
   /// Has the indexer learn from the photos that were turned, once that's over.
-  fn learn_soon(&mut self, photos: &[String], cx: &mut Context<Self>) {
+  fn learn_soon(&mut self, photos: &[PhotoPath], cx: &mut Context<Self>) {
     let number = self.turn_number.advance();
     let sources = self
       .sources
       .iter()
       .filter(|source| photos.iter().any(|photo| source.contains(photo)));
-    let sources: Vec<String> = sources.map(|source| source.path().to_string()).collect();
+    let sources: Vec<SourcePath> = sources.map(|source| source.path().clone()).collect();
     cx.spawn(async move |this, cx| {
       cx.background_executor().timer(LEARNED_AFTER).await;
       let _ = this.update(cx, |this, cx| {
@@ -1039,13 +1040,13 @@ impl Library {
   }
 
   /// Shows the photos turned further. Returns the images that are no longer drawn.
-  pub fn turn(&mut self, photos: &[String], turns: Turns, cx: &mut Context<Self>) -> Vec<Arc<RenderImage>> {
+  pub fn turn(&mut self, photos: &[PhotoPath], turns: Turns, cx: &mut Context<Self>) -> Vec<Arc<RenderImage>> {
     let mut old = Vec::new();
     for photo in photos {
       match self.turns(photo) + turns {
         // Unless that's to say that what was found is wrong.
         Turns::Zero if !self.found_turns.contains_key(photo) => self.turns.remove(photo),
-        turns => self.turns.insert(photo.to_string(), turns),
+        turns => self.turns.insert(photo.clone(), turns),
       };
       let sizes = [&mut self.thumbs, &mut self.large, &mut self.full];
       old.extend(sizes.into_iter().filter_map(|images| images.turn(photo, turns)));
@@ -1058,12 +1059,12 @@ impl Library {
   }
 
   /// The photo at the size the window draws it, once it has been read.
-  pub fn full_image(&mut self, photo: &str, cx: &mut Context<Self>) -> Option<Arc<RenderImage>> {
+  pub fn full_image(&mut self, photo: &Photo, cx: &mut Context<Self>) -> Option<Arc<RenderImage>> {
     self.full.get(photo, self.turns(photo), |library| &mut library.full, cx)
   }
 
   /// The photo at the size the grid draws it, once it has been read.
-  pub fn tile_image(&mut self, photo: &str, cx: &mut Context<Self>) -> Option<Arc<RenderImage>> {
+  pub fn tile_image(&mut self, photo: &Photo, cx: &mut Context<Self>) -> Option<Arc<RenderImage>> {
     let turns = self.turns(photo);
     if self.settings.row_height <= THUMB_HEIGHT {
       return self
@@ -1077,7 +1078,7 @@ impl Library {
   }
 
   /// The photo at the grid's smaller size, whatever size that draws it.
-  pub fn small_image(&mut self, photo: &str, cx: &mut Context<Self>) -> Option<Arc<RenderImage>> {
+  pub fn small_image(&mut self, photo: &Photo, cx: &mut Context<Self>) -> Option<Arc<RenderImage>> {
     self
       .thumbs
       .get(photo, self.turns(photo), |library| &mut library.thumbs, cx)
@@ -1090,7 +1091,7 @@ impl Library {
   }
 
   /// Width and height as shown, once they've been read.
-  pub fn size(&self, photo: &str) -> Option<(u32, u32)> {
+  pub fn size(&self, photo: &Photo) -> Option<(u32, u32)> {
     let Shape { width, height, .. } = *self.shapes.get(photo)?;
     Some(if self.turns(photo).is_sideways() {
       (height, width)
@@ -1100,7 +1101,7 @@ impl Library {
   }
 
   /// Width over height.
-  pub fn aspect(&self, photo: &str) -> f32 {
+  pub fn aspect(&self, photo: &Photo) -> f32 {
     match self.size(photo) {
       Some((width, height)) => width as f32 / height as f32,
       None if self.turns(photo).is_sideways() => 1.0 / USUAL_ASPECT,
@@ -1109,21 +1110,26 @@ impl Library {
   }
 
   /// How well a result matches the search, up to 1.
-  pub fn score(&self, photo: &str) -> Option<f32> {
+  pub fn score(&self, photo: &Photo) -> Option<f32> {
     self.scores.get(photo).copied()
   }
 
   /// The photo's name, which isn't its file's in an Apple Photos library.
-  pub fn name(&self, photo: &str) -> String {
+  pub fn name(&self, photo: &Photo) -> String {
     let shown = self.sources.iter().map(|source| source.shown(photo));
-    let shown = shown.into_iter().find(|shown| *shown != photo).unwrap_or(photo);
+    let shown = shown
+      .into_iter()
+      .find(|shown| *shown != photo.as_str())
+      .unwrap_or(photo.as_str());
     shown.rsplit('/').next().unwrap_or_default().to_string()
   }
 
   /// The photo's path without the folder that was added, which is mostly the same for all of them.
-  pub fn short_path<'a>(&'a self, photo: &'a str) -> &'a str {
+  pub fn short_path<'a>(&'a self, photo: &'a Photo) -> &'a str {
     let mut sources = self.sources.iter();
-    sources.find_map(|source| source.shorten(photo)).unwrap_or(photo)
+    sources
+      .find_map(|source| source.shorten(photo))
+      .unwrap_or(photo.as_str())
   }
 
   /// Whether something is going on, or has gone wrong, that `status` is about.
@@ -1158,9 +1164,9 @@ impl Library {
   }
 
   /// Reads the shapes that aren't known yet, in the background.
-  pub fn measure(&mut self, photos: &[String]) {
-    let new = |photo: &&String| !self.shapes.contains_key(*photo) && !self.measuring.contains(*photo);
-    let new: Vec<String> = photos.iter().filter(new).cloned().collect();
+  pub fn measure(&mut self, photos: &[PhotoPath]) {
+    let new = |photo: &&PhotoPath| !self.shapes.contains_key(*photo) && !self.measuring.contains(*photo);
+    let new: Vec<PhotoPath> = photos.iter().filter(new).cloned().collect();
     if new.is_empty() {
       return;
     }
@@ -1172,14 +1178,14 @@ impl Library {
   }
 
   /// Looks for photos of this source that changed after they were read for the window, in the background.
-  fn find_edited(&self, source: &str) {
+  fn find_edited(&self, source: &SourcePath) {
     let Some(source) = self.sources.iter().find(|other| other.path() == source) else {
       return;
     };
     let shapes = self.shapes.iter().map(|(photo, shape)| (photo, shape.version));
     let images = [&self.thumbs, &self.large, &self.full];
     let read = shapes.chain(images.into_iter().flat_map(Images::versions));
-    let read: HashSet<(String, Version)> = read
+    let read: HashSet<(PhotoPath, Version)> = read
       .filter(|(photo, _)| source.contains(photo))
       .map(|(photo, version)| (photo.clone(), version))
       .collect();
@@ -1192,7 +1198,7 @@ impl Library {
         // One that's gone stays as it was: that's for the indexer to tell.
         Version::at(photo).is_some_and(|now| now != *version)
       });
-      let edited: HashSet<String> = edited.map(|(photo, _)| photo).collect();
+      let edited: HashSet<PhotoPath> = edited.map(|(photo, _)| photo).collect();
       if !edited.is_empty() {
         let shapes = thumbs::shapes(&edited.iter().cloned().collect::<Vec<_>>());
         let _ = updates.unbounded_send(Update::Edited(edited, shapes));
@@ -1212,7 +1218,7 @@ impl Library {
   }
 
   /// Copies the gallery's photos to a new folder, in the background.
-  pub fn export(&mut self, photos: &[String], folder: PathBuf, cx: &mut Context<Self>) {
+  pub fn export(&mut self, photos: &[PhotoPath], folder: PathBuf, cx: &mut Context<Self>) {
     let photos = self.with_turns(photos);
     let (options, updates) = (self.settings.export, self.updates.clone());
     self.exports += 1;
@@ -1262,8 +1268,8 @@ impl Library {
     cx.notify();
   }
 
-  fn with_turns(&self, photos: &[String]) -> Vec<export::Item> {
-    let item = |photo: &String| export::Item {
+  fn with_turns(&self, photos: &[PhotoPath]) -> Vec<export::Item> {
+    let item = |photo: &PhotoPath| export::Item {
       photo: photo.clone(),
       turns: self.turns(photo),
       name: self.name(photo),
@@ -1272,7 +1278,7 @@ impl Library {
   }
 
   /// Copies the photos as JPEGs of their full size, turned as they're shown. They're made in the background first.
-  pub fn copy(&mut self, photos: &[String], cx: &mut Context<Self>) {
+  pub fn copy(&mut self, photos: &[PhotoPath], cx: &mut Context<Self>) {
     if photos.is_empty() {
       return;
     }
@@ -1402,8 +1408,8 @@ impl Library {
           let mut kept = self.collected();
           // The search may be for photos like those that a gallery had.
           kept.extend(self.query.like.iter().flat_map(|like| like.photos.iter().cloned()));
-          let kept: Vec<String> = kept.into_iter().collect();
-          if let Some(source) = self.sources.iter_mut().find(|source| source.path() == path) {
+          let kept: Vec<PhotoPath> = kept.into_iter().collect();
+          if let Some(source) = self.sources.iter_mut().find(|source| *source.path() == path) {
             let now = catalog.now(&kept);
             *source = Source::Catalog(catalog);
             if !now.is_empty() {
@@ -1462,12 +1468,12 @@ impl Library {
         self.recheck(source);
       }
       Update::Missing(missing) => self.set_missing(missing, cx),
-      Update::Moved(from, to, moved) => {
+      Update::Moved(change, moved) => {
         self.is_changing_index = false;
         self.status.activity = Activity::Nothing;
         match moved {
-          Ok(()) => self.finish_move(&from, &to, cx),
-          Err(error) => self.status.fail(About::Moving(from), error),
+          Ok(()) => self.finish_move(&change, cx),
+          Err(error) => self.status.fail(About::Moving(change.from), error),
         }
         self.index_next();
       }
@@ -1578,16 +1584,16 @@ impl Library {
 
   pub fn add_folders(&mut self, folders: Vec<PathBuf>, cx: &mut Context<Self>) {
     for folder in folders {
-      let folder = folder.to_string_lossy().into_owned();
-      if !self.folders.contains(&folder) {
-        if self.settings.ignored.contains(&folder) {
-          self.settings.ignored.retain(|other| *other != folder);
-          self.settings.ignored_at.remove(&folder);
+      let source = SourcePath::from(folder.to_string_lossy().into_owned());
+      if !self.folders.contains(&source) {
+        if self.settings.ignored.iter().any(|folder| source == **folder) {
+          self.settings.ignored.retain(|folder| source != **folder);
+          self.settings.ignored_at.remove(source.as_str());
           self.save_settings();
         }
-        self.folders.push(folder.clone());
-        self.sources.push(Source::added(&folder));
-        self.queue.push_back(folder);
+        self.folders.push(source.clone());
+        self.sources.push(Source::added(&source));
+        self.queue.push_back(source);
       }
     }
     let saved = store::save(&self.folders, &self.folders_file);
@@ -1600,12 +1606,12 @@ impl Library {
 
   /// Reads which photos the catalogs hold now, in the background.
   fn read_catalogs(&self) {
-    for path in self.folders.iter().filter(|path| is_catalog(path)) {
+    for path in self.folders.iter().filter(|path| is_catalog(path.as_str())) {
       self.read_catalog(path.clone());
     }
   }
 
-  fn read_catalog(&self, path: String) {
+  fn read_catalog(&self, path: SourcePath) {
     let updates = self.updates.clone();
     std::thread::spawn(move || {
       let catalog = engine::scratch()
@@ -1687,31 +1693,31 @@ impl Library {
   }
 
   /// What's missing of a source, if anything is.
-  pub fn missing(&self, source: &str) -> Option<&Missing> {
+  pub fn missing(&self, source: &SourcePath) -> Option<&Missing> {
     self.missing.get(source)
   }
 
   /// Whether nothing of a source is there.
-  pub fn is_missing(&self, source: &str) -> bool {
+  pub fn is_missing(&self, source: &SourcePath) -> bool {
     self.missing(source).is_some_and(|missing| missing.is_all)
   }
 
   /// Whether the source is there right now, in case its drive was just unplugged, which the sidebar shows.
-  fn is_there(&self, path: &str) -> bool {
+  fn is_there(&self, path: &SourcePath) -> bool {
     let source = self.sources.iter().find(|source| source.path() == path);
     source.is_some_and(|source| !missing::missing(std::slice::from_ref(source)).contains_key(path))
   }
 
-  fn set_missing(&mut self, missing: HashMap<String, Missing>, cx: &mut Context<Self>) {
+  fn set_missing(&mut self, missing: HashMap<SourcePath, Missing>, cx: &mut Context<Self>) {
     let old = std::mem::replace(&mut self.missing, missing);
     let gone = self.missing.iter().filter(|(_, missing)| missing.is_all);
     gone.for_each(|(source, _)| self.status.miss(source));
     // A drive that's back may have changed elsewhere.
-    let is_back = |source: &String, old: &Missing| {
+    let is_back = |source: &SourcePath, old: &Missing| {
       let still = self.missing.get(source).map_or(&[][..], |missing| &missing.folders);
       old.folders.iter().any(|folder| !still.contains(folder))
     };
-    let back: Vec<String> = old
+    let back: Vec<SourcePath> = old
       .iter()
       .filter(|(source, old)| is_back(source, old))
       .map(|(source, _)| source.clone())
@@ -1729,10 +1735,10 @@ impl Library {
   }
 
   /// Whether a missing source's own folder or catalog is what's missing, rather than all that a catalog lists.
-  pub fn can_locate(&self, source: &str) -> bool {
+  pub fn can_locate(&self, source: &SourcePath) -> bool {
     self
       .missing(source)
-      .is_some_and(|missing| missing.folders.iter().any(|folder| folder == source))
+      .is_some_and(|missing| missing.folders.iter().any(|folder| *source == **folder))
   }
 
   /// Whether the folder can't be found now, even if others from the same catalog can.
@@ -1744,7 +1750,7 @@ impl Library {
   }
 
   /// Takes a folder or catalog out of the app, and forgets what's known about its photos.
-  pub fn remove(&mut self, source: &str, cx: &mut Context<Self>) {
+  pub fn remove(&mut self, source: &SourcePath, cx: &mut Context<Self>) {
     self.interrupt();
     self.folders.retain(|folder| folder != source);
     let removed = self.sources.iter().position(|other| other.path() == source);
@@ -1763,7 +1769,7 @@ impl Library {
     }
     self.settings.unchecked.retain(|other| other != source);
     self.queue.retain(|other| other != source);
-    self.moves.retain(|(from, _)| from != source);
+    self.moves.retain(|change| change.from != *source);
     self.missing.remove(source);
     let ignored = &self.settings.ignored;
     self.settings.ignored_at.retain(|folder, _| ignored.contains(folder));
@@ -1783,8 +1789,9 @@ impl Library {
   /// Leaves a folder out of its sources: it's neither indexed nor searched. What's known about its photos is
   /// forgotten in a while.
   pub fn ignore(&mut self, folder: String, cx: &mut Context<Self>) {
-    if self.folders.contains(&folder) || !self.sources.iter().any(|source| source.has_folder(&folder)) {
-      let why = if self.folders.contains(&folder) {
+    let is_source = self.folders.iter().any(|source| *source == *folder);
+    if is_source || !self.sources.iter().any(|source| source.has_folder(&folder)) {
+      let why = if is_source {
         format!("{folder} is a source itself: uncheck or remove it")
       } else {
         format!("{folder} isn't in any source")
@@ -1816,7 +1823,7 @@ impl Library {
     self.save_settings();
     self.watch();
     let around = self.sources.iter().filter(|source| source.has_folder(folder));
-    for source in around.map(|source| source.path().to_string()).collect::<Vec<_>>() {
+    for source in around.map(|source| source.path().clone()).collect::<Vec<_>>() {
       self.recheck(source);
     }
     self.search(self.query.clone(), cx);
@@ -1829,43 +1836,44 @@ impl Library {
   }
 
   /// Has a source that's somewhere else now, or whose drive has another name, keep what's known about its photos.
-  pub fn relocate(&mut self, from: String, to: String, cx: &mut Context<Self>) {
-    if from == to || !self.folders.contains(&from) || self.moves.iter().any(|(other, _)| *other == from) {
+  pub fn relocate(&mut self, change: Move, cx: &mut Context<Self>) {
+    let is_waiting = self.moves.iter().any(|other| other.from == change.from);
+    if change.from == change.to || !self.folders.contains(&change.from) || is_waiting {
       return;
     }
-    self.status.settle(&About::Moving(from.clone()));
-    self.moves.push_back((from, to));
+    self.status.settle(&About::Moving(change.from.clone()));
+    self.moves.push_back(change);
     self.interrupt();
     self.index_next();
     cx.notify();
   }
 
   /// Changes the paths in everything that's saved, once they're changed in the index.
-  fn finish_move(&mut self, from: &str, to: &str, cx: &mut Context<Self>) {
+  fn finish_move(&mut self, change: &Move, cx: &mut Context<Self>) {
     let old = std::mem::take(&mut self.folders);
     self.folders = old.clone();
-    upkeep::move_all(&mut self.folders, from, to);
+    change.apply_to(&mut self.folders);
     let sources = std::mem::take(&mut self.sources);
-    let kept = |path: &String| sources.iter().find(|source| source.path() == path).cloned();
+    let kept = |path: &SourcePath| sources.iter().find(|source| source.path() == path).cloned();
     self.sources = self
       .folders
       .iter()
       .map(|path| kept(path).unwrap_or_else(|| Source::added(path)))
       .collect();
-    upkeep::move_all(&mut self.settings.unchecked, from, to);
-    upkeep::move_all(&mut self.settings.ignored, from, to);
+    change.apply_to(&mut self.settings.unchecked);
+    change.apply_to(&mut self.settings.ignored);
     self.settings.ignored_at = std::mem::take(&mut self.settings.ignored_at)
       .into_iter()
-      .map(|(folder, at)| (upkeep::moved(&folder, from, to).unwrap_or(folder), at))
+      .map(|(folder, at)| (change.now(folder), at))
       .collect();
-    self.collections.move_photos(from, to);
+    self.collections.move_photos(change);
     if let Some(like) = &mut self.query.like {
-      like.move_photos(from, to);
+      like.move_photos(change);
     }
     for turns in [&mut self.turns, &mut self.found_turns] {
       *turns = std::mem::take(turns)
         .into_iter()
-        .map(|(photo, turns)| (upkeep::moved(&photo, from, to).unwrap_or(photo), turns))
+        .map(|(photo, turns)| (change.now(photo), turns))
         .collect();
     }
     self.queue.retain(|path| self.folders.contains(path));
@@ -1881,9 +1889,9 @@ impl Library {
       .and_then(|()| store::save(&self.turns, &self.turns_file));
     self.watch();
     // Also those inside it that were added by themselves.
-    let new = old.iter().filter_map(|path| upkeep::moved(path, from, to));
+    let new = old.iter().filter_map(|path| change.moved(path.as_str()));
     for path in new.collect::<Vec<_>>() {
-      self.recheck(path);
+      self.recheck(path.into());
     }
     self.status.note(About::SavingFolders, saved);
     self.search(self.query.clone(), cx);
@@ -1920,11 +1928,11 @@ impl Library {
   }
 
   /// Checks one folder or catalog again, after any others that are waiting.
-  fn recheck(&mut self, source: String) {
+  fn recheck(&mut self, source: SourcePath) {
     if !self.folders.contains(&source) {
       return;
     }
-    if is_catalog(&source) {
+    if is_catalog(source.as_str()) {
       self.read_catalog(source.clone());
     }
     if !self.queue.contains(&source) {
@@ -1953,13 +1961,13 @@ impl Library {
     if self.indexing.is_some() || self.engine != EngineState::Ready || self.is_changing_index {
       return;
     }
-    if let Some((from, to)) = self.moves.pop_front() {
+    if let Some(change) = self.moves.pop_front() {
       self.is_changing_index = true;
       self.status.activity = Activity::Busy("updating the location".into());
       let updates = self.updates.clone();
       std::thread::spawn(move || {
-        let moved = upkeep::move_folder(&from, &to);
-        let _ = updates.unbounded_send(Update::Moved(from, to, moved));
+        let moved = upkeep::move_folder(&change);
+        let _ = updates.unbounded_send(Update::Moved(change, moved));
       });
       return;
     }
@@ -2030,17 +2038,17 @@ impl Library {
   }
 
   /// The photos in Selects and galleries. Searches for photos like those need to know them, wherever they are.
-  fn collected(&self) -> HashSet<String> {
+  fn collected(&self) -> HashSet<PhotoPath> {
     let galleries = self.collections.galleries.iter().flat_map(|gallery| &gallery.photos);
     galleries.chain(&self.collections.selects).cloned().collect()
   }
 
-  fn spawn_indexer(&self, folder: &str) -> anyhow::Result<Child> {
+  fn spawn_indexer(&self, source: &SourcePath) -> anyhow::Result<Child> {
     // At "utility" priority it uses an idle Mac fully but gives way to apps. "Background" is over ten times slower.
     let mut child = Command::new("/usr/sbin/taskpolicy")
       .args(["-c", "utility"])
       .arg(std::env::current_exe()?)
-      .args(["index", folder, "--upright"])
+      .args(["index", source.as_str(), "--upright"])
       .args(self.settings.needs_facts().then_some("--facts"))
       .args(
         self
@@ -2226,11 +2234,11 @@ mod tests {
     let directory = tempfile::tempdir().unwrap();
     let folder = directory.path().to_string_lossy().into_owned();
     std::fs::write(directory.path().join("folders.json"), format!("[{folder:?}]")).unwrap();
-    let [edited, other] = ["a.png", "b.png"].map(|name| format!("{folder}/{name}"));
-    let save = |photo: &String, width, height| image::RgbaImage::new(width, height).save(photo).unwrap();
+    let [edited, other] = ["a.png", "b.png"].map(|name| PhotoPath::from(format!("{folder}/{name}")));
+    let save = |photo: &PhotoPath, width, height| image::RgbaImage::new(width, height).save(photo).unwrap();
     let (updates, mut received) = unbounded();
     let library = cx.new(|_| Library::load(directory.path(), mpsc::channel().0, updates).unwrap());
-    let shown = |photo: &String, cx: &mut ::gpui::TestAppContext| {
+    let shown = |photo: &PhotoPath, cx: &mut ::gpui::TestAppContext| {
       library.update(cx, |library, cx| library.small_image(photo, cx));
       cx.run_until_parked();
       library.update(cx, |library, cx| {
@@ -2246,7 +2254,7 @@ mod tests {
       assert_eq!(shown(photo, cx), ((40, 20), (40, 20)));
     }
     save(&edited, 20, 60);
-    library.update(cx, |library, _| library.find_edited(&folder));
+    library.update(cx, |library, _| library.find_edited(&folder.as_str().into()));
     let found = ::futures::executor::block_on(received.next()).unwrap();
     assert!(matches!(&found, Update::Edited(photos, _) if *photos == HashSet::from([edited.clone()])));
     library.update(cx, |library, cx| library.apply(found, cx));
@@ -2287,13 +2295,17 @@ mod tests {
       // Stands in for the indexer, which has to stop first.
       let indexer = Command::new("/bin/cat").stdin(Stdio::piped()).spawn().unwrap();
       library.indexing = Some(("/b".into(), indexer));
-      library.relocate("/old".into(), "/new".into(), cx);
+      let change = Move {
+        from: "/old".into(),
+        to: "/new".into(),
+      };
+      library.relocate(change.clone(), cx);
       assert!(!library.is_changing_index && library.moves.len() == 1);
       assert_eq!(library.queue, ["/b"]);
       assert!(library.indexing.as_mut().unwrap().1.wait().unwrap().success());
 
       library.query.like = Some(library.collections.galleries[0].to_named());
-      library.apply(Update::Moved("/old".into(), "/new".into(), Ok(())), cx);
+      library.apply(Update::Moved(change, Ok(())), cx);
       assert_eq!(library.queue, ["/b", "/new", "/new/in"]);
       // The search goes on with the photos where they are now.
       assert_eq!(library.query.like, Some(library.collections.galleries[0].to_named()));
@@ -2304,8 +2316,8 @@ mod tests {
     assert_eq!(saved.collections.selects, ["/new/1.jpg", "/b/2.jpg"]);
     assert_eq!(saved.collections.galleries[0].photos, ["/new/in/3.jpg"]);
     assert_eq!(
-      (saved.turns("/new/1.jpg"), saved.turns("/b/2.jpg")),
-      (Turns::Once, Turns::Twice)
+      ["/new/1.jpg", "/b/2.jpg"].map(|photo| saved.turns(Photo::new(photo))),
+      [Turns::Once, Turns::Twice]
     );
     assert_eq!(saved.turns.len(), 2);
   }
@@ -2316,9 +2328,9 @@ mod tests {
     std::fs::write(directory.path().join("folders.json"), r#"["/x.photoslibrary"]"#).unwrap();
     let library = cx.new(|_| Library::load(directory.path(), mpsc::channel().0, unbounded().0).unwrap());
     let id = "0A1B2C3D-0000-0000-0000-000000000000";
-    let before = format!("/x.photoslibrary/originals/0/{id}.heic");
-    let after = format!("/x.photoslibrary/resources/renders/0/{id}_1_201_a.heic");
-    let gallery = |photo: &String| crate::collections::Named {
+    let before = PhotoPath::from(format!("/x.photoslibrary/originals/0/{id}.heic"));
+    let after = PhotoPath::from(format!("/x.photoslibrary/resources/renders/0/{id}_1_201_a.heic"));
+    let gallery = |photo: &PhotoPath| crate::collections::Named {
       name: "x".into(),
       photos: vec![photo.clone()],
     };
@@ -2326,7 +2338,7 @@ mod tests {
       library.collections.selects = vec![before.clone()];
       library.query.like = Some(gallery(&before));
       let names = HashMap::from([(after.clone(), "/x.photoslibrary/2026/01/1.heic".into())]);
-      let catalog = Catalog::of_library("/x.photoslibrary", names, HashSet::new());
+      let catalog = Catalog::of_library(&"/x.photoslibrary".into(), names, HashSet::new());
       library.apply(Update::Catalog("/x.photoslibrary".into(), Ok(catalog.into())), cx);
       assert_eq!(library.collections.selects, std::slice::from_ref(&after));
       assert_eq!(library.query.like, Some(gallery(&after)));
@@ -2345,7 +2357,7 @@ mod tests {
       library.indexing = Some(("/a".into(), indexer));
       library.queue.push_back("/b".into());
       library.engine = EngineState::Ready;
-      library.remove("/a", cx);
+      library.remove(&"/a".into(), cx);
       // It was being indexed, which stops, and doesn't start again.
       assert!(library.indexing.take().unwrap().1.wait().unwrap().success());
       assert_eq!(library.queue, ["/b"]);
@@ -2358,8 +2370,8 @@ mod tests {
     // If the app quits before that, it's for the next run.
     assert!(saved.is_forgetting_due);
     // A catalog without photos has nothing to wait for, once it's read.
-    assert_eq!(Source::added("/c.lrcat").indexed(), None);
-    let empty = Catalog::of_library("/c.lrcat", HashMap::new(), HashSet::new());
+    assert_eq!(Source::added(&"/c.lrcat".into()).indexed(), None);
+    let empty = Catalog::of_library(&"/c.lrcat".into(), HashMap::new(), HashSet::new());
     assert_eq!(Source::Catalog(empty.into()).indexed(), Some(Vec::new()));
     library.update(cx, |library, cx| {
       library.engine = EngineState::opening(directory.path());
@@ -2402,7 +2414,7 @@ mod tests {
       assert_eq!(library.queue, ["/a", "/b"]);
       // Adding one, or removing what it's in, is the end of that.
       library.add_folders(vec!["/a/1".into()], cx);
-      library.remove("/b", cx);
+      library.remove(&"/b".into(), cx);
     });
     assert_eq!(load().settings.ignored, ["/a/3", "/a/5"]);
   }
@@ -2458,11 +2470,12 @@ mod tests {
     let library = Library::load(directory.path(), mpsc::channel().0, unbounded().0).unwrap();
     let library = cx.new(|_| library);
     library.update(cx, |library, cx| {
-      let paths = |sources: &[Source]| -> Vec<String> { sources.iter().map(|source| source.path().into()).collect() };
+      let paths =
+        |sources: &[Source]| -> Vec<SourcePath> { sources.iter().map(|source| source.path().clone()).collect() };
       library.apply(Update::Missing(missing::missing(&library.sources)), cx);
       // "/a" is missing too, but on no drive.
-      assert!(library.is_missing("/a") && library.missing("/a").unwrap().drives.is_empty());
-      assert!(library.is_missing("/Volumes/Gone/b"));
+      assert!(library.is_missing(&"/a".into()) && library.missing(&"/a".into()).unwrap().drives.is_empty());
+      assert!(library.is_missing(&"/Volumes/Gone/b".into()));
       // Nor are the folders inside it there to open.
       let place = |folder: &str| folders::Place {
         source: "/Volumes/Gone/b".into(),

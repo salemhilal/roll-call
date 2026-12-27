@@ -13,6 +13,7 @@ use rclip::walk::{PathFilter, is_image};
 
 use crate::folders::Source;
 use crate::library::Update;
+use crate::paths::SourcePath;
 use crate::photos_library::is_library;
 use crate::{missing, native};
 
@@ -69,7 +70,7 @@ impl Drop for Watch {
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
 struct Watched {
   /// As it was added.
-  source: String,
+  source: SourcePath,
   /// With no symbolic links in it, as FSEvents has paths.
   path: PathBuf,
   is_catalog: bool,
@@ -112,20 +113,20 @@ fn places(sources: &[Source], filter: &PathFilter) -> BTreeSet<Watched> {
     let mut add = |path: &str, is_catalog| {
       if let Ok(path) = std::fs::canonicalize(path) {
         places.insert(Watched {
-          source: source.path().to_string(),
+          source: source.path().clone(),
           path,
           is_catalog,
         });
       }
     };
     match source {
-      Source::Folder(path) => add(path, false),
+      Source::Folder(path) => add(path.as_str(), false),
       // Photos writes to its database all the time, but a new or edited photo is also a new file.
-      Source::Unread(path) if !is_library(path.as_ref()) => add(path, true),
+      Source::Unread(path) if !is_library(path.as_ref()) => add(path.as_str(), true),
       Source::Unread(_) => {}
       Source::Catalog(catalog) => {
         if !catalog.is_library() {
-          add(&catalog.path, true);
+          add(catalog.path.as_str(), true);
         }
         for folder in catalog.folders_to_index(filter) {
           add(&folder, false);
@@ -176,13 +177,13 @@ fn watcher(places: &BTreeSet<Watched>, events: &mpsc::Sender<Message>) -> notify
 #[derive(Default)]
 struct Pending {
   /// When the changes began, and when to check.
-  changed: HashMap<String, (Instant, Instant)>,
-  checked: HashMap<String, Instant>,
+  changed: HashMap<SourcePath, (Instant, Instant)>,
+  checked: HashMap<SourcePath, Instant>,
 }
 
 impl Pending {
-  fn add(&mut self, source: &str, quiet: Duration, now: Instant) {
-    let (began, due) = self.changed.entry(source.to_string()).or_insert((now, now));
+  fn add(&mut self, source: &SourcePath, quiet: Duration, now: Instant) {
+    let (began, due) = self.changed.entry(source.clone()).or_insert((now, now));
     // A catalog's longer wait doesn't end early because of a photo, nor the other way around.
     *due = (*due).max(now + quiet).min(*began + LONGEST);
     if let Some(checked) = self.checked.get(source) {
@@ -195,8 +196,8 @@ impl Pending {
   }
 
   /// Those to check now.
-  fn take(&mut self, now: Instant) -> Vec<String> {
-    let due: Vec<String> = self
+  fn take(&mut self, now: Instant) -> Vec<SourcePath> {
+    let due: Vec<SourcePath> = self
       .changed
       .iter()
       .filter(|(_, (_, due))| *due <= now)
@@ -305,19 +306,19 @@ mod tests {
   fn waits_until_changes_stop_but_not_forever() {
     let start = Instant::now();
     let mut pending = Pending::default();
-    pending.add("a", QUIET, start);
-    pending.add("a", QUIET, start + 5 * SECOND);
+    pending.add(&"a".into(), QUIET, start);
+    pending.add(&"a".into(), QUIET, start + 5 * SECOND);
     assert!(pending.take(start + 14 * SECOND).is_empty());
     assert_eq!(pending.take(start + 15 * SECOND), ["a"]);
     assert_eq!(pending.next(), None);
     // Not again right away.
-    pending.add("a", QUIET, start + 16 * SECOND);
+    pending.add(&"a".into(), QUIET, start + 16 * SECOND);
     assert_eq!(pending.next(), Some(start + 75 * SECOND));
     pending.take(start + 75 * SECOND);
     // Changes that never stop.
     let start = start + 1000 * SECOND;
     for second in 0..400 {
-      pending.add("a", QUIET, start + second * SECOND);
+      pending.add(&"a".into(), QUIET, start + second * SECOND);
       if !pending.take(start + second * SECOND).is_empty() {
         assert_eq!(second * SECOND, LONGEST);
         return;
@@ -356,7 +357,7 @@ mod tests {
   #[test]
   fn asks_about_no_folder_inside_another() {
     let place = |path: &str, is_catalog| Watched {
-      source: String::new(),
+      source: "".into(),
       path: path.into(),
       is_catalog,
     };
@@ -379,7 +380,7 @@ mod tests {
     std::fs::create_dir(&real).unwrap();
     std::os::unix::fs::symlink(&real, &link).unwrap();
     let filter = PathFilter::new(&[]).unwrap();
-    let places = places(&[Source::Folder(link.to_string_lossy().into_owned())], &filter);
+    let places = places(&[Source::Folder(link.to_str().unwrap().into())], &filter);
     let place = places.first().unwrap();
     let (events, received) = mpsc::channel();
     let _watcher = watcher(&places, &events).unwrap();

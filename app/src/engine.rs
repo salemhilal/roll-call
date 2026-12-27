@@ -2,6 +2,7 @@
 
 use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
+use std::ops::Deref;
 use std::path::{Path, PathBuf};
 use std::time::SystemTime;
 
@@ -42,6 +43,7 @@ pub fn facts_file() -> Result<PathBuf> {
 pub fn scratch() -> Result<PathBuf> {
   Ok(datadir()?.join("scratch"))
 }
+use crate::paths::{Photo, PhotoPath};
 
 /// How much words count next to a gallery's photos.
 const TEXT_WEIGHT: f64 = 2.0;
@@ -69,9 +71,9 @@ pub fn open_index() -> Result<Db> {
 }
 
 /// What each photo looks like, as features of length 1, or zeros if it isn't in the index.
-pub fn features(db: &Db, photos: &[String]) -> Result<Vec<Vec<f32>>> {
-  let features = |photo: &String| -> Result<Vec<f32>> {
-    let vector = db.vector(photo)?;
+pub fn features(db: &Db, photos: &[PhotoPath]) -> Result<Vec<Vec<f32>>> {
+  let features = |photo: &PhotoPath| -> Result<Vec<f32>> {
+    let vector = db.vector(photo.as_str())?;
     Ok(vector.map_or(vec![0.0; VECTOR_SIZE], |vector| {
       rclip::vector::decode(&vector).map(|feature| feature as f32).collect()
     }))
@@ -84,7 +86,7 @@ pub struct Engine {
   pub model: Model,
   filter: PathFilter,
   /// The photos of the last search that aren't in the index, so that words can be added without reading them again.
-  read: RefCell<HashMap<String, Read>>,
+  read: RefCell<HashMap<PhotoPath, Read>>,
 }
 
 /// A photo that isn't in the index.
@@ -113,16 +115,16 @@ impl Engine {
   pub fn search(
     &self,
     query: &Query,
-    wanted: &(dyn Fn(&str) -> bool + Sync),
+    wanted: &(dyn Fn(&Photo) -> bool + Sync),
     limit: usize,
-  ) -> Result<Vec<(String, f32)>> {
+  ) -> Result<Vec<(PhotoPath, f32)>> {
     let mut features = vec![0.0; VECTOR_SIZE];
     if !query.text.trim().is_empty() {
       features = self.model.query_features(std::slice::from_ref(&query.text))?;
     }
     let mut like = HashSet::new();
     if let Some(examples) = &query.like {
-      like = examples.photos.iter().map(String::as_str).collect();
+      like = examples.photos.iter().map(PhotoPath::deref).collect();
       for (feature, average) in features.iter_mut().zip(self.average(&like)?) {
         // Photos are far more like each other than like any words, so words need a head start to count at all.
         *feature = *feature * TEXT_WEIGHT + average;
@@ -136,22 +138,22 @@ impl Engine {
       filter: &self.filter,
       directory: "/",
     };
-    let wanted = |photo: &str| !like.contains(photo) && wanted(photo);
+    let wanted = |photo: &str| !like.contains(Photo::new(photo)) && wanted(Photo::new(photo));
     let results = search.rank_wanted(&features, &wanted, limit, None)?;
     Ok(
       results
         .into_iter()
-        .map(|result| (result.filepath, result.score as f32))
+        .map(|result| (result.filepath.into(), result.score as f32))
         .collect(),
     )
   }
 
   /// What the photos have in common, as features of length 1. Those that aren't in the index are read.
-  fn average(&self, photos: &HashSet<&str>) -> Result<Vec<f64>> {
+  fn average(&self, photos: &HashSet<&Photo>) -> Result<Vec<f64>> {
     let mut average = vec![0.0; VECTOR_SIZE];
     let mut others = Vec::new();
     for &photo in photos {
-      match self.db.vector(photo)? {
+      match self.db.vector(photo.as_str())? {
         Some(vector) => add(&mut average, rclip::vector::decode(&vector)),
         None => others.push(photo),
       }
@@ -168,12 +170,12 @@ impl Engine {
   }
 
   /// Has exactly these photos in `read`.
-  fn read(&self, photos: &[&str]) -> Result<()> {
-    let modified = |photo: &str| std::fs::metadata(photo).and_then(|metadata| metadata.modified()).ok();
+  fn read(&self, photos: &[&Photo]) -> Result<()> {
+    let modified = |photo: &Photo| std::fs::metadata(photo).and_then(|metadata| metadata.modified()).ok();
     let mut read = self.read.borrow_mut();
-    let wanted: HashSet<&str> = photos.iter().copied().collect();
-    read.retain(|photo, read| wanted.contains(photo.as_str()) && read.modified == modified(photo));
-    let new: Vec<&str> = photos
+    let wanted: HashSet<&Photo> = photos.iter().copied().collect();
+    read.retain(|photo, read| wanted.contains(&**photo) && read.modified == modified(photo));
+    let new: Vec<&Photo> = photos
       .iter()
       .copied()
       .filter(|photo| !read.contains_key(*photo))
@@ -198,7 +200,7 @@ impl Engine {
       for (photo, input) in photos.iter().zip(&inputs) {
         let features = input.as_ref().and_then(|_| features.next());
         let modified = modified(photo);
-        read.insert(photo.to_string(), Read { modified, features });
+        read.insert((*photo).to_owned(), Read { modified, features });
       }
     }
     Ok(())
@@ -206,8 +208,8 @@ impl Engine {
 }
 
 /// What the model takes for a photo, or nothing if it can't be read.
-fn input(photo: &str) -> Option<Vec<f32>> {
-  let image = read_image(photo, None, Some(preprocess::IMAGE_SIZE)).ok()?;
+fn input(photo: &Photo) -> Option<Vec<f32>> {
+  let image = read_image(photo.as_str(), None, Some(preprocess::IMAGE_SIZE)).ok()?;
   Some(preprocess::preprocess(&image))
 }
 
@@ -233,7 +235,7 @@ mod tests {
     std::fs::write(&broken, "not a photo").unwrap();
     let engine = Engine::open().unwrap();
     let like = |photos: &[&Path]| {
-      let photos = photos.iter().map(|photo| photo.to_str().unwrap().to_string()).collect();
+      let photos = photos.iter().map(|photo| photo.to_str().unwrap().into()).collect();
       let query = Query {
         text: String::new(),
         like: Some(Named {
@@ -249,12 +251,12 @@ mod tests {
     for photos in [&[copy.as_path()][..], &[&broken, &copy], &[&copy]] {
       let found = like(photos).unwrap();
       println!("{found:#?}");
-      assert_eq!(found[0].0, photo);
+      assert_eq!(found[0].0, *photo);
       assert!(found[0].1 > 0.98, "{}", found[0].1);
     }
     assert!(like(&[&broken]).is_err());
     // One that's in the index isn't found as like itself.
     let found = like(&[Path::new(&photo)]).unwrap();
-    assert!(found.iter().all(|(other, _)| *other != photo));
+    assert!(found.iter().all(|(other, _)| *other != *photo));
   }
 }

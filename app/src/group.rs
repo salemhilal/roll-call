@@ -5,6 +5,7 @@ use std::collections::HashSet;
 use serde::{Deserialize, Serialize};
 
 use crate::order::dot;
+use crate::paths::PhotoPath;
 
 /// What photos are compared by.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -241,19 +242,19 @@ pub struct Place {
 }
 
 /// Two photos at each end of a layer's range, and how alike they are in percent.
-pub type Pairs = [(u8, String, String); 2];
+pub type Pairs = [(u8, PhotoPath, PhotoPath); 2];
 
 /// What a search found, or what's in Selects or a gallery, in the order it's shown in.
 #[derive(Clone, Debug, PartialEq)]
 pub enum Found {
-  Plain(Vec<String>),
+  Plain(Vec<PhotoPath>),
   Grouped(Groups),
 }
 
 /// Photos in stacks, and those in groups.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Groups {
-  photos: Vec<String>,
+  photos: Vec<PhotoPath>,
   /// Where each photo is. There are as many, which is why both are private. Stacks and groups are together.
   places: Vec<Place>,
   /// For each layer. Nothing if photos came or went since they were grouped.
@@ -266,15 +267,15 @@ impl Default for Found {
   }
 }
 
-impl From<Vec<String>> for Found {
-  fn from(photos: Vec<String>) -> Self {
+impl From<Vec<PhotoPath>> for Found {
+  fn from(photos: Vec<PhotoPath>) -> Self {
     Found::Plain(photos)
   }
 }
 
 impl Found {
   /// Photos and the place of each. No photos aren't grouped.
-  pub fn grouped(photos: Vec<(String, Place)>, examples: Option<Vec<Option<Pairs>>>) -> Self {
+  pub fn grouped(photos: Vec<(PhotoPath, Place)>, examples: Option<Vec<Option<Pairs>>>) -> Self {
     if photos.is_empty() {
       return Found::default();
     }
@@ -286,7 +287,7 @@ impl Found {
     })
   }
 
-  pub fn photos(&self) -> &[String] {
+  pub fn photos(&self) -> &[PhotoPath] {
     match self {
       Found::Plain(photos) => photos,
       Found::Grouped(groups) => &groups.photos,
@@ -294,7 +295,7 @@ impl Found {
   }
 
   /// The photos and the place of each, if they're grouped.
-  pub fn places(&self) -> Option<(&[String], &[Place])> {
+  pub fn places(&self) -> Option<(&[PhotoPath], &[Place])> {
     match self {
       Found::Plain(_) => None,
       Found::Grouped(groups) => Some((&groups.photos, &groups.places)),
@@ -326,14 +327,14 @@ impl Found {
 
   /// The same for these photos: those that are gone leave their places, and new ones are by themselves until all are
   /// grouped again.
-  pub fn changed(self, photos: &[String]) -> Self {
-    let there: HashSet<&String> = photos.iter().collect();
-    let mut placed: Vec<(String, Place)> = match self {
+  pub fn changed(self, photos: &[PhotoPath]) -> Self {
+    let there: HashSet<&PhotoPath> = photos.iter().collect();
+    let mut placed: Vec<(PhotoPath, Place)> = match self {
       Found::Plain(_) => Vec::new(),
       Found::Grouped(groups) => groups.photos.into_iter().zip(groups.places).collect(),
     };
     placed.retain(|(photo, _)| there.contains(photo));
-    let known: HashSet<&String> = placed.iter().map(|(photo, _)| photo).collect();
+    let known: HashSet<&PhotoPath> = placed.iter().map(|(photo, _)| photo).collect();
     let next = placed.iter().map(|(_, place)| place.stack + 1).max().unwrap_or(0);
     let new = photos.iter().filter(|photo| !known.contains(photo));
     let new: Vec<_> = (next..)
@@ -436,7 +437,7 @@ mod tests {
     let placed = |photos: &[(&str, Place)]| {
       photos
         .iter()
-        .map(|(photo, place)| (photo.to_string(), *place))
+        .map(|(photo, place)| (PhotoPath::from(*photo), *place))
         .collect()
     };
     let found = Found::grouped(
@@ -449,7 +450,7 @@ mod tests {
       Some(vec![None]),
     );
     assert_eq!(found.count_groups(), Some((1, 1)));
-    let changed = found.changed(&["5", "2", "3", "4"].map(String::from));
+    let changed = found.changed(&["5", "2", "3", "4"].map(PhotoPath::from));
     let expected = placed(&[
       ("4", place(0, Some(0))),
       ("2", place(1, Some(0))),
@@ -472,10 +473,10 @@ mod tests {
     let all = db.filepaths("/").unwrap();
     // Runs of neighbors, for the few pairs that are nearly the same.
     let runs = all.chunks(20).step_by((all.len() / 20 / 175).max(1));
-    let photos: Vec<String> = runs.flatten().cloned().collect();
+    let photos: Vec<PhotoPath> = runs.flatten().map(|photo| photo.as_str().into()).collect();
     let facts = facts.facts(&photos, 8, crate::facts::Enough::Everything).unwrap();
     let anything = photos.iter().map(|photo| {
-      let vector = db.vector(photo).unwrap()?;
+      let vector = db.vector(photo.as_str()).unwrap()?;
       Some(rclip::vector::decode(&vector).map(|value| value as f32).collect())
     });
     let anything: Features = anything.collect();
@@ -516,7 +517,7 @@ mod tests {
     for count in [500, 2500, 10_000] {
       let photos = all.iter().step_by((all.len() / count).max(1)).take(count);
       let features = photos.map(|photo| {
-        let vector = db.vector(photo).unwrap()?;
+        let vector = db.vector(photo.as_str()).unwrap()?;
         Some(rclip::vector::decode(&vector).map(|value| value as f32).collect())
       });
       let features: Features = features.collect();

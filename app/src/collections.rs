@@ -6,6 +6,8 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 use serde::{Deserialize, Serialize};
 
+use crate::paths::{Move, Photo, PhotoPath};
+
 /// Which gallery, whatever happens to it and to the others. It isn't saved: each run of the app has its own.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct GalleryId(u64);
@@ -27,24 +29,24 @@ pub struct Gallery {
   #[serde(skip, default = "GalleryId::new")]
   pub id: GalleryId,
   pub name: String,
-  pub photos: Vec<String>,
+  pub photos: Vec<PhotoPath>,
 }
 
 /// Photos and what to call them: those that a gallery had, Selects, or some that were dropped.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Named {
   pub name: String,
-  pub photos: Vec<String>,
+  pub photos: Vec<PhotoPath>,
 }
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub struct Collections {
-  pub selects: Vec<String>,
+  pub selects: Vec<PhotoPath>,
   pub galleries: Vec<Gallery>,
 }
 
 /// Has other files in place of some, for the same photos.
-fn replace(photos: &mut Vec<String>, now: &HashMap<String, String>) {
+fn replace(photos: &mut Vec<PhotoPath>, now: &HashMap<PhotoPath, PhotoPath>) {
   for photo in photos.iter_mut() {
     if let Some(now) = now.get(photo) {
       photo.clone_from(now);
@@ -73,13 +75,13 @@ impl Gallery {
 }
 
 impl Named {
-  /// Changes the photos' paths after the folder `from` became `to`.
-  pub fn move_photos(&mut self, from: &str, to: &str) {
-    crate::upkeep::move_all(&mut self.photos, from, to);
+  /// Changes the photos' paths after a source moved.
+  pub fn move_photos(&mut self, change: &Move) {
+    change.apply_to(&mut self.photos);
   }
 
   /// See `Collections::replace`.
-  pub fn replace(&mut self, now: &HashMap<String, String>) {
+  pub fn replace(&mut self, now: &HashMap<PhotoPath, PhotoPath>) {
     replace(&mut self.photos, now);
   }
 }
@@ -94,24 +96,24 @@ impl Collections {
     self.galleries.iter_mut().find(|gallery| gallery.id == id)
   }
 
-  pub fn is_select(&self, photo: &str) -> bool {
-    self.selects.iter().any(|select| select == photo)
+  pub fn is_select(&self, photo: &Photo) -> bool {
+    self.selects.iter().any(|select| **select == *photo)
   }
 
-  /// Changes the photos' paths after the folder `from` became `to`.
-  pub fn move_photos(&mut self, from: &str, to: &str) {
-    crate::upkeep::move_all(&mut self.selects, from, to);
+  /// Changes the photos' paths after a source moved.
+  pub fn move_photos(&mut self, change: &Move) {
+    change.apply_to(&mut self.selects);
     self
       .galleries
       .iter_mut()
-      .for_each(|gallery| crate::upkeep::move_all(&mut gallery.photos, from, to));
+      .for_each(|gallery| change.apply_to(&mut gallery.photos));
   }
 
   /// Adds the photos to Selects or, if they're all there, takes them out.
-  pub fn toggle_selects(&mut self, photos: &[String]) {
-    let selects: HashSet<&String> = self.selects.iter().collect();
+  pub fn toggle_selects(&mut self, photos: &[PhotoPath]) {
+    let selects: HashSet<&PhotoPath> = self.selects.iter().collect();
     if photos.iter().all(|photo| selects.contains(photo)) {
-      let photos: HashSet<&String> = photos.iter().collect();
+      let photos: HashSet<&PhotoPath> = photos.iter().collect();
       self.selects.retain(|select| !photos.contains(select));
     } else {
       self.add(photos, None);
@@ -119,7 +121,7 @@ impl Collections {
   }
 
   /// Has other files in place of some, for the same photos.
-  pub fn replace(&mut self, now: &HashMap<String, String>) {
+  pub fn replace(&mut self, now: &HashMap<PhotoPath, PhotoPath>) {
     replace(&mut self.selects, now);
     self
       .galleries
@@ -159,14 +161,14 @@ impl Collections {
   }
 
   /// Adds the photos to a gallery, or to Selects without one, except those there already.
-  pub fn add(&mut self, new: &[String], gallery: Option<GalleryId>) {
+  pub fn add(&mut self, new: &[PhotoPath], gallery: Option<GalleryId>) {
     let photos = match gallery {
       Some(id) => self.gallery_mut(id).map(|gallery| &mut gallery.photos),
       None => Some(&mut self.selects),
     };
     if let Some(photos) = photos {
-      let mut there: HashSet<String> = photos.iter().cloned().collect();
-      photos.extend(new.iter().filter(|photo| there.insert(photo.to_string())).cloned());
+      let mut there: HashSet<PhotoPath> = photos.iter().cloned().collect();
+      photos.extend(new.iter().filter(|photo| there.insert((*photo).clone())).cloned());
     }
   }
 }
@@ -179,11 +181,11 @@ mod tests {
   fn toggles_selects_in_the_order_picked() {
     let mut collections = Collections::default();
     for photo in ["b", "a", "c", "a"] {
-      collections.toggle_selects(&[photo.to_string()]);
+      collections.toggle_selects(&[photo.into()]);
     }
     assert_eq!(collections.selects, ["b", "c"]);
     // Together, they're added until all are there.
-    let both = ["c".to_string(), "d".to_string()];
+    let both = ["c", "d"].map(PhotoPath::from);
     collections.toggle_selects(&both);
     assert_eq!(collections.selects, ["b", "c", "d"]);
     collections.toggle_selects(&both);
@@ -246,7 +248,7 @@ mod tests {
       ("a", Some(taxis)),
       ("x", Some(deleted)),
     ] {
-      collections.add(&[photo.to_string()], gallery);
+      collections.add(&[photo.into()], gallery);
     }
     assert_eq!(collections.selects, ["a", "b"]);
     assert_eq!(collections.galleries[0].photos, ["a", "c"]);

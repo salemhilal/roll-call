@@ -8,6 +8,7 @@ use anyhow::{Context, Result};
 use rusqlite::Connection;
 
 use crate::catalog::Catalog;
+use crate::paths::{Photo, PhotoPath, SourcePath};
 
 const DATABASE: &str = "database/Photos.sqlite";
 /// Seconds from 1970 to 2001, where the dates in Photos begin.
@@ -25,8 +26,8 @@ pub fn usual() -> Option<std::path::PathBuf> {
   library.is_dir().then_some(library)
 }
 
-pub fn load(path: &str, scratch: &Path) -> Result<Catalog> {
-  let database = Path::new(path).join(DATABASE);
+pub fn load(path: &SourcePath, scratch: &Path) -> Result<Catalog> {
+  let database = AsRef::<Path>::as_ref(path).join(DATABASE);
   if let Err(error) = std::fs::File::open(&database)
     && error.kind() == std::io::ErrorKind::PermissionDenied
   {
@@ -36,7 +37,7 @@ pub fn load(path: &str, scratch: &Path) -> Result<Catalog> {
   read(path, &Connection::open(copy)?)
 }
 
-fn read(path: &str, database: &Connection) -> Result<Catalog> {
+fn read(path: &SourcePath, database: &Connection) -> Result<Catalog> {
   let columns = "SELECT count(*) FROM pragma_table_info('ZASSET') WHERE name = 'ZBUNDLESCOPE'";
   let has_scope = database.query_row(columns, [], |row| row.get::<_, i64>(0))? > 0;
   // Not videos, what's in the trash or hidden, the other shots of a burst, nor what others shared.
@@ -65,9 +66,9 @@ fn read(path: &str, database: &Connection) -> Result<Catalog> {
     // What it was called when it was taken, but as the kind of file it is here.
     let name = name.replace('/', ":");
     let stem = name.rsplit_once('.').map_or(&*name, |(stem, _)| stem);
-    let kind = photo.rsplit_once('.').map_or("", |(_, kind)| kind);
+    let kind = photo.rsplit_once('.').map_or("", |(_, kind)| kind).to_string();
     let month = month.as_deref().unwrap_or("no date");
-    names.insert(photo.clone(), format!("{path}/{month}/{stem}.{kind}"));
+    names.insert(PhotoPath::from(photo), format!("{path}/{month}/{stem}.{kind}"));
     folders.insert(folder);
   }
   Ok(Catalog::of_library(path, names, folders))
@@ -75,7 +76,7 @@ fn read(path: &str, database: &Connection) -> Result<Catalog> {
 
 /// The file that shows the photo as Photos does, and the folder to index for it. An original that's only in iCloud has
 /// a smaller version here.
-fn find(library: &str, id: &str, folder: &str, file: &str, is_edited: bool) -> Option<(String, String)> {
+fn find(library: &SourcePath, id: &str, folder: &str, file: &str, is_edited: bool) -> Option<(String, String)> {
   let first = id.get(..1)?;
   let edits = ["jpeg", "heic"].map(|kind| ("resources/renders", format!("{first}/{id}_1_201_a.{kind}")));
   let smaller = [
@@ -99,8 +100,8 @@ fn find(library: &str, id: &str, folder: &str, file: &str, is_edited: bool) -> O
 }
 
 /// What Photos calls the photo, whichever file shows it.
-pub fn id(photo: &str) -> Option<&str> {
-  let (folder, name) = photo.rsplit_once('/')?;
+pub fn id(photo: &Photo) -> Option<&str> {
+  let (folder, name) = photo.as_str().rsplit_once('/')?;
   let is_inside = Path::new(folder).ancestors().any(is_library);
   name.get(..36).filter(|_| is_inside)
 }
@@ -173,12 +174,12 @@ pub mod tests {
     write(&library);
     let path = library.to_str().unwrap();
     let scratch = tempfile::tempdir().unwrap();
-    let catalog = Catalog::load(path, scratch.path()).unwrap();
+    let catalog = Catalog::load(&path.into(), scratch.path()).unwrap();
     assert_eq!(std::fs::read_dir(scratch.path()).unwrap().count(), 0);
     assert_eq!(catalog.len(), 3);
     let shown = |file: String| {
       catalog
-        .shown(&format!("{path}/{file}"))
+        .shown(Photo::new(&format!("{path}/{file}")))
         .map(|shown| shown[path.len()..].to_string())
     };
     let (a, b, c) = (an_id('A'), an_id('B'), an_id('C'));
@@ -198,10 +199,10 @@ pub mod tests {
       assert_eq!(shown(other), None);
     }
     // A photo in a gallery from before it was edited.
-    let before = format!("{path}/originals/B/{b}.jpeg");
+    let before = PhotoPath::from(format!("{path}/originals/B/{b}.jpeg"));
     assert_eq!(
       catalog.now(std::slice::from_ref(&before)),
-      HashMap::from([(before, format!("{path}/{edited}"))])
+      HashMap::from([(before, format!("{path}/{edited}").into())])
     );
     assert_eq!(
       catalog.folders(),

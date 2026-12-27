@@ -49,7 +49,7 @@ struct Marquee {
   /// The pointer, in the window.
   pointer: Point<Pixels>,
   /// What was selected already and stays so.
-  kept: HashSet<String>,
+  kept: HashSet<PhotoPath>,
   /// It isn't just a click.
   dragged: bool,
   modifiers: Modifiers,
@@ -68,13 +68,13 @@ struct Pinch {
 #[derive(Default)]
 pub struct Grid {
   /// The photos in `layout`, and the search and the view they're from.
-  shown: Vec<String>,
+  shown: Vec<PhotoPath>,
   /// What's known about each of them, if there are stacks.
   tiles: Vec<TileInfo>,
   /// All the photos of closed stacks, by the index of the one on top.
-  under: HashMap<usize, Rc<[String]>>,
+  under: HashMap<usize, Rc<[PhotoPath]>>,
   /// By their first photos.
-  pub open: HashSet<String>,
+  pub open: HashSet<PhotoPath>,
   query: Query,
   order: Order,
   layers: Vec<Layer>,
@@ -89,9 +89,9 @@ pub struct Grid {
   /// By the photo's index.
   motions: HashMap<usize, Motion>,
   /// The selected photos, if they're not just the current one, which is always one of them.
-  pub group: HashSet<String>,
+  pub group: HashSet<PhotoPath>,
   /// The photo that a range is selected from, if it isn't the current one.
-  anchor: Option<String>,
+  anchor: Option<PhotoPath>,
   marquee: Option<Marquee>,
   pinch: Option<Pinch>,
 }
@@ -140,9 +140,9 @@ impl Grid {
 
 /// A photo in the grid, which may stand for a closed stack.
 pub(super) struct Tile<'a> {
-  pub photo: &'a String,
+  pub photo: &'a PhotoPath,
   /// All the photos of the closed stack that it's on top of, itself included. Otherwise there are none.
-  pub under: Vec<&'a String>,
+  pub under: Vec<&'a PhotoPath>,
   info: TileInfo,
 }
 
@@ -165,11 +165,11 @@ impl TileInfo {
 
 /// Photos being dragged.
 #[derive(Clone)]
-pub struct Dragged(pub Rc<[String]>);
+pub struct Dragged(pub Rc<[PhotoPath]>);
 
 impl SearchWindow {
   /// The view's photos, in the order they were found or added.
-  fn collection<'a>(&self, cx: &'a App) -> &'a [String] {
+  fn collection<'a>(&self, cx: &'a App) -> &'a [PhotoPath] {
     let library = self.library.read(cx);
     match self.view {
       View::Search => library.results(),
@@ -179,7 +179,7 @@ impl SearchWindow {
   }
 
   /// The same in the order of their groups, and the place of each, if they're grouped.
-  fn grouped<'a>(&self, cx: &'a App) -> Option<(&'a [String], &'a [group::Place])> {
+  fn grouped<'a>(&self, cx: &'a App) -> Option<(&'a [PhotoPath], &'a [group::Place])> {
     let library = self.library.read(cx);
     match self.view {
       View::Search => library.grouped_results(),
@@ -196,7 +196,7 @@ impl SearchWindow {
       info: TileInfo::default(),
     };
     let folder = self.shown_folder(cx).filter(|_| self.view == View::Search);
-    let is_in = |photo: &String| {
+    let is_in = |photo: &PhotoPath| {
       folder
         .as_ref()
         .is_none_or(|folder| folder.contains(&library.sources, photo))
@@ -211,7 +211,7 @@ impl SearchWindow {
       let all = &photos[start..start + stack.len()];
       start += stack.len();
       let is_open = self.grid.open.contains(&all[0]);
-      let shown: Vec<&String> = all.iter().filter(|photo| is_in(photo)).collect();
+      let shown: Vec<&PhotoPath> = all.iter().filter(|photo| is_in(photo)).collect();
       let info = |index| TileInfo {
         stack: stack[0].stack,
         group: stack[0].group,
@@ -253,7 +253,7 @@ impl SearchWindow {
   }
 
   /// The photos, with those under the ones on top of closed stacks.
-  pub(super) fn with_stacks(&self, photos: &HashSet<String>, cx: &App) -> Vec<String> {
+  pub(super) fn with_stacks(&self, photos: &HashSet<PhotoPath>, cx: &App) -> Vec<PhotoPath> {
     let tiles = self.tiles(cx).into_iter();
     tiles
       .filter(|tile| photos.contains(tile.photo))
@@ -269,7 +269,7 @@ impl SearchWindow {
   }
 
   /// The photos of the stack that the current tile is on top of or in, or none.
-  fn stack<'a>(&self, cx: &'a App) -> Vec<&'a String> {
+  fn stack<'a>(&self, cx: &'a App) -> Vec<&'a PhotoPath> {
     let mut tiles = self.tiles(cx);
     let Some(info) = tiles
       .get(self.selected)
@@ -286,7 +286,7 @@ impl SearchWindow {
   }
 
   /// The stack that the viewer is in, and which of its photos it shows.
-  pub(super) fn inside<'a>(&self, cx: &'a App) -> Option<(Vec<&'a String>, usize)> {
+  pub(super) fn inside<'a>(&self, cx: &'a App) -> Option<(Vec<&'a PhotoPath>, usize)> {
     let (photo, index) = self.inside.as_ref().filter(|_| self.viewing)?;
     let stack = self.stack(cx);
     // After it was taken out of a gallery, the next one is in its place.
@@ -324,7 +324,7 @@ impl SearchWindow {
   }
 
   /// The photo that the viewer shows, or the current one in the grid.
-  pub(super) fn current_photo(&self, cx: &App) -> Option<String> {
+  pub(super) fn current_photo(&self, cx: &App) -> Option<PhotoPath> {
     match self.inside(cx) {
       Some((stack, index)) => Some(stack[index].clone()),
       None => self.selected_photo(cx),
@@ -356,24 +356,24 @@ impl SearchWindow {
       self.library.update(cx, |library, _| library.group(&photos));
     }
     let tiles = self.tiles(cx);
-    let photos: Vec<String> = tiles.iter().map(|tile| tile.photo.clone()).collect();
+    let photos: Vec<PhotoPath> = tiles.iter().map(|tile| tile.photo.clone()).collect();
     let infos: Vec<TileInfo> = tiles.iter().map(|tile| tile.info).collect();
     // What was selected may be under another photo now.
     let mut on_top = HashMap::new();
     if photos != self.grid.shown {
-      let mut selected: HashSet<&String> = self.grid.group.iter().collect();
+      let mut selected: HashSet<&PhotoPath> = self.grid.group.iter().collect();
       selected.extend(self.grid.shown.get(self.selected));
       for tile in &tiles {
         for photo in &tile.under {
           if selected.contains(photo) {
-            on_top.insert(photo.to_string(), tile.photo.clone());
+            on_top.insert(PhotoPath::clone(photo), tile.photo.clone());
           }
         }
       }
     }
     let under = tiles.iter().enumerate().filter(|(_, tile)| !tile.under.is_empty());
     let under = under
-      .map(|(index, tile)| (index, tile.under.iter().map(|photo| photo.to_string()).collect()))
+      .map(|(index, tile)| (index, tile.under.iter().copied().cloned().collect()))
       .collect();
     drop(tiles);
     if self.view != View::Search {
@@ -411,7 +411,7 @@ impl SearchWindow {
         .into_iter()
         .map(|photo| on_top.remove(&photo).unwrap_or(photo))
         .collect();
-      let there: HashSet<&String> = photos.iter().collect();
+      let there: HashSet<&PhotoPath> = photos.iter().collect();
       grid.group.retain(|photo| there.contains(photo));
       if !photos
         .get(self.selected)
@@ -524,7 +524,7 @@ impl SearchWindow {
     }
   }
 
-  pub(super) fn is_selected(&self, index: usize, photo: &str) -> bool {
+  pub(super) fn is_selected(&self, index: usize, photo: &Photo) -> bool {
     if self.grid.group.is_empty() {
       index == self.selected
     } else {
@@ -533,7 +533,7 @@ impl SearchWindow {
   }
 
   /// The selected photos, in order. A closed stack is all of its photos. The viewer is only about the one it shows.
-  pub(super) fn targets(&self, cx: &App) -> Vec<String> {
+  pub(super) fn targets(&self, cx: &App) -> Vec<PhotoPath> {
     if self.viewing {
       return self.current_photo(cx).into_iter().collect();
     }
@@ -556,7 +556,7 @@ impl SearchWindow {
 
   /// Selects every photo from where the last range began to this one, besides what's selected already if `add`.
   pub(super) fn select_to(&mut self, index: usize, add: bool, cx: &mut Context<Self>) {
-    let photos: Vec<String> = self.photos(cx).into_iter().cloned().collect();
+    let photos: Vec<PhotoPath> = self.photos(cx).into_iter().cloned().collect();
     let Some(last) = photos.len().checked_sub(1) else {
       return;
     };
@@ -579,7 +579,7 @@ impl SearchWindow {
 
   /// Adds the photo to the selection or takes it out. The last one stays.
   pub(super) fn toggle(&mut self, index: usize, cx: &mut Context<Self>) {
-    let photos: Vec<String> = self.photos(cx).into_iter().cloned().collect();
+    let photos: Vec<PhotoPath> = self.photos(cx).into_iter().cloned().collect();
     let (Some(photo), Some(current)) = (photos.get(index), photos.get(self.selected)) else {
       return;
     };
@@ -709,9 +709,9 @@ impl SearchWindow {
     }
     let inside = self.grid.layout.within(Rect::between(from, to));
     let photos = self.photos(cx);
-    let inside: Vec<(usize, String)> = inside
+    let inside: Vec<(usize, PhotoPath)> = inside
       .into_iter()
-      .filter_map(|index| Some((index, photos.get(index)?.to_string())))
+      .filter_map(|index| Some((index, PhotoPath::clone(photos.get(index)?))))
       .collect();
     let Some(marquee) = &mut self.grid.marquee else { return };
     marquee.dragged = true;
@@ -781,7 +781,7 @@ impl SearchWindow {
         .copied()
         .collect::<Vec<_>>(),
     );
-    let group: Rc<[String]> = if self.grid.group.is_empty() {
+    let group: Rc<[PhotoPath]> = if self.grid.group.is_empty() {
       Rc::new([])
     } else {
       self.targets(cx).into()
@@ -949,7 +949,7 @@ impl SearchWindow {
     )
   }
 
-  fn tile(&self, index: usize, group: &Rc<[String]>, cx: &mut Context<Self>) -> impl IntoElement + use<> {
+  fn tile(&self, index: usize, group: &Rc<[PhotoPath]>, cx: &mut Context<Self>) -> impl IntoElement + use<> {
     let photo = self.grid.shown[index].clone();
     let image = self.library.update(cx, |library, cx| library.tile_image(&photo, cx));
     let under = self.grid.under.get(&index).cloned();
@@ -1097,7 +1097,7 @@ impl SearchWindow {
       })
       // Past the window's edge, macOS takes over, and other apps can take the files.
       .external_drag_payload(|Dragged(photos): &Dragged, _, _| {
-        let files = photos.iter().map(|photo| (PathBuf::from(photo), false));
+        let files = photos.iter().map(|photo| (PathBuf::from(photo.as_str()), false));
         Some(ExternalDragPayload::Files(FileDragPaths::new(files)))
       })
   }

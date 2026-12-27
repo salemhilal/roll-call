@@ -13,6 +13,7 @@ use rclip::walk::PathFilter;
 use rusqlite::{Connection, OpenFlags};
 
 use crate::folders::contains;
+use crate::paths::{Photo, PhotoPath, SourcePath};
 use crate::photos_library::{self, is_library};
 
 pub fn is_catalog(path: &str) -> bool {
@@ -29,9 +30,9 @@ pub struct Root {
 }
 
 /// As it was when it was read. See `Source::Unread` for before that.
-#[derive(Debug, Default)]
+#[derive(Debug)]
 pub struct Catalog {
-  pub path: String,
+  pub path: SourcePath,
   pub roots: Vec<Root>,
   /// See `key`.
   photos: HashSet<String>,
@@ -39,12 +40,13 @@ pub struct Catalog {
   folders: Vec<String>,
   /// For an Apple Photos library, its photos, and where each one is shown: in a folder for its month, with the name it
   /// was taken with. The files themselves have neither.
-  names: HashMap<String, String>,
+  names: HashMap<PhotoPath, String>,
 }
 
 /// The photo's path without the extension: Lightroom lists a RAW file and the JPEG shot with it as one photo, under the
 /// RAW file, while rclip indexes only the JPEG.
-fn key(photo: &str) -> String {
+fn key(photo: &Photo) -> String {
+  let photo = photo.as_str();
   let name = photo.rfind('/').map_or(0, |slash| slash + 1);
   let end = photo[name..]
     .rfind('.')
@@ -55,17 +57,17 @@ fn key(photo: &str) -> String {
 
 impl Catalog {
   /// Copies the catalog into `scratch` to read it.
-  pub fn load(path: &str, scratch: &Path) -> Result<Self> {
+  pub fn load(path: &SourcePath, scratch: &Path) -> Result<Self> {
     std::fs::create_dir_all(scratch)?;
     let copies = tempfile::tempdir_in(scratch)?;
-    if is_library(Path::new(path)) {
+    if is_library(path.as_ref()) {
       return photos_library::load(path, copies.path()).with_context(|| format!("cannot read {path}"));
     }
-    let copy = copy(Path::new(path), copies.path()).with_context(|| format!("cannot read {path}"))?;
+    let copy = copy(path.as_ref(), copies.path()).with_context(|| format!("cannot read {path}"))?;
     Self::read(path, &copy).with_context(|| format!("cannot read {path}"))
   }
 
-  fn read(path: &str, copy: &Path) -> Result<Self> {
+  fn read(path: &SourcePath, copy: &Path) -> Result<Self> {
     // Writable, because SQLite has to take in what Lightroom hadn't yet moved into the main file.
     let connection = Connection::open_with_flags(copy, OpenFlags::SQLITE_OPEN_READ_WRITE)?;
     let mut statement = connection.prepare("SELECT name, absolutePath FROM AgLibraryRootFolder")?;
@@ -93,7 +95,7 @@ impl Catalog {
     let mut folders: Vec<String> = folders.into_iter().collect();
     folders.sort();
     Ok(Catalog {
-      path: path.to_string(),
+      path: path.clone(),
       roots,
       photos,
       folders,
@@ -101,43 +103,44 @@ impl Catalog {
     })
   }
 
-  pub fn of_library(path: &str, names: HashMap<String, String>, folders: HashSet<String>) -> Self {
+  pub fn of_library(path: &SourcePath, names: HashMap<PhotoPath, String>, folders: HashSet<String>) -> Self {
     let mut folders: Vec<String> = folders.into_iter().collect();
     folders.sort();
     Catalog {
-      path: path.to_string(),
+      path: path.clone(),
       names,
       folders,
-      ..Default::default()
+      roots: Vec::new(),
+      photos: HashSet::new(),
     }
   }
 
   pub fn is_library(&self) -> bool {
-    is_library(Path::new(&self.path))
+    is_library(self.path.as_ref())
   }
 
   /// Where a photo of an Apple Photos library is shown.
-  pub fn shown(&self, photo: &str) -> Option<&str> {
+  pub fn shown(&self, photo: &Photo) -> Option<&str> {
     self.names.get(photo).map(String::as_str)
   }
 
   /// Which of these photos of an Apple Photos library have another file now, because they were edited, and which.
-  pub fn now(&self, photos: &[String]) -> HashMap<String, String> {
-    let is_old = |photo: &&String| contains(&self.path, photo) && !self.names.contains_key(*photo);
-    let old: Vec<&String> = photos.iter().filter(is_old).collect();
+  pub fn now(&self, photos: &[PhotoPath]) -> HashMap<PhotoPath, PhotoPath> {
+    let is_old = |photo: &&PhotoPath| contains(self.path.as_str(), *photo) && !self.names.contains_key(*photo);
+    let old: Vec<&PhotoPath> = photos.iter().filter(is_old).collect();
     if old.is_empty() {
       return HashMap::new();
     }
-    let now: HashMap<&str, &String> = self
+    let now: HashMap<&str, &PhotoPath> = self
       .names
       .keys()
       .filter_map(|photo| Some((photos_library::id(photo)?, photo)))
       .collect();
-    let now = |photo: &String| Some((photo.clone(), now.get(photos_library::id(photo)?)?.to_string()));
+    let now = |photo: &PhotoPath| Some((photo.clone(), PhotoPath::clone(now.get(photos_library::id(photo)?)?)));
     old.into_iter().filter_map(now).collect()
   }
 
-  pub fn contains(&self, photo: &str) -> bool {
+  pub fn contains(&self, photo: &Photo) -> bool {
     if self.is_library() {
       return self.names.contains_key(photo);
     }
@@ -240,7 +243,7 @@ pub mod tests {
     };
     let before = list();
     let scratch = tempfile::tempdir().unwrap();
-    let catalog = Catalog::load(file.to_str().unwrap(), scratch.path()).unwrap();
+    let catalog = Catalog::load(&file.to_str().unwrap().into(), scratch.path()).unwrap();
     assert!(before == list(), "the catalog's files changed");
     assert_eq!(std::fs::read_dir(scratch.path()).unwrap().count(), 0);
 
@@ -258,10 +261,10 @@ pub mod tests {
       "/lr/2024/DSC_1.NEF",
       "/scans/v1.2.tif",
     ] {
-      assert!(catalog.contains(photo), "{photo}");
+      assert!(catalog.contains(Photo::new(photo)), "{photo}");
     }
     for photo in ["/lr/2024/DSC_2.JPG", "/lr/DSC_1.JPG", "/scans/v1.3.tif"] {
-      assert!(!catalog.contains(photo), "{photo}");
+      assert!(!catalog.contains(Photo::new(photo)), "{photo}");
     }
     // Indexing "/lr" passes over Lightroom's own data, but this catalog has a photo in it.
     let filter = PathFilter::new(&[]).unwrap();
@@ -279,6 +282,6 @@ pub mod tests {
     let directory = tempfile::tempdir().unwrap();
     let file = directory.path().join("Bad.lrcat");
     std::fs::write(&file, "hello").unwrap();
-    assert!(Catalog::load(file.to_str().unwrap(), directory.path()).is_err());
+    assert!(Catalog::load(&file.to_str().unwrap().into(), directory.path()).is_err());
   }
 }

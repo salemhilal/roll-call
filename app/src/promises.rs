@@ -20,6 +20,7 @@ use raw_window_handle::HasWindowHandle;
 use tempfile::TempDir;
 
 use crate::numbers::DropNumber;
+use crate::paths::PhotoPath;
 use crate::{engine, native};
 
 /// What happens with promised photos.
@@ -37,7 +38,7 @@ pub enum Promised {
 /// The files of one drop, which are there as long as the folder is.
 #[derive(Debug)]
 pub struct Files {
-  pub photos: Vec<String>,
+  pub photos: Vec<PhotoPath>,
   pub folder: TempDir,
 }
 
@@ -172,10 +173,11 @@ impl<F: FnOnce(Result<Files>)> Writing<F> {
     if self.expected.is_some_and(|expected| self.written >= expected)
       && let Some((folder, done)) = self.rest.take()
     {
-      let mut photos: Vec<String> = std::mem::take(&mut self.photos)
+      let mut photos: Vec<PhotoPath> = std::mem::take(&mut self.photos)
         .into_iter()
         .filter_map(|photo| photo.into_os_string().into_string().ok())
         .filter(|photo| rclip::walk::is_image(photo))
+        .map(PhotoPath::from)
         .collect();
       photos.sort();
       done(match (photos.is_empty(), self.error.take()) {

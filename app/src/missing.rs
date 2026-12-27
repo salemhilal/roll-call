@@ -5,6 +5,7 @@ use std::os::macos::fs::MetadataExt;
 use std::path::Path;
 
 use crate::folders::Source;
+use crate::paths::SourcePath;
 
 /// What isn't there of a source.
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -71,11 +72,11 @@ pub fn is_missing(path: &str) -> bool {
 }
 
 /// What's missing of each source, by its path. This can take long, if a drive is slow to answer.
-pub fn missing(sources: &[Source]) -> HashMap<String, Missing> {
+pub fn missing(sources: &[Source]) -> HashMap<SourcePath, Missing> {
   let find = |source: &Source| find(source, Path::new("/Volumes"));
   sources
     .iter()
-    .filter_map(|source| Some((source.path().to_string(), find(source)?)))
+    .filter_map(|source| Some((source.path().clone(), find(source)?)))
     .collect()
 }
 
@@ -91,9 +92,9 @@ fn find(source: &Source, volumes: &Path) -> Option<Missing> {
     is_missing
   };
   let is_all = match source {
-    Source::Folder(path) | Source::Unread(path) => check(path),
+    Source::Folder(path) | Source::Unread(path) => check(path.as_str()),
     Source::Catalog(catalog) => {
-      let is_gone = check(&catalog.path);
+      let is_gone = check(catalog.path.as_str());
       let roots = catalog.roots.iter().filter(|root| check(&root.path)).count();
       is_gone || (roots > 0 && roots == catalog.roots.len())
     }
@@ -115,7 +116,7 @@ mod tests {
     let volumes = directory.path().join("Volumes");
     std::fs::create_dir_all(volumes.join("Left/photos")).unwrap();
     let path = |path: &str| volumes.join(path).to_string_lossy().into_owned();
-    let folder = |path: String| find(&Source::Folder(path), &volumes);
+    let folder = |path: String| find(&Source::Folder(path.into()), &volumes);
 
     let gone = folder(path("Archive/2019")).unwrap();
     assert!(gone.is_all);
@@ -138,7 +139,7 @@ mod tests {
     let here = directory.path().to_string_lossy().into_owned();
     let volumes = directory.path().join("Volumes");
     let catalog = |roots: &[&str]| {
-      let mut catalog = Catalog::of_library(&here, HashMap::new(), HashSet::new());
+      let mut catalog = Catalog::of_library(&here.as_str().into(), HashMap::new(), HashSet::new());
       catalog.roots = roots
         .iter()
         .map(|root| Root {

@@ -3,6 +3,8 @@
 
 use std::fmt::Display;
 
+use crate::paths::SourcePath;
+
 /// What's going on.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub enum Activity {
@@ -19,11 +21,11 @@ pub enum About {
   Searching,
   Grouping,
   /// A source.
-  Indexing(String),
+  Indexing(SourcePath),
   /// A catalog.
-  Reading(String),
+  Reading(SourcePath),
   /// A source, from where it was.
-  Moving(String),
+  Moving(SourcePath),
   CleaningUp,
   Watching,
   SavingGalleries,
@@ -79,7 +81,7 @@ impl Status {
   }
 
   /// Settles what's about sources that aren't these.
-  pub fn keep_sources(&mut self, sources: &[String]) {
+  pub fn keep_sources(&mut self, sources: &[SourcePath]) {
     self.problems.retain(|(about, _)| match about {
       About::Indexing(source) | About::Reading(source) | About::Moving(source) => sources.contains(source),
       _ => true,
@@ -87,9 +89,9 @@ impl Status {
   }
 
   /// The source isn't there, which the sidebar shows, and explains that it can't be read.
-  pub fn miss(&mut self, source: &str) {
-    self.settle(&About::Indexing(source.into()));
-    self.settle(&About::Reading(source.into()));
+  pub fn miss(&mut self, source: &SourcePath) {
+    self.settle(&About::Indexing(source.clone()));
+    self.settle(&About::Reading(source.clone()));
   }
 
   pub fn problem(&self, about: &About) -> Option<&str> {

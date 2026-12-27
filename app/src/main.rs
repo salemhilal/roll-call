@@ -17,6 +17,7 @@ mod missing;
 mod native;
 mod numbers;
 mod order;
+mod paths;
 mod photos_library;
 mod promises;
 mod saliency;
@@ -36,7 +37,7 @@ fn main() -> ExitCode {
   let args: Vec<String> = std::env::args().skip(1).collect();
   let args: Vec<&str> = args.iter().map(String::as_str).collect();
   let result = match args[..] {
-    ["index", folder, ref options @ ..] => indexer::run(folder, options),
+    ["index", folder, ref options @ ..] => indexer::run(&folder.into(), options),
     ["bench", ref options @ ..] => bench::run(options),
     [] => {
       app::run();

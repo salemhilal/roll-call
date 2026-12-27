@@ -4,6 +4,8 @@ use std::collections::HashMap;
 
 use serde::{Deserialize, Serialize};
 
+use crate::paths::{Photo, PhotoPath};
+
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Order {
@@ -30,9 +32,9 @@ impl Order {
 }
 
 /// Puts photos that are `shown` in the same folder together. The folder with the best match comes first, and so does its best match.
-pub fn by_folder(photos: Vec<String>, shown: impl Fn(&str) -> String) -> Vec<String> {
+pub fn by_folder(photos: Vec<PhotoPath>, shown: impl Fn(&Photo) -> String) -> Vec<PhotoPath> {
   let mut places = HashMap::new();
-  let mut folders: Vec<Vec<String>> = Vec::new();
+  let mut folders: Vec<Vec<PhotoPath>> = Vec::new();
   for photo in photos {
     let mut folder = shown(&photo);
     folder.truncate(folder.rfind('/').unwrap_or(0));
@@ -185,7 +187,7 @@ mod tests {
   fn keeps_folders_together_with_the_best_match_first() {
     let photos = ["/a/3.jpg", "/b/1.jpg", "/a/in/1.jpg", "/a/1.jpg", "/b/2.jpg"];
     assert_eq!(
-      by_folder(photos.map(String::from).into(), |photo| photo.to_string()),
+      by_folder(photos.map(PhotoPath::from).into(), |photo| photo.to_string()),
       ["/a/3.jpg", "/a/1.jpg", "/b/1.jpg", "/b/2.jpg", "/a/in/1.jpg"]
     );
   }

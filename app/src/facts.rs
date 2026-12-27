@@ -11,6 +11,7 @@ use anyhow::Result;
 use rclip::db::dirpath_range;
 use rusqlite::{Connection, OptionalExtension, Transaction, TransactionBehavior, params};
 
+use crate::paths::{Move, Photo, PhotoPath};
 use crate::turns::Turns;
 use crate::{saliency, thumbs};
 
@@ -82,8 +83,8 @@ impl Version {
   }
 
   /// Nothing if the file isn't there.
-  pub fn at(path: &str) -> Option<Self> {
-    Some(Self::of(&std::fs::metadata(path).ok()?))
+  pub fn at(photo: &Photo) -> Option<Self> {
+    Some(Self::of(&std::fs::metadata(photo).ok()?))
   }
 }
 
@@ -320,7 +321,7 @@ struct Look {
 }
 
 impl Look {
-  fn new(photo: &str, facts: &Facts) -> Self {
+  fn new(photo: &Photo, facts: &Facts) -> Self {
     let length = facts
       .miniature
       .iter()
@@ -332,7 +333,7 @@ impl Look {
       cells: facts.miniature.iter().map(|cell| f32::from(*cell) / length).collect(),
       aspect: facts.aspect(),
       pixels: facts.pixels(),
-      name: Path::new(photo)
+      name: AsRef::<Path>::as_ref(photo)
         .file_stem()
         .unwrap_or_default()
         .to_string_lossy()
@@ -358,7 +359,7 @@ impl Look {
 pub struct Picker {
   pub hide_blank: bool,
   pub hide_duplicates: bool,
-  pub photos: Vec<String>,
+  pub photos: Vec<PhotoPath>,
   looks: Vec<Option<Look>>,
 }
 
@@ -374,7 +375,7 @@ impl Picker {
 
   /// Photos nothing is known about are never hidden. Of the same picture, the one with the most pixels is kept, in the
   /// place of the first.
-  pub fn add(&mut self, photo: String, facts: Option<&Facts>) {
+  pub fn add(&mut self, photo: PhotoPath, facts: Option<&Facts>) {
     if self.hide_blank && facts.is_some_and(Facts::is_blank) {
       return;
     }
@@ -485,7 +486,7 @@ impl FactsDb {
   }
 
   /// The photos in the folder that something is kept about.
-  pub fn photos(&self, folder: &str) -> Result<Vec<String>> {
+  pub fn photos(&self, folder: &str) -> Result<Vec<PhotoPath>> {
     let (start, end) = dirpath_range(folder);
     let mut statement = self
       .0
@@ -495,7 +496,7 @@ impl FactsDb {
   }
 
   /// Forgets the folder's photos other than these.
-  pub fn keep_only(&mut self, folder: &str, photos: &HashSet<String>) -> Result<()> {
+  pub fn keep_only(&mut self, folder: &str, photos: &HashSet<PhotoPath>) -> Result<()> {
     let mut others = self.photos(folder)?;
     others.retain(|photo| !photos.contains(photo));
     if others.is_empty() {
@@ -517,9 +518,10 @@ impl FactsDb {
     let _ = self.0.execute_batch("VACUUM");
   }
 
-  /// Changes the paths of the photos in `from` to the same ones in `to`.
-  pub fn move_photos(&self, from: &str, to: &str) -> Result<()> {
-    let ((start, end), (to, _)) = (dirpath_range(from), dirpath_range(to));
+  /// Changes the paths of a source's photos to where they are now.
+  pub fn move_photos(&self, change: &Move) -> Result<()> {
+    let (start, end) = dirpath_range(change.from.as_str());
+    let (to, _) = dirpath_range(change.to.as_str());
     for table in ["photos", "rotations"] {
       self.0.execute(
         &format!(
@@ -532,7 +534,7 @@ impl FactsDb {
   }
 
   #[cfg(test)]
-  pub fn put(&self, photo: &str, facts: &Facts) -> Result<()> {
+  pub fn put(&self, photo: &Photo, facts: &Facts) -> Result<()> {
     let miniature: Vec<u8> = facts.miniature.iter().map(|cell| *cell as u8).collect();
     self.0.execute(
       "INSERT INTO photos (path, modified_at, size, width, height, brightest, miniature) VALUES (?, 1, 1, ?, ?, ?, ?)",
@@ -543,7 +545,7 @@ impl FactsDb {
 
   /// What's kept about the photo, unless it has changed since. The inner option is empty if it can't be read.
   /// Earlier versions kept less, which may not be enough.
-  fn get(&self, photo: &str, version: Version, enough: Enough) -> Result<Option<Option<Facts>>> {
+  fn get(&self, photo: &Photo, version: Version, enough: Enough) -> Result<Option<Option<Facts>>> {
     let mut statement = self.0.prepare_cached(
       "SELECT width, height, brightest, miniature, darkest, colors, saliency FROM photos
         WHERE path = ? AND modified_at = ? AND size = ? AND (width = 0 OR ? OR colors IS NOT NULL) AND (width = 0 OR ? OR saliency IS NOT NULL)",
@@ -575,7 +577,7 @@ impl FactsDb {
 
   /// The facts of each photo, reading those that aren't kept yet on this many threads. Those kept have to
   /// be `enough`.
-  pub fn facts(&mut self, photos: &[String], threads: usize, enough: Enough) -> Result<Vec<Option<Facts>>> {
+  pub fn facts(&mut self, photos: &[PhotoPath], threads: usize, enough: Enough) -> Result<Vec<Option<Facts>>> {
     let mut found = vec![None; photos.len()];
     let mut missing = Vec::new();
     for (index, photo) in photos.iter().enumerate() {
@@ -594,9 +596,9 @@ impl FactsDb {
       for _ in 0..threads.min(missing.len()) {
         scope.spawn(|| {
           while let Some(photo) = missing.get(next.fetch_add(1, std::sync::atomic::Ordering::Relaxed)) {
-            let facts = Facts::read(Path::new(photo.1));
+            let facts = Facts::read(photo.1.as_ref());
             // It's tried again next time.
-            if facts.is_none() && !is_readable(Path::new(photo.1)) {
+            if facts.is_none() && !is_readable(photo.1.as_ref()) {
               continue;
             }
             read
@@ -697,7 +699,7 @@ pub mod tests {
     let old = FactsDb(old);
     let waves = picture(300, 200, 0.0);
     for photo in 0..500 {
-      old.put(&format!("/a/{photo}.jpg"), &waves).unwrap();
+      old.put(Photo::new(&format!("/a/{photo}.jpg")), &waves).unwrap();
     }
     drop(old);
     let before = std::fs::metadata(&file).unwrap().len();
@@ -709,8 +711,12 @@ pub mod tests {
       let db = FactsDb::open(&file).unwrap();
       assert_eq!(db.photos("/a").unwrap().len(), 500);
       // It has to be read again for what wasn't kept then.
-      assert_eq!(db.get("/a/7.jpg", version, Enough::Colors).unwrap(), None);
-      let kept = db.get("/a/7.jpg", version, Enough::Look).unwrap().unwrap().unwrap();
+      assert_eq!(db.get(Photo::new("/a/7.jpg"), version, Enough::Colors).unwrap(), None);
+      let kept = db
+        .get(Photo::new("/a/7.jpg"), version, Enough::Look)
+        .unwrap()
+        .unwrap()
+        .unwrap();
       assert_eq!((&kept.miniature, kept.is_blank()), (&waves.miniature, false));
     }
     assert!(std::fs::metadata(&file).unwrap().len() < before / 2);
@@ -829,7 +835,7 @@ pub mod tests {
     let directory = tempfile::tempdir().unwrap();
     let photo = directory.path().join("a.txt");
     std::fs::write(&photo, "not a photo").unwrap();
-    let photos = [photo.to_string_lossy().into_owned(), "/gone.jpg".to_string()];
+    let photos = [photo.to_str().unwrap(), "/gone.jpg"].map(PhotoPath::from);
     let mut db = FactsDb::open(&directory.path().join("facts.sqlite3")).unwrap();
     assert_eq!(db.facts(&photos, 2, Enough::Everything).unwrap(), [None, None]);
     let rows = |db: &FactsDb| {
@@ -852,7 +858,7 @@ pub mod tests {
     let mut db = FactsDb::open(&directory.path().join("facts.sqlite3")).unwrap();
     let mut is_known = |mode| {
       std::fs::set_permissions(&photo, PermissionsExt::from_mode(mode)).unwrap();
-      let photos = [photo.to_string_lossy().into_owned()];
+      let photos = [PhotoPath::from(photo.to_str().unwrap())];
       db.facts(&photos, 1, Enough::Look).unwrap()[0].is_some()
     };
     // That changes neither its size nor when it was modified.
