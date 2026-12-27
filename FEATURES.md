@@ -45,7 +45,7 @@ A line covers what it says, not everything around it. Change this file in the sa
 - Photos are compared by
   - What the model sees in them: `groups_are_as_alike_as_asked_and_not_more`
   - Their colors: `colors_are_compared_wherever_they_are`
-  - Their composition: `compositions_are_compared_by_where_the_subject_is`, `averages_cells_and_keeps_them_in_range`
+  - Their composition: `compositions_are_compared_by_where_the_subject_is`, `averages_cells_and_keeps_them_in_range`, `all_features_count_however_many`
 - The grouping panel
   - Sets up to two layers, by name ("same shot") or by range: `the_panel_sets_the_layers`
   - Shows two photos from each end of the range: `examples_are_from_both_ends_of_the_range`

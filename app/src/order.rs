@@ -166,12 +166,15 @@ fn shorten(features: &[f32]) -> Vec<f32> {
 pub fn dot(a: &[f32], b: &[f32]) -> f32 {
   // In lanes, which the compiler can add up side by side.
   let mut sums = [0.0; LANES];
-  for (a, b) in a.as_chunks::<LANES>().0.iter().zip(b.as_chunks::<LANES>().0) {
+  let ((a, a_rest), (b, b_rest)) = (a.as_chunks::<LANES>(), b.as_chunks::<LANES>());
+  for (a, b) in a.iter().zip(b) {
     for lane in 0..LANES {
       sums[lane] += a[lane] * b[lane];
     }
   }
-  sums.iter().sum()
+  // What doesn't fill all lanes, as with compositions.
+  let rest: f32 = a_rest.iter().zip(b_rest).map(|(a, b)| a * b).sum();
+  sums.iter().sum::<f32>() + rest
 }
 
 #[cfg(test)]
@@ -185,6 +188,14 @@ mod tests {
       by_folder(photos.map(String::from).into(), |photo| photo.to_string()),
       ["/a/3.jpg", "/a/1.jpg", "/b/1.jpg", "/b/2.jpg", "/a/in/1.jpg"]
     );
+  }
+
+  #[test]
+  fn all_features_count_however_many() {
+    for count in [0, 5, 16, 512, 578] {
+      let ones = vec![1.0; count];
+      assert_eq!(dot(&ones, &ones), count as f32);
+    }
   }
 
   /// Features of length 1: a scene, and how far the shot is from others of it.

@@ -36,8 +36,8 @@ some of them. Take an item out, or check it off, in the commit that settles it.
   apart (`status.rs`), and both are shown. Each error stays until the same thing works, or its source is removed.
 - [x] **9. Deleting a gallery can silently do nothing.** Fixed. It's found by its name, which no other gallery has, so it
   may change while the question is open.
-- [ ] **10. Comparing compositions ignores the last 2 of 578 values.** Confirmed. `order::dot` leaves out what doesn't fill
-  a group of 16. It hardly matters today, but would for shorter features.
+- [x] **10. Comparing compositions ignores the last 2 of 578 values.** Fixed. `order::dot` left out what doesn't fill a
+  group of 16.
 - [x] **11. Quitting stops an export partway, without asking.** Fixed. It asks first, whether the window is closed or the
   app is quit from its menu, the Dock or by logging out.
 
@@ -66,4 +66,4 @@ some of them. Take an item out, or check it off, in the commit that settles it.
 
 ## Order
 
-10 is the only bug left, and small. After that, the stronger types.
+No bugs are left. The stronger types come next.
