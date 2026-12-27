@@ -25,7 +25,7 @@ use tempfile::TempDir;
 use self::grid::{Dragged, Grid};
 use self::grouping::Grouping;
 use crate::catalog::is_catalog;
-use crate::collections::Gallery;
+use crate::collections::{GalleryId, Named};
 use crate::drop_hint::DropHint;
 use crate::engine::Query;
 use crate::folders::Place;
@@ -83,22 +83,22 @@ actions!(
   ]
 );
 
-/// Moves Selects into the gallery at this index.
+/// Moves Selects into the gallery.
 #[derive(Clone, PartialEq, Debug, Action)]
 #[action(namespace = photos, no_json)]
-struct AddSelectsTo(usize);
+struct AddSelectsTo(GalleryId);
 
 #[derive(Clone, PartialEq, Debug, Action)]
 #[action(namespace = photos, no_json)]
-struct SearchLikeGallery(usize);
+struct SearchLikeGallery(GalleryId);
 
 #[derive(Clone, PartialEq, Debug, Action)]
 #[action(namespace = photos, no_json)]
-struct ExportGallery(usize);
+struct ExportGallery(GalleryId);
 
 #[derive(Clone, PartialEq, Debug, Action)]
 #[action(namespace = photos, no_json)]
-struct DeleteGallery(usize);
+struct DeleteGallery(GalleryId);
 
 /// Asks where this missing folder or catalog is now.
 #[derive(Clone, PartialEq, Debug, Action)]
@@ -169,7 +169,7 @@ pub fn key_bindings() -> Vec<KeyBinding> {
 pub enum View {
   Search,
   Selects,
-  Gallery(usize),
+  Gallery(GalleryId),
 }
 
 pub struct SearchWindow {
@@ -178,7 +178,7 @@ pub struct SearchWindow {
   /// The field for a gallery's name, while saving Selects.
   naming: Option<Entity<InputState>>,
   /// What the export dialog is about, while it's open.
-  exporting: Option<Gallery>,
+  exporting: Option<Named>,
   settings_open: bool,
   /// Whether it asks about an export right now.
   asks_to_quit: bool,
@@ -345,11 +345,11 @@ impl SearchWindow {
   }
 
   fn remove_from_gallery(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-    let View::Gallery(index) = self.view else { return };
+    let View::Gallery(id) = self.view else { return };
     let photos: HashSet<String> = self.targets(cx).into_iter().collect();
     self.library.update(cx, |library, cx| {
       library.edit_collections(cx, |collections| {
-        if let Some(gallery) = collections.galleries.get_mut(index) {
+        if let Some(gallery) = collections.gallery_mut(id) {
           gallery.photos.retain(|photo| !photos.contains(photo));
         }
       });
@@ -376,41 +376,41 @@ impl SearchWindow {
     let saved = self.library.update(cx, |library, cx| {
       library.edit_collections(cx, |collections| collections.save_selects(name))
     });
-    if let Some(index) = saved {
-      self.show(View::Gallery(index), cx);
+    if let Some(id) = saved {
+      self.show(View::Gallery(id), cx);
       window.focus(&self.photos_focus, cx);
     }
   }
 
   /// Searches for photos like the gallery's.
-  fn search_like_gallery(&mut self, index: usize, window: &mut Window, cx: &mut Context<Self>) {
-    let gallery = self.library.read(cx).collections.galleries.get(index).cloned();
-    if gallery.as_ref().is_some_and(|gallery| !gallery.photos.is_empty()) {
-      self.search_like(gallery, window, cx);
+  fn search_like_gallery(&mut self, id: GalleryId, window: &mut Window, cx: &mut Context<Self>) {
+    let gallery = self.library.read(cx).collections.gallery(id);
+    if let Some(gallery) = gallery.filter(|gallery| !gallery.photos.is_empty()) {
+      self.search_like(Some(gallery.to_named()), window, cx);
       window.focus(&self.photos_focus, cx);
     }
   }
 
-  fn show_gallery_menu(&mut self, index: usize, position: Point<Pixels>, window: &mut Window, cx: &mut Context<Self>) {
-    let galleries = &self.library.read(cx).collections.galleries;
+  fn show_gallery_menu(&mut self, id: GalleryId, position: Point<Pixels>, window: &mut Window, cx: &mut Context<Self>) {
+    let gallery = self.library.read(cx).collections.gallery(id);
     let mut menu = NativeMenu::new();
-    if galleries.get(index).is_some_and(|gallery| !gallery.photos.is_empty()) {
+    if gallery.is_some_and(|gallery| !gallery.photos.is_empty()) {
       menu = menu
-        .menu("More Like This", Box::new(SearchLikeGallery(index)))
-        .menu("Export…", Box::new(ExportGallery(index)))
+        .menu("More Like This", Box::new(SearchLikeGallery(id)))
+        .menu("Export…", Box::new(ExportGallery(id)))
         .separator();
     }
     window.focus(&self.photos_focus, cx);
     menu
-      .menu("Delete…", Box::new(DeleteGallery(index)))
+      .menu("Delete…", Box::new(DeleteGallery(id)))
       .show(position, window, cx);
   }
 
   /// Offers the galleries to move Selects into, and a new one.
   fn show_galleries_menu(&mut self, position: Point<Pixels>, window: &mut Window, cx: &mut Context<Self>) {
     let mut menu = NativeMenu::new();
-    for (index, gallery) in self.library.read(cx).collections.galleries.iter().enumerate() {
-      menu = menu.menu(gallery.name.clone(), Box::new(AddSelectsTo(index)));
+    for gallery in &self.library.read(cx).collections.galleries {
+      menu = menu.menu(gallery.name.clone(), Box::new(AddSelectsTo(gallery.id)));
     }
     if !self.library.read(cx).collections.galleries.is_empty() {
       menu = menu.separator();
@@ -422,14 +422,13 @@ impl SearchWindow {
   }
 
   /// Asks first: a gallery can't be brought back.
-  fn delete_gallery(&mut self, index: usize, window: &mut Window, cx: &mut Context<Self>) {
-    let Some(gallery) = self.library.read(cx).collections.galleries.get(index) else {
+  fn delete_gallery(&mut self, id: GalleryId, window: &mut Window, cx: &mut Context<Self>) {
+    let Some(gallery) = self.library.read(cx).collections.gallery(id) else {
       return;
     };
-    let name = gallery.name.clone();
     let answer = window.prompt(
       PromptLevel::Warning,
-      &format!("Delete the gallery “{name}”?"),
+      &format!("Delete the gallery “{}”?", gallery.name),
       Some("The photos themselves stay where they are."),
       &["Delete", "Cancel"],
       cx,
@@ -440,7 +439,7 @@ impl SearchWindow {
       }
       let _ = this.update_in(cx, |this, window, cx| {
         this.library.update(cx, |library, cx| {
-          library.edit_collections(cx, |collections| collections.delete(&name));
+          library.edit_collections(cx, |collections| collections.delete(id));
         });
         this.show(View::Search, cx);
         window.focus(&this.photos_focus, cx);
@@ -648,7 +647,7 @@ impl SearchWindow {
   }
 
   /// Searches for photos like a gallery's, or no longer does.
-  fn search_like(&mut self, like: Option<Gallery>, window: &mut Window, cx: &mut Context<Self>) {
+  fn search_like(&mut self, like: Option<Named>, window: &mut Window, cx: &mut Context<Self>) {
     // A gallery starts a new search. Without one, what was typed stays.
     if like.is_some() {
       self.input.update(cx, |input, cx| input.set_value("", window, cx));
@@ -745,7 +744,7 @@ impl SearchWindow {
     self.exporting = None;
     self.settings_open = false;
     self.grouping.is_open = false;
-    let like = Gallery { name, photos };
+    let like = Named { name, photos };
     self.search_like(Some(like), window, cx);
     if let Some(folder) = folder {
       self.library.update(cx, |library, _| library.keep_dropped(folder));
@@ -905,24 +904,16 @@ impl SearchWindow {
   }
 
   /// Selects, or a gallery: photos can be dropped on it.
-  fn collection_row(&self, gallery: Option<usize>, cx: &mut Context<Self>) -> Stateful<Div> {
-    let collections = &self.library.read(cx).collections;
-    let (id, view, name, count) = match gallery {
-      Some(index) => {
-        let gallery = &collections.galleries[index];
-        (
-          ("gallery", index).into(),
-          View::Gallery(index),
-          gallery.name.clone(),
-          gallery.photos.len(),
-        )
-      }
-      None => (
-        "selects".into(),
-        View::Selects,
-        "selects".to_string(),
-        collections.selects.len(),
-      ),
+  fn collection_row(
+    &self,
+    gallery: Option<GalleryId>,
+    name: String,
+    count: usize,
+    cx: &mut Context<Self>,
+  ) -> Stateful<Div> {
+    let (id, view) = match gallery {
+      Some(id) => (("gallery", id.number()).into(), View::Gallery(id)),
+      None => ("selects".into(), View::Selects),
     };
     Self::sidebar_row(id, div().w(px(16.0)).flex_none(), name, Some(count), view == self.view)
       .on_click(cx.listener(move |this, _, window, cx| {
@@ -1068,12 +1059,16 @@ impl SearchWindow {
       &selected,
       (!condensed).then_some(&self.collapsed),
     );
-    let galleries = library.collections.galleries.len();
+    let selects = library.collections.selects.len();
+    let galleries = library.collections.galleries.iter();
+    let galleries: Vec<_> = galleries
+      .map(|gallery| (gallery.id, gallery.name.clone(), gallery.photos.len()))
+      .collect();
     if std::mem::take(&mut self.locate)
       && let Some(photo) = current
     {
       // Search, Selects, and two headings are above the sources, besides the galleries.
-      let above = 4 + galleries;
+      let above = 4 + galleries.len();
       let rows = tree.iter().enumerate().rev();
       let located = rows.filter(|(_, row)| row.is_located && row.place.contains(&library.sources, &photo));
       if let Some((index, _)) = located.max_by_key(|(_, row)| row.depth) {
@@ -1086,12 +1081,13 @@ impl SearchWindow {
       .enumerate()
       .map(|(index, row)| self.folder_row(index, row, cx))
       .collect();
-    let galleries: Vec<_> = (0..galleries)
-      .map(|index| {
-        self.collection_row(Some(index), cx).on_mouse_down(
+    let galleries: Vec<_> = galleries
+      .into_iter()
+      .map(|(id, name, count)| {
+        self.collection_row(Some(id), name, count, cx).on_mouse_down(
           MouseButton::Right,
           cx.listener(move |this, event: &MouseDownEvent, window, cx| {
-            this.show_gallery_menu(index, event.position, window, cx)
+            this.show_gallery_menu(id, event.position, window, cx)
           }),
         )
       })
@@ -1172,7 +1168,7 @@ impl SearchWindow {
           .track_scroll(&self.sidebar_scroll)
           .py(px(8.0))
           .child(search)
-          .child(self.collection_row(None, cx))
+          .child(self.collection_row(None, "selects".into(), selects, cx))
           .child(
             heading("galleries").child(plus("new-gallery").tooltip(label("new gallery from selects")).on_click(
               cx.listener(|this, _, window, cx| {
@@ -1366,7 +1362,7 @@ impl SearchWindow {
               |this, _, window, cx| {
                 let photos = this.library.read(cx).collections.selects.clone();
                 let name = "selects".to_string();
-                this.open_export(Gallery { name, photos }, window, cx);
+                this.open_export(Named { name, photos }, window, cx);
               },
             ))))
             .child(Self::control(button("move", "move to gallery ▾").on_click(
@@ -1376,19 +1372,19 @@ impl SearchWindow {
             )))
         })
       }
-      (View::Gallery(index), _) => {
-        let gallery = self.library.read(cx).collections.galleries.get(index);
+      (View::Gallery(id), _) => {
+        let gallery = self.library.read(cx).collections.gallery(id);
         header
           .children(gallery.map(|gallery| title(gallery.name.clone())))
           .when(gallery.is_some_and(|gallery| !gallery.photos.is_empty()), |header| {
             header
               .child(Self::control(self.grouping_button(window, cx)))
               .child(Self::control(button("like", "more like this").on_click(cx.listener(
-                move |this, _, window, cx| this.search_like_gallery(index, window, cx),
+                move |this, _, window, cx| this.search_like_gallery(id, window, cx),
               ))))
-              .child(Self::control(button("export", "export…").on_click(cx.listener(
-                move |this, _, window, cx| this.export_gallery(index, window, cx),
-              ))))
+              .child(Self::control(button("export", "export…").on_click(
+                cx.listener(move |this, _, window, cx| this.export_gallery(id, window, cx)),
+              )))
           })
       }
     };
@@ -1884,11 +1880,11 @@ impl Render for SearchWindow {
         }
         cx.notify();
       }))
-      .on_action(cx.listener(|this, &AddSelectsTo(index): &AddSelectsTo, _, cx| {
+      .on_action(cx.listener(|this, &AddSelectsTo(id): &AddSelectsTo, _, cx| {
         this.library.update(cx, |library, cx| {
-          library.edit_collections(cx, |collections| collections.move_selects(index))
+          library.edit_collections(cx, |collections| collections.move_selects(id))
         });
-        this.show(View::Gallery(index), cx);
+        this.show(View::Gallery(id), cx);
       }))
       .on_action(cx.listener(|this, &SetResults(count): &SetResults, _, cx| {
         this.change_search(cx, |settings| settings.results = count);
@@ -1915,15 +1911,15 @@ impl Render for SearchWindow {
         this.name_gallery(window, cx);
       }))
       .on_action(
-        cx.listener(|this, &SearchLikeGallery(index): &SearchLikeGallery, window, cx| {
-          this.search_like_gallery(index, window, cx)
+        cx.listener(|this, &SearchLikeGallery(id): &SearchLikeGallery, window, cx| {
+          this.search_like_gallery(id, window, cx)
         }),
       )
       .on_action(
-        cx.listener(|this, &ExportGallery(index): &ExportGallery, window, cx| this.export_gallery(index, window, cx)),
+        cx.listener(|this, &ExportGallery(id): &ExportGallery, window, cx| this.export_gallery(id, window, cx)),
       )
       .on_action(
-        cx.listener(|this, &DeleteGallery(index): &DeleteGallery, window, cx| this.delete_gallery(index, window, cx)),
+        cx.listener(|this, &DeleteGallery(id): &DeleteGallery, window, cx| this.delete_gallery(id, window, cx)),
       )
       .on_action(cx.listener(|this, _: &AddFolder, _, cx| this.add(false, cx)))
       .on_action(cx.listener(|this, _: &AddCatalog, _, cx| this.add(true, cx)))
@@ -2070,6 +2066,11 @@ mod tests {
     });
   }
 
+  /// The first gallery.
+  fn gallery(window: &SearchWindow, cx: &App) -> GalleryId {
+    window.library.read(cx).collections.galleries[0].id
+  }
+
   fn place(folder: &str) -> Place {
     Place {
       source: "/photos".into(),
@@ -2111,7 +2112,7 @@ mod tests {
     cx.simulate_input("Taxis");
     cx.simulate_keystrokes("enter");
     window.read_with(cx, |window, cx| {
-      assert_eq!(window.view, View::Gallery(0));
+      assert_eq!(window.view, View::Gallery(gallery(window, cx)));
       assert_eq!(window.photos(cx), ["/photos/1.jpg", "/photos/3.jpg"]);
     });
     let saved: crate::collections::Collections =
@@ -2336,9 +2337,10 @@ mod tests {
       });
     });
     cx.simulate_keystrokes("right b");
-    cx.dispatch_action(AddSelectsTo(0));
+    let taxis = window.read_with(cx, gallery);
+    cx.dispatch_action(AddSelectsTo(taxis));
     window.read_with(cx, |this, cx| {
-      assert_eq!(this.view, View::Gallery(0));
+      assert_eq!(this.view, View::Gallery(gallery(this, cx)));
       assert_eq!(this.photos(cx), ["/photos/1.jpg", "/photos/2.jpg"]);
     });
   }
@@ -2446,10 +2448,13 @@ mod tests {
         });
       });
       this.name_gallery(window, cx);
-      this.delete_gallery(0, window, cx);
+      let taxis = gallery(this, cx);
+      this.delete_gallery(taxis, window, cx);
       // It may change while that's asked.
       this.library.update(cx, |library, cx| {
-        library.edit_collections(cx, |collections| collections.add(&["/photos/3.jpg".into()], Some(0)));
+        library.edit_collections(cx, |collections| {
+          collections.add(&["/photos/3.jpg".into()], Some(taxis))
+        });
       });
     });
     cx.simulate_prompt_answer("Delete");
@@ -2487,7 +2492,7 @@ mod tests {
   #[::gpui::test]
   fn a_gallery_search_is_a_badge_that_words_narrow(cx: &mut ::gpui::TestAppContext) {
     let (window, _directory, cx) = open(cx);
-    let gallery = Gallery {
+    let gallery = Named {
       name: "Taxis".into(),
       photos: vec!["/photos/1.jpg".into()],
     };
@@ -2560,7 +2565,7 @@ mod tests {
     cx.simulate_keystrokes("space");
     assert!(window.read_with(cx, |this, _| this.viewing));
     let gallery = |name: &str, photos: &[&str]| {
-      Some(Gallery {
+      Some(Named {
         name: name.into(),
         photos: photos.iter().map(|photo| photo.to_string()).collect(),
       })
@@ -3162,7 +3167,7 @@ mod tests {
       let collections = &this.library.read(cx).collections;
       assert_eq!(collections.galleries[0].name, "Trip");
       assert!(collections.selects.is_empty());
-      assert_eq!(this.view, View::Gallery(0));
+      assert_eq!(this.view, View::Gallery(gallery(this, cx)));
     });
   }
 
@@ -3173,7 +3178,7 @@ mod tests {
     window.update_in(cx, |this, window, cx| {
       let photos = this.library.read(cx).collections.selects.clone();
       let name = "a/b".to_string();
-      this.open_export(Gallery { name, photos }, window, cx);
+      this.open_export(Named { name, photos }, window, cx);
     });
     cx.run_until_parked();
     // The dialog is 380 wide, in the middle: "originals" is in its first row of choices.

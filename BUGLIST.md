@@ -48,7 +48,8 @@ some of them. Take an item out, or check it off, in the commit that settles it.
   whole turns.
 - [x] **Catalogs that are `Unread` or `Read`**, instead of one that's empty until it's read, with `is_read` to tell. Done:
   one that hasn't been read is a `Source::Unread`, and a `Catalog` always has been.
-- [ ] **A `GalleryId`** instead of an index (`View::Gallery`, the menus) or its name.
+- [x] **A `GalleryId`** instead of an index (`View::Gallery`, the menus) or its name. Done. It isn't saved. What's searched
+  for or exported is `Named` photos, which needn't be a gallery's.
 - [ ] **Grouped results as an enum.** `Found` has `photos` and `places` side by side, and comparing their lengths tells
   whether they're grouped.
 - [ ] **A number type for each kind of request**: searches, collections and copies are all `u64`.

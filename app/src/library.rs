@@ -2343,11 +2343,11 @@ mod tests {
       assert_eq!(library.queue, ["/b"]);
       assert!(library.indexing.as_mut().unwrap().1.wait().unwrap().success());
 
-      library.query.like = Some(library.collections.galleries[0].clone());
+      library.query.like = Some(library.collections.galleries[0].to_named());
       library.apply(Update::Moved("/old".into(), "/new".into(), Ok(())), cx);
       assert_eq!(library.queue, ["/b", "/new", "/new/in"]);
       // The search goes on with the photos where they are now.
-      assert_eq!(library.query.like.as_ref(), Some(&library.collections.galleries[0]));
+      assert_eq!(library.query.like, Some(library.collections.galleries[0].to_named()));
     });
     let saved = load();
     assert_eq!(saved.folders, ["/new", "/b", "/new/in"]);
@@ -2369,7 +2369,7 @@ mod tests {
     let id = "0A1B2C3D-0000-0000-0000-000000000000";
     let before = format!("/x.photoslibrary/originals/0/{id}.heic");
     let after = format!("/x.photoslibrary/resources/renders/0/{id}_1_201_a.heic");
-    let gallery = |photo: &String| crate::collections::Gallery {
+    let gallery = |photo: &String| crate::collections::Named {
       name: "x".into(),
       photos: vec![photo.clone()],
     };

@@ -13,7 +13,7 @@ use rclip::model::{Model, TextQueries, VECTOR_SIZE};
 use rclip::search::Search;
 use rclip::walk::PathFilter;
 
-use crate::collections::Gallery;
+use crate::collections::Named;
 
 /// The app's own data directory, apart from the rclip command's. `RCLIP_MAC_DATADIR` overrides it for tests.
 pub fn datadir() -> Result<PathBuf> {
@@ -53,7 +53,7 @@ const READ_AT_ONCE: usize = 8;
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Query {
   pub text: String,
-  pub like: Option<Gallery>,
+  pub like: Option<Named>,
 }
 
 impl Query {
@@ -121,8 +121,8 @@ impl Engine {
       features = self.model.query_features(std::slice::from_ref(&query.text))?;
     }
     let mut like = HashSet::new();
-    if let Some(gallery) = &query.like {
-      like = gallery.photos.iter().map(String::as_str).collect();
+    if let Some(examples) = &query.like {
+      like = examples.photos.iter().map(String::as_str).collect();
       for (feature, average) in features.iter_mut().zip(self.average(&like)?) {
         // Photos are far more like each other than like any words, so words need a head start to count at all.
         *feature = *feature * TEXT_WEIGHT + average;
@@ -236,7 +236,7 @@ mod tests {
       let photos = photos.iter().map(|photo| photo.to_str().unwrap().to_string()).collect();
       let query = Query {
         text: String::new(),
-        like: Some(Gallery {
+        like: Some(Named {
           name: "dropped".into(),
           photos,
         }),

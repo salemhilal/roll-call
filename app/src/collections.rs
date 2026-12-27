@@ -2,16 +2,42 @@
 //! copied or moved.
 
 use std::collections::{HashMap, HashSet};
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use serde::{Deserialize, Serialize};
 
-#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+/// Which gallery, whatever happens to it and to the others. It isn't saved: each run of the app has its own.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct GalleryId(u64);
+
+impl GalleryId {
+  /// One that no gallery has had.
+  fn new() -> Self {
+    static NEXT: AtomicU64 = AtomicU64::new(0);
+    GalleryId(NEXT.fetch_add(1, Ordering::Relaxed))
+  }
+
+  pub fn number(self) -> u64 {
+    self.0
+  }
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Gallery {
+  #[serde(skip, default = "GalleryId::new")]
+  pub id: GalleryId,
   pub name: String,
   pub photos: Vec<String>,
 }
 
-#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+/// Photos and what to call them: those that a gallery had, Selects, or some that were dropped.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Named {
+  pub name: String,
+  pub photos: Vec<String>,
+}
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub struct Collections {
   pub selects: Vec<String>,
   pub galleries: Vec<Gallery>,
@@ -29,6 +55,24 @@ fn replace(photos: &mut Vec<String>, now: &HashMap<String, String>) {
 }
 
 impl Gallery {
+  fn new(name: &str) -> Self {
+    Gallery {
+      id: GalleryId::new(),
+      name: name.to_string(),
+      photos: Vec::new(),
+    }
+  }
+
+  /// What's in it now.
+  pub fn to_named(&self) -> Named {
+    Named {
+      name: self.name.clone(),
+      photos: self.photos.clone(),
+    }
+  }
+}
+
+impl Named {
   /// Changes the photos' paths after the folder `from` became `to`.
   pub fn move_photos(&mut self, from: &str, to: &str) {
     crate::upkeep::move_all(&mut self.photos, from, to);
@@ -41,6 +85,15 @@ impl Gallery {
 }
 
 impl Collections {
+  /// The gallery, unless it was deleted.
+  pub fn gallery(&self, id: GalleryId) -> Option<&Gallery> {
+    self.galleries.iter().find(|gallery| gallery.id == id)
+  }
+
+  pub fn gallery_mut(&mut self, id: GalleryId) -> Option<&mut Gallery> {
+    self.galleries.iter_mut().find(|gallery| gallery.id == id)
+  }
+
   pub fn is_select(&self, photo: &str) -> bool {
     self.selects.iter().any(|select| select == photo)
   }
@@ -51,7 +104,7 @@ impl Collections {
     self
       .galleries
       .iter_mut()
-      .for_each(|gallery| gallery.move_photos(from, to));
+      .for_each(|gallery| crate::upkeep::move_all(&mut gallery.photos, from, to));
   }
 
   /// Adds the photos to Selects or, if they're all there, takes them out.
@@ -68,50 +121,47 @@ impl Collections {
   /// Has other files in place of some, for the same photos.
   pub fn replace(&mut self, now: &HashMap<String, String>) {
     replace(&mut self.selects, now);
-    self.galleries.iter_mut().for_each(|gallery| gallery.replace(now));
+    self
+      .galleries
+      .iter_mut()
+      .for_each(|gallery| replace(&mut gallery.photos, now));
   }
 
-  /// Moves Selects into the gallery called `name`, making it if there isn't one, and returns its index.
+  /// Moves Selects into the gallery called `name`, making it if there isn't one, and returns which that is.
   /// Does nothing without a name or any selects.
-  pub fn save_selects(&mut self, name: &str) -> Option<usize> {
+  pub fn save_selects(&mut self, name: &str) -> Option<GalleryId> {
     let name = name.trim();
     if name.is_empty() || self.selects.is_empty() {
       return None;
     }
-    let index = self
-      .galleries
-      .iter()
-      .position(|gallery| gallery.name == name)
-      .unwrap_or_else(|| {
-        self.galleries.push(Gallery {
-          name: name.to_string(),
-          photos: Vec::new(),
-        });
-        self.galleries.len() - 1
-      });
-    self.move_selects(index);
-    Some(index)
+    let there = self.galleries.iter().find(|gallery| gallery.name == name);
+    let id = there.map(|gallery| gallery.id).unwrap_or_else(|| {
+      let new = Gallery::new(name);
+      let id = new.id;
+      self.galleries.push(new);
+      id
+    });
+    self.move_selects(id);
+    Some(id)
   }
 
-  /// Deletes the gallery called `name`, whatever is in it by now. No two have the same name.
-  pub fn delete(&mut self, name: &str) {
-    if let Some(index) = self.galleries.iter().position(|gallery| gallery.name == name) {
-      self.galleries.remove(index);
-    }
+  /// Deletes the gallery, whatever is in it by now.
+  pub fn delete(&mut self, id: GalleryId) {
+    self.galleries.retain(|gallery| gallery.id != id);
   }
 
   /// Moves Selects into a gallery there is.
-  pub fn move_selects(&mut self, gallery: usize) {
-    if gallery < self.galleries.len() {
+  pub fn move_selects(&mut self, gallery: GalleryId) {
+    if self.gallery(gallery).is_some() {
       let selects = std::mem::take(&mut self.selects);
       self.add(&selects, Some(gallery));
     }
   }
 
   /// Adds the photos to a gallery, or to Selects without one, except those there already.
-  pub fn add(&mut self, new: &[String], gallery: Option<usize>) {
+  pub fn add(&mut self, new: &[String], gallery: Option<GalleryId>) {
     let photos = match gallery {
-      Some(index) => self.galleries.get_mut(index).map(|gallery| &mut gallery.photos),
+      Some(id) => self.gallery_mut(id).map(|gallery| &mut gallery.photos),
       None => Some(&mut self.selects),
     };
     if let Some(photos) = photos {
@@ -147,26 +197,43 @@ mod tests {
       galleries: Vec::new(),
     };
     assert_eq!(collections.save_selects("  "), None);
-    assert_eq!(collections.save_selects(" Taxis "), Some(0));
+    let taxis = collections.save_selects(" Taxis ").unwrap();
     assert!(collections.selects.is_empty());
     assert_eq!(collections.save_selects("Empty"), None);
     collections.selects = vec!["b".into(), "c".into()];
-    assert_eq!(collections.save_selects("Taxis"), Some(0));
+    assert_eq!(collections.save_selects("Taxis"), Some(taxis));
+    assert_eq!(collections.galleries.len(), 1);
     assert_eq!(
-      collections.galleries,
-      [Gallery {
+      collections.galleries[0].to_named(),
+      Named {
         name: "Taxis".into(),
         photos: vec!["a".into(), "b".into(), "c".into()]
-      }]
+      }
     );
   }
 
   #[test]
+  fn a_gallery_stays_the_same_one_when_another_is_deleted() {
+    let saved = r#"{"selects": [], "galleries": [{"name": "a", "photos": ["1"]}, {"name": "b", "photos": ["2"]}]}"#;
+    let mut collections: Collections = serde_json::from_str(saved).unwrap();
+    // The file is as it was before there were ids.
+    let same: serde_json::Value = serde_json::from_str(saved).unwrap();
+    assert_eq!(serde_json::to_value(&collections).unwrap(), same);
+    let [a, b] = [0, 1].map(|index| collections.galleries[index].id);
+    collections.delete(a);
+    assert!(collections.gallery(a).is_none());
+    assert_eq!(collections.gallery(b).unwrap().name, "b");
+    // Nor does a new one take its place.
+    collections.selects = vec!["3".into()];
+    let c = collections.save_selects("c").unwrap();
+    assert!(c != a && c != b);
+  }
+
+  #[test]
   fn adds_a_photo_once_and_moves_selects_into_a_gallery() {
-    let gallery = Gallery {
-      name: "Taxis".into(),
-      photos: vec!["a".into()],
-    };
+    let mut gallery = Gallery::new("Taxis");
+    gallery.photos = vec!["a".into()];
+    let (taxis, deleted) = (gallery.id, GalleryId::new());
     let mut collections = Collections {
       selects: Vec::new(),
       galleries: vec![gallery],
@@ -175,17 +242,17 @@ mod tests {
       ("a", None),
       ("b", None),
       ("b", None),
-      ("c", Some(0)),
-      ("a", Some(0)),
-      ("x", Some(9)),
+      ("c", Some(taxis)),
+      ("a", Some(taxis)),
+      ("x", Some(deleted)),
     ] {
       collections.add(&[photo.to_string()], gallery);
     }
     assert_eq!(collections.selects, ["a", "b"]);
     assert_eq!(collections.galleries[0].photos, ["a", "c"]);
-    collections.move_selects(9);
+    collections.move_selects(deleted);
     assert_eq!(collections.selects.len(), 2);
-    collections.move_selects(0);
+    collections.move_selects(taxis);
     assert!(collections.selects.is_empty());
     assert_eq!(collections.galleries[0].photos, ["a", "c", "b"]);
   }

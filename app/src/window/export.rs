@@ -13,33 +13,33 @@ const LONGEST: [(&str, Option<usize>); 4] = [
 ];
 
 impl SearchWindow {
-  pub(super) fn export_gallery(&mut self, index: usize, window: &mut Window, cx: &mut Context<Self>) {
-    if let Some(gallery) = self.library.read(cx).collections.galleries.get(index).cloned() {
-      self.open_export(gallery, window, cx);
+  pub(super) fn export_gallery(&mut self, id: GalleryId, window: &mut Window, cx: &mut Context<Self>) {
+    if let Some(gallery) = self.library.read(cx).collections.gallery(id) {
+      self.open_export(gallery.to_named(), window, cx);
     }
   }
 
-  pub(super) fn open_export(&mut self, gallery: Gallery, window: &mut Window, cx: &mut Context<Self>) {
-    if gallery.photos.is_empty() {
+  pub(super) fn open_export(&mut self, named: Named, window: &mut Window, cx: &mut Context<Self>) {
+    if named.photos.is_empty() {
       return;
     }
     // To say which are smaller than asked for.
-    self.library.update(cx, |library, _| library.measure(&gallery.photos));
-    self.exporting = Some(gallery);
+    self.library.update(cx, |library, _| library.measure(&named.photos));
+    self.exporting = Some(named);
     window.focus(&self.dialog_focus, cx);
     cx.notify();
   }
 
   /// Asks where to, and exports.
   fn export(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-    let Some(gallery) = self.exporting.take() else { return };
+    let Some(named) = self.exporting.take() else { return };
     self.close_dialog(window, cx);
-    let name = gallery.name.replace(['/', ':'], "-");
+    let name = named.name.replace(['/', ':'], "-");
     let chosen = cx.prompt_for_new_path(&std::env::home_dir().unwrap_or_default(), Some(&name));
     let library = self.library.clone();
     cx.spawn(async move |_, cx| {
       if let Ok(Ok(Some(folder))) = chosen.await {
-        library.update(cx, |library, cx| library.export(&gallery.photos, folder, cx));
+        library.update(cx, |library, cx| library.export(&named.photos, folder, cx));
       }
     })
     .detach();
@@ -63,7 +63,7 @@ impl SearchWindow {
   }
 
   pub(super) fn export_dialog(&self, cx: &mut Context<Self>) -> Option<impl IntoElement + use<>> {
-    let gallery = self.exporting.as_ref()?;
+    let named = self.exporting.as_ref()?;
     let options = self.library.read(cx).settings().export;
     let formats = row("format").children([("jpeg", true), ("originals", false)].map(|(label, jpeg)| {
       choice(label, label, options.jpeg == jpeg).on_click(cx.listener(move |this, _, _, cx| {
@@ -79,17 +79,17 @@ impl SearchWindow {
         }))
       }))
     });
-    let note = self.export_note(&gallery.photos, options, cx).unwrap_or_default();
+    let note = self.export_note(&named.photos, options, cx).unwrap_or_default();
     let title = div()
       .flex()
       .gap(px(8.0))
       .pb(px(4.0))
-      .child(div().min_w_0().truncate().child(gallery.name.clone()))
+      .child(div().min_w_0().truncate().child(named.name.clone()))
       .child(
         div()
           .flex_none()
           .text_color(rgb(DIM))
-          .child(gallery.photos.len().to_string()),
+          .child(named.photos.len().to_string()),
       );
     let buttons = last_row(note)
       .child(

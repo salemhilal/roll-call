@@ -173,11 +173,7 @@ impl SearchWindow {
     match self.view {
       View::Search => &library.results,
       View::Selects => &library.collections.selects,
-      View::Gallery(index) => library
-        .collections
-        .galleries
-        .get(index)
-        .map_or(&[], |gallery| &gallery.photos),
+      View::Gallery(id) => library.collections.gallery(id).map_or(&[], |gallery| &gallery.photos),
     }
   }
 
