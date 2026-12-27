@@ -13,7 +13,7 @@ use rusqlite::{Connection, OptionalExtension, Transaction, TransactionBehavior, 
 
 use crate::paths::{Move, Photo, PhotoPath};
 use crate::turns::Turns;
-use crate::{saliency, thumbs};
+use crate::{saliency, threads, thumbs};
 
 /// The miniature is this many cells wide and tall, whatever the photo's shape.
 const CELLS: usize = 32;
@@ -590,27 +590,14 @@ impl FactsDb {
     if missing.is_empty() {
       return Ok(found);
     }
-    let next = std::sync::atomic::AtomicUsize::new(0);
-    let read = std::sync::Mutex::new(Vec::new());
-    std::thread::scope(|scope| {
-      for _ in 0..threads.min(missing.len()) {
-        scope.spawn(|| {
-          while let Some(photo) = missing.get(next.fetch_add(1, std::sync::atomic::Ordering::Relaxed)) {
-            let facts = Facts::read(photo.1.as_ref());
-            // It's tried again next time.
-            if facts.is_none() && !is_readable(photo.1.as_ref()) {
-              continue;
-            }
-            read
-              .lock()
-              .unwrap_or_else(|poisoned| poisoned.into_inner())
-              .push((photo, facts));
-          }
-        });
-      }
+    let read = threads::read(&missing, threads, |(_, photo, _)| {
+      let facts = Facts::read(photo.as_ref());
+      // Otherwise it's tried again next time.
+      (facts.is_some() || is_readable(photo.as_ref())).then_some(facts)
     });
     let transaction = self.0.transaction()?;
-    for ((index, photo, version), facts) in read.into_inner().unwrap_or_else(|p| p.into_inner()) {
+    for ((index, photo, version), facts) in missing.iter().zip(read) {
+      let Some(facts) = facts else { continue };
       let (width, height, brightest, miniature, darkest, colors, saliency) = match &facts {
         Some(facts) => (
           facts.width,

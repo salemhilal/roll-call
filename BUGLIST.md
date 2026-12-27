@@ -64,7 +64,9 @@ some of them. Take an item out, or check it off, in the commit that settles it.
 - [ ] **An `Indexing` struct** taken out of `Library`: the queue, the process, the moves, and the flags about them.
   `Library` has over 50 fields, and this part has the most complicated states.
 - [ ] **One worker that runs only the newest request.** `search_thread` and `grouping_thread` have the same loop.
-- [ ] **One way to read photos on several threads.** `FactsDb::facts` and `upright::look_at` do the same.
+- [x] **One way to read photos on several threads.** `FactsDb::facts` and `upright::look_at` do the same. Done, in
+  `threads.rs`, which reading shapes and photos to search for use too. A photo that makes the reading panic no longer
+  takes the others with it.
 
 ## Order
 

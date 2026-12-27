@@ -141,6 +141,7 @@ A line covers what it says, not everything around it. Change this file in the sa
 - Photos that are gone are dropped, if that's sure: `drops_only_photos_that_are_surely_gone`, `keeps_the_photos_of_a_missing_folder`, `a_link_that_leads_nowhere_isnt_gone`
 - A photo is only read again when it changes: `reads_a_photo_once_until_it_changes`
   - Or if it couldn't be opened before: `tries_a_photo_again_that_couldnt_be_opened`
+  - One that can't be read doesn't hold up the others: `one_that_cant_be_read_doesnt_hold_up_the_others`
 - iCloud files that aren't downloaded are skipped, not downloaded: **by hand**
 - The models are downloaded the first time, about 960 MB: **by hand**
   - If that fails, the line at the bottom says why, and "try again" or an update tries again: `tries_again_to_open_the_engine_when_asked_to`; the button, **by hand**

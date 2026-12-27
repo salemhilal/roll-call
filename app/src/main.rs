@@ -24,6 +24,7 @@ mod saliency;
 mod status;
 mod store;
 mod style;
+mod threads;
 mod thumbs;
 mod turns;
 mod upkeep;

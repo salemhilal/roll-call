@@ -15,6 +15,8 @@ use rclip::search::Search;
 use rclip::walk::PathFilter;
 
 use crate::collections::Named;
+use crate::paths::{Photo, PhotoPath};
+use crate::threads;
 
 /// The app's own data directory, apart from the rclip command's. `RCLIP_MAC_DATADIR` overrides it for tests.
 pub fn datadir() -> Result<PathBuf> {
@@ -43,7 +45,6 @@ pub fn facts_file() -> Result<PathBuf> {
 pub fn scratch() -> Result<PathBuf> {
   Ok(datadir()?.join("scratch"))
 }
-use crate::paths::{Photo, PhotoPath};
 
 /// How much words count next to a gallery's photos.
 const TEXT_WEIGHT: f64 = 2.0;
@@ -186,10 +187,7 @@ impl Engine {
     // The indexer's, so that the features are like those in the index. It's only kept while it's needed.
     let encoder = self.model.index_encoder()?;
     for photos in new.chunks(READ_AT_ONCE) {
-      let inputs: Vec<Option<Vec<f32>>> = std::thread::scope(|scope| {
-        let reading: Vec<_> = photos.iter().map(|photo| scope.spawn(|| input(photo))).collect();
-        reading.into_iter().map(|input| input.join().ok().flatten()).collect()
-      });
+      let inputs = threads::read(photos, photos.len(), |photo| input(photo));
       let batch: Vec<f32> = inputs.iter().flatten().flatten().copied().collect();
       let features = if batch.is_empty() {
         Vec::new()

@@ -3,8 +3,7 @@
 
 use std::collections::HashMap;
 use std::path::Path;
-use std::sync::Mutex;
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use anyhow::Result;
 use image::imageops;
@@ -17,8 +16,8 @@ use rusqlite::params;
 use crate::engine::Engine;
 use crate::facts::{FactsDb, Version, is_readable};
 use crate::paths::{Photo, PhotoPath};
-use crate::thumbs;
 use crate::turns::Turns;
+use crate::{threads, thumbs};
 
 /// The scorer to begin with: how much each of the model's features says that a photo is upright. `trains` made it from
 /// photos of cameras, which know which way up they are.
@@ -185,28 +184,17 @@ fn look_at(
   photos: &[New],
   workers: usize,
 ) -> Result<()> {
-  let next = AtomicUsize::new(0);
-  let read = Mutex::new(Vec::new());
-  std::thread::scope(|scope| {
-    for _ in 0..workers.clamp(1, photos.len().max(1)) {
-      scope.spawn(|| {
-        while let Some(new) = photos.get(next.fetch_add(1, Ordering::Relaxed)) {
-          let tag = thumbs::tag(new.photo.as_ref());
-          // What a camera says only has to be looked at if someone disagrees.
-          let is_wanted = tag != Tag::Camera || new.is_turned;
-          let input = is_wanted.then(|| input(new.photo.as_ref())).flatten();
-          // It's tried again next time.
-          if is_wanted && input.is_none() && !is_readable(new.photo.as_ref()) {
-            continue;
-          }
-          let mut read = read.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
-          read.push((new, tag, input));
-        }
-      });
-    }
+  let read = threads::read(photos, workers, |new| {
+    let tag = thumbs::tag(new.photo.as_ref());
+    // What a camera says only has to be looked at if someone disagrees.
+    let is_wanted = tag != Tag::Camera || new.is_turned;
+    let input = is_wanted.then(|| input(new.photo.as_ref())).flatten();
+    // Otherwise it's tried again next time.
+    (!is_wanted || input.is_some() || is_readable(new.photo.as_ref())).then_some((tag, input))
   });
   let mut rows = Vec::new();
-  for (new, tag, input) in read.into_inner().unwrap_or_else(|poisoned| poisoned.into_inner()) {
+  for (new, read) in photos.iter().zip(read) {
+    let Some((tag, input)) = read else { continue };
     let looks = match input {
       Some(input) => {
         let encoder = match encoder {

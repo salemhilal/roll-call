@@ -22,6 +22,7 @@ use objc2_image_io::{
 
 use crate::facts::Version;
 use crate::paths::{Photo, PhotoPath};
+use crate::threads;
 use crate::turns::Turns;
 use crate::upright::Tag;
 
@@ -356,29 +357,16 @@ pub fn size(path: &Path) -> Option<(u32, u32)> {
 
 /// The shape of each photo that can be read, on several threads: most of the time goes to waiting for the disk.
 pub fn shapes(photos: &[PhotoPath]) -> Vec<(PhotoPath, Shape)> {
-  let shape = |photo: &Photo| {
+  let shapes = threads::read(photos, 8, |photo| {
     // First, so that a change in the meantime isn't missed.
     let version = Version::at(photo)?;
     let (width, height) = size(photo.as_ref())?;
     Some(Shape { width, height, version })
-  };
-  let measure = |photos: &[PhotoPath]| -> Vec<(PhotoPath, Shape)> {
-    photos
-      .iter()
-      .filter_map(|photo| Some((photo.clone(), shape(photo)?)))
-      .collect()
-  };
-  std::thread::scope(|scope| {
-    let threads: Vec<_> = photos
-      .chunks(photos.len().div_ceil(8).max(1))
-      .map(|photos| scope.spawn(move || measure(photos)))
-      .collect();
-    threads
-      .into_iter()
-      .filter_map(|thread| thread.join().ok())
-      .flatten()
-      .collect()
-  })
+  });
+  let shapes = photos.iter().zip(shapes);
+  shapes
+    .filter_map(|(photo, shape)| Some((photo.clone(), shape?)))
+    .collect()
 }
 
 /// The file's first image, upright: rendered from its contents, or else the preview saved in it, if it has one.
