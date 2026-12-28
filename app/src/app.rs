@@ -181,7 +181,7 @@ pub fn run() {
         MenuItem::action("About Roll Call", About),
         MenuItem::separator(),
         MenuItem::action("Settings…", ShowSettings),
-        MenuItem::action("Update Index Now", UpdateIndex),
+        MenuItem::action("Analyze Now", UpdateIndex),
         MenuItem::separator(),
         MenuItem::action("Quit", Quit),
       ]),

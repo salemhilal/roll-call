@@ -3298,9 +3298,9 @@ mod tests {
     let (window, directory, cx) = open(cx);
     window.update_in(cx, |this, window, cx| this.open_settings(window, cx));
     cx.run_until_parked();
-    // From the middle, where the dialog is: the checkbox to analyze photos when they change, and "hourly".
+    // From the middle, where the dialog is: "hourly", and the checkbox to analyze photos when they change.
     let middle = cx.update(|window, _| window.viewport_size() / 2.0);
-    for (x, y) in [(237.0, -155.0), (-55.0, -121.0)] {
+    for (x, y) in [(-55.0, -155.0), (237.0, -121.0)] {
       cx.simulate_click(point(middle.width + px(x), middle.height + px(y)), Default::default());
     }
     window.read_with(cx, |this, cx| {

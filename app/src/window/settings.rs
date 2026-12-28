@@ -252,9 +252,10 @@ impl SearchWindow {
       let checked = library.checked().and_then(|checked| checked.elapsed().ok());
       ("Last full analysis:", checked.map_or("not yet".into(), ago))
     };
-    let watching = toggle("Analyze photos when they change", watch).on_click(cx.listener(move |this, _, _, cx| {
-      this.library.update(cx, |library, cx| library.set_watch(!watch, cx));
-    }));
+    let watching =
+      toggle("Analyze photos when they change on disk", watch).on_click(cx.listener(move |this, _, _, cx| {
+        this.library.update(cx, |library, cx| library.set_watch(!watch, cx));
+      }));
     let checks = setting("Re-analyze everything").children(CHECKS.map(|(label, hours)| {
       choice(label, label, check_hours == hours).on_click(cx.listener(move |this, _, _, cx| {
         this
@@ -327,8 +328,8 @@ impl SearchWindow {
     ));
     let lines = vec![
       div().child("When should photos get re-analyzed?").into_any_element(),
-      watching.into_any_element(),
       checks.into_any_element(),
+      watching.into_any_element(),
       power.into_any_element(),
       checked.into_any_element(),
       div()
