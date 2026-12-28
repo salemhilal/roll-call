@@ -177,6 +177,7 @@ if that's set. `roll-call bench` times searches.
 | Option-Command-C | Copies the photo's path, as in Finder |
 | Command-R | Shows the photo in Finder |
 | Command-[ and Command-] | Turn the photo left and right |
+| V, in the viewer | Shows a color photo in black and white, and back |
 
 Right-clicking a photo offers Selects, copying it or its path, and Finder. Right-clicking a gallery in the sidebar offers
 more like it, exporting it, and deleting it, after asking.

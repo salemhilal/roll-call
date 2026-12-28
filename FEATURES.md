@@ -69,6 +69,7 @@ A line covers what it says, not everything around it. Change this file in the sa
   - With several selected, it stays among those: `keys_extend_the_selection_and_the_viewer_stays_in_it`
 - Which way up photos are
   - Command-[ and Command-] turn a photo, only in the app: `turning_a_photo_is_remembered_and_changes_its_shape`, `turns_clockwise`, `facts_turn_with_the_photo`
+  - V, or "b&w", shows color photos in black and white until it's closed: `the_viewer_shows_color_photos_in_black_and_white`, `tells_color_from_black_and_white`; how they look, **by hand**
   - Scans are turned upright by themselves, when it's clear: `only_tags_that_mean_something_count`, `others_in_the_folder_tell_which_side_is_up`, `would_turn`\*
   - It learns from the photos turned by hand, and never changes those: `learns_what_it_didnt_know`, `settles_once_and_not_what_someone_turned`
 - Formats

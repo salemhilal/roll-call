@@ -40,7 +40,7 @@ use crate::photos_library::{self, is_library};
 use crate::promises::Promised;
 use crate::style::{self, AMBER, BACK, BLUE, BLUE_BACK, DIM, EDGE, HOVER, INK, LINE, PANEL, TEXT, button, check, key};
 use crate::turns::Turns;
-use crate::{folders, native, upkeep};
+use crate::{folders, native, thumbs, upkeep};
 
 const SIDEBAR: f32 = 232.0;
 /// The top of the window, where the title bar would be: the close, minimize and zoom buttons are here, and dragging it
@@ -72,6 +72,7 @@ actions!(
     CloseViewer,
     TurnLeft,
     TurnRight,
+    ToggleBlackAndWhite,
     AddFolder,
     AddCatalog,
     AddPhotosLibrary,
@@ -156,6 +157,8 @@ pub fn key_bindings() -> Vec<KeyBinding> {
     KeyBinding::new("escape", CloseViewer, photos),
     KeyBinding::new("cmd-[", TurnLeft, photos),
     KeyBinding::new("cmd-]", TurnRight, photos),
+    // As in Lightroom.
+    KeyBinding::new("v", ToggleBlackAndWhite, photos),
     // As Lightroom's Quick Collection.
     KeyBinding::new("b", ToggleSelect, photos),
     // As Lightroom's stacks.
@@ -192,6 +195,8 @@ pub struct SearchWindow {
   photos_focus: FocusHandle,
   viewer: FocusHandle,
   viewing: bool,
+  /// Whether the viewer shows photos without their colors, until it's closed.
+  black_and_white: bool,
   /// The photo that the viewer shows of the current tile's stack, and which of them it is, while it's in there.
   inside: Option<(PhotoPath, usize)>,
   view: View,
@@ -265,6 +270,7 @@ impl SearchWindow {
       photos_focus: cx.focus_handle(),
       viewer: cx.focus_handle(),
       viewing: false,
+      black_and_white: false,
       inside: None,
       view: View::Search,
       selected: 0,
@@ -327,6 +333,7 @@ impl SearchWindow {
   fn close_viewer(&mut self, window: &mut Window, cx: &mut Context<Self>) {
     self.leave_stack(cx);
     self.viewing = false;
+    self.black_and_white = false;
     window.focus(&self.photos_focus, cx);
     cx.notify();
   }
@@ -1461,6 +1468,9 @@ impl SearchWindow {
       full.or_else(|| library.tile_image(&photo, cx))
     });
 
+    let is_color = image.as_deref().is_some_and(thumbs::is_color);
+    let black_and_white = self.black_and_white;
+
     let library = self.library.read(cx);
     let picked = library.collections.is_select(&photo);
     let group = &self.grid.group;
@@ -1566,6 +1576,21 @@ impl SearchWindow {
               )
               .child(div().text_color(rgb(DIM)).child(format!("/{count}"))),
           )
+          // Before the others, which stay in place when there's none.
+          .when(is_color, |top| {
+            top.child(Self::control(
+              switch("black-and-white", "b&w", black_and_white)
+                .tooltip(tip(
+                  if black_and_white {
+                    "show in color"
+                  } else {
+                    "show in black and white"
+                  },
+                  &ToggleBlackAndWhite,
+                ))
+                .on_click(cx.listener(|this, _, _, cx| this.toggle_black_and_white(cx))),
+            ))
+          })
           .child(Self::control(
             turn_button("turn-left", "↺")
               .tooltip(tip("rotate left", &TurnLeft))
@@ -1601,11 +1626,21 @@ impl SearchWindow {
                 .absolute()
                 .inset_0()
                 .size_full()
+                .grayscale(black_and_white)
                 .object_fit(ObjectFit::Contain),
             )
           })),
       );
+    let viewer = viewer.when(is_color, |viewer| {
+      viewer.on_action(cx.listener(|this, _: &ToggleBlackAndWhite, _, cx| this.toggle_black_and_white(cx)))
+    });
     Some(Self::photo_actions(viewer, cx))
+  }
+
+  /// Has the viewer show photos without their colors, or with them again.
+  fn toggle_black_and_white(&mut self, cx: &mut Context<Self>) {
+    self.black_and_white = !self.black_and_white;
+    cx.notify();
   }
 
   fn score(&self, photo: &Photo, cx: &App) -> Option<String> {
@@ -3122,6 +3157,33 @@ mod tests {
     });
     cx.simulate_click(point(px(96.0), px(TOP / 2.0)), Default::default());
     window.read_with(cx, |this, _| assert!(!this.viewing));
+  }
+
+  #[::gpui::test]
+  fn the_viewer_shows_color_photos_in_black_and_white(cx: &mut ::gpui::TestAppContext) {
+    let (window, directory, cx) = open(cx);
+    let photos = [("red.png", [200, 30, 30, 255]), ("gray.png", [90, 90, 90, 255])].map(|(name, color)| {
+      let file = directory.path().join(name);
+      let photo = image::RgbaImage::from_pixel(300, 200, image::Rgba(color));
+      photo.save(&file).unwrap();
+      PhotoPath::from(file.to_str().unwrap())
+    });
+    window.update(cx, |this, cx| {
+      this.library.update(cx, |library, _| library.set_found(photos.to_vec()))
+    });
+    let press = |keys: &str, cx: &mut ::gpui::VisualTestContext| {
+      cx.simulate_keystrokes(keys);
+      cx.run_until_parked();
+      window.read_with(cx, |this, _| this.black_and_white)
+    };
+    assert!(!press("v", cx));
+    press("space", cx);
+    assert!(press("v", cx));
+    // It stays on for the next photos. One without colors has nothing to change.
+    assert!(press("right v", cx));
+    assert!(!press("left v", cx));
+    assert!(press("v", cx));
+    assert!(!press("escape space", cx));
   }
 
   #[::gpui::test]

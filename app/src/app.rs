@@ -9,7 +9,8 @@ use crate::drop_hint::DropHint;
 use crate::library::Library;
 use crate::window::{
   self, AddCatalog, AddFolder, AddPhotosLibrary, CloseViewer, Copy, CopyPath, FocusGrid, SearchWindow, SelectAll,
-  SelectRight, ShowInFinder, ToggleSearch, ToggleSelect, ToggleStack, ToggleViewer, TurnLeft, TurnRight,
+  SelectRight, ShowInFinder, ToggleBlackAndWhite, ToggleSearch, ToggleSelect, ToggleStack, ToggleViewer, TurnLeft,
+  TurnRight,
 };
 use crate::{native, promises, store, style};
 
@@ -206,6 +207,7 @@ pub fn run() {
         MenuItem::separator(),
         MenuItem::action("Rotate Left", TurnLeft),
         MenuItem::action("Rotate Right", TurnRight),
+        MenuItem::action("Show in Black and White", ToggleBlackAndWhite),
         MenuItem::separator(),
         MenuItem::action("Show in Finder", ShowInFinder),
       ]),

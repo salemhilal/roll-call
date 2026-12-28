@@ -39,6 +39,25 @@ pub fn turned(image: Arc<RenderImage>, turns: Turns) -> Arc<RenderImage> {
   }
 }
 
+/// Whether the image has colors. One without may have a slight cast, as scans do, and noise.
+pub fn is_color(image: &RenderImage) -> bool {
+  /// How far apart a pixel's red, green and blue are if it has a color, out of 255.
+  const COLORED: u8 = 24;
+  /// About how many pixels to look at, and how many of those have a color at least, if the image does.
+  const SAMPLES: usize = 10_000;
+  const ENOUGH: usize = SAMPLES / 200;
+  let pixels = image.as_bytes(0).unwrap_or_default().as_chunks::<4>().0;
+  // Not a round number, which would look at the same few columns of every row.
+  let step = (pixels.len() / SAMPLES).max(1) | 1;
+  let is_colored = |pixel: &&[u8; 4]| {
+    let [blue, green, red, _] = **pixel;
+    blue.max(green).max(red) - blue.min(green).min(red) >= COLORED
+  };
+  let samples = pixels.iter().step_by(step);
+  let enough = ENOUGH.min(samples.len() / 200).max(1);
+  samples.filter(is_colored).take(enough).count() == enough
+}
+
 fn rotated(pixels: image::RgbaImage, turns: Turns) -> image::RgbaImage {
   match turns {
     Turns::Zero => pixels,
@@ -265,6 +284,27 @@ mod tests {
       let mean = pixels.as_chunks::<4>().0.iter().map(spread).sum::<u64>() as f64 / (pixels.len() / 4) as f64;
       println!("{max}: {:?}, mean color spread {mean:.2}", image.size(0));
     }
+  }
+
+  #[test]
+  fn tells_color_from_black_and_white() {
+    let is_color = |pixel: fn(u32, u32) -> [u8; 3]| {
+      let pixels = image::RgbaImage::from_fn(900, 600, |x, y| {
+        let [blue, green, red] = pixel(x, y);
+        image::Rgba([blue, green, red, 255])
+      });
+      is_color(&RenderImage::new(vec![image::Frame::new(pixels)]))
+    };
+    assert!(!is_color(|x, _| [(x / 4) as u8; 3]));
+    // A scan with a cast, and specks of noise.
+    assert!(!is_color(|x, y| if x % 60 == 0 && y % 60 == 0 {
+      [0, 0, 200]
+    } else {
+      [90, 98, 104]
+    }));
+    assert!(is_color(|_, _| [40, 90, 160]));
+    // Only a small thing has a color.
+    assert!(is_color(|x, y| if x < 90 && y < 60 { [0, 0, 200] } else { [90; 3] }));
   }
 
   #[test]
