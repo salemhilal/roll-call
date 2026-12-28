@@ -1251,7 +1251,9 @@ impl SearchWindow {
     let focused = self.input.focus_handle(cx).is_focused(window);
     let badge = self.library.read(cx).query.like.as_ref().map(|like| {
       div()
-        .flex_none()
+        .id("like")
+        // Its name is cut off before there's no room for words.
+        .min_w_0()
         .h(px(18.0))
         .flex()
         .items_center()
@@ -1294,7 +1296,7 @@ impl SearchWindow {
       .child(
         div()
           .flex_1()
-          .min_w_0()
+          .min_w(px(90.0))
           .child(Input::new(&self.input).xsmall().appearance(false)),
       )
   }
@@ -1330,11 +1332,11 @@ impl SearchWindow {
         ))
         .child(Self::control(self.grouping_button(window, cx)))
         .child(Self::control(
-          switch("hide-blank", "hide blank", hide_blank)
+          icon_switch("hide-blank", "icons/square-slash.svg", "hide blank photos", hide_blank)
             .on_click(cx.listener(|this, _, _, cx| this.toggle_hide_blank(cx))),
         ))
         .child(Self::control(
-          switch("hide-dupes", "hide dupes", hide_duplicates)
+          icon_switch("hide-dupes", "icons/copy-slash.svg", "hide duplicates", hide_duplicates)
             .on_click(cx.listener(|this, _, _, cx| this.toggle_hide_duplicates(cx))),
         )),
       (View::Selects, Some(input)) => header
@@ -1815,6 +1817,16 @@ fn tip(text: &'static str, action: &dyn Action) -> impl Fn(&mut Window, &mut App
 /// A button that's on or off.
 fn switch(id: &'static str, label: &'static str, on: bool) -> Stateful<Div> {
   button(id, label).flex_row_reverse().child(check(on))
+}
+
+/// The same with an icon, and what it does in a tooltip.
+fn icon_switch(id: &'static str, path: &'static str, text: &'static str, on: bool) -> Stateful<Div> {
+  button(id, "")
+    .px(px(5.0))
+    .gap(px(0.0))
+    .when(on, |button| button.border_color(rgb(BLUE)).bg(rgb(BLUE_BACK)))
+    .child(icon(path).text_color(rgb(if on { BLUE } else { DIM })))
+    .tooltip(label(format!("{text}: {}", if on { "on" } else { "off" })))
 }
 
 fn icon(path: &'static str) -> Svg {

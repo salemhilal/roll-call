@@ -111,7 +111,7 @@ fn demo(cx: &mut App) {
   .detach();
 }
 
-assets::icon_assets!(OwnIcons, [ListTree]);
+assets::icon_assets!(OwnIcons, [CopySlash, Folder, ListTree, SquareSlash]);
 
 /// The components' icons, such as a checkbox's tick, and those that only this app uses.
 struct Icons;
