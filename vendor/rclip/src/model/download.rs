@@ -255,7 +255,19 @@ impl Hub {
     if expected_sha256.is_none() && !LEGAL_FILES.contains(&file.path.as_str()) {
       bail!("{url} has no known SHA-256, so it is not downloaded");
     }
-    let mut response = self.get(&url).call().with_context(|| format!("cannot download {url}"))?;
+    self.save(&url, file.size, expected_sha256, target, progress)
+  }
+
+  /// Downloads what's at `url`. A `size` of 0 isn't known.
+  fn save(
+    &self,
+    url: &str,
+    size: u64,
+    expected_sha256: Option<&str>,
+    target: &Path,
+    progress: &ProgressBar,
+  ) -> Result<()> {
+    let mut response = self.get(url).call().with_context(|| format!("cannot download {url}"))?;
     let mut reader = response.body_mut().with_config().limit(u64::MAX).reader();
     let partial = partial_path(target);
     fs::create_dir_all(target.parent().expect("model files live in a directory"))?;
@@ -274,8 +286,8 @@ impl Hub {
       progress.inc(read as u64);
     }
     output.sync_all()?;
-    if file.size != 0 && received != file.size {
-      bail!("the download of {url} is incomplete: received {received} of {} bytes", file.size);
+    if size != 0 && received != size {
+      bail!("the download of {url} is incomplete: received {received} of {size} bytes");
     }
     let sha256: String = hasher.finalize().iter().map(|byte| format!("{byte:02x}")).collect();
     if expected_sha256.is_some_and(|expected| expected != sha256) {
@@ -284,6 +296,21 @@ impl Hub {
     fs::rename(&partial, target)?;
     Ok(())
   }
+}
+
+/// Downloads a file of another repository on Hugging Face, at a fixed commit, unless it's there already.
+pub fn fetch(repository: &str, revision: &str, file: &str, sha256: &str, target: &Path) -> Result<()> {
+  let directory = target.parent().context("the file has no directory")?;
+  if target.is_file() {
+    return Ok(());
+  }
+  let _lock = lock(&directory.join("download.lock"))?;
+  if target.is_file() {
+    return Ok(());
+  }
+  let hub = Hub::new()?;
+  let url = format!("{}/{repository}/resolve/{revision}/{file}", hub.endpoint);
+  hub.save(&url, 0, Some(sha256), target, &ProgressBar::hidden())
 }
 
 /// Waits for an exclusive lock on `path`, which is released when the returned file is closed.

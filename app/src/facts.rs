@@ -406,6 +406,9 @@ impl Picker {
   }
 }
 
+/// Those that say something about photos, by their paths.
+const TABLES: [&str; 4] = ["photos", "rotations", "looked", "faces"];
+
 pub struct FactsDb(pub(crate) Connection);
 
 impl FactsDb {
@@ -424,6 +427,7 @@ impl FactsDb {
     )?;
     facts.widen()?;
     facts.shrink()?;
+    facts.make_faces()?;
     Ok(facts)
   }
 
@@ -488,9 +492,11 @@ impl FactsDb {
   /// The photos in the folder that something is kept about.
   pub fn photos(&self, folder: &str) -> Result<Vec<PhotoPath>> {
     let (start, end) = dirpath_range(folder);
-    let mut statement = self
-      .0
-      .prepare_cached("SELECT path FROM photos WHERE path >= ?1 AND path < ?2 UNION SELECT path FROM rotations WHERE path >= ?1 AND path < ?2")?;
+    let mut statement = self.0.prepare_cached(
+      "SELECT path FROM photos WHERE path >= ?1 AND path < ?2
+          UNION SELECT path FROM rotations WHERE path >= ?1 AND path < ?2
+          UNION SELECT path FROM looked WHERE path >= ?1 AND path < ?2",
+    )?;
     let photos = statement.query_map([start, end], |row| row.get(0))?;
     Ok(photos.collect::<rusqlite::Result<_>>()?)
   }
@@ -504,7 +510,7 @@ impl FactsDb {
     }
     let transaction = self.0.transaction()?;
     for photo in others {
-      for table in ["photos", "rotations"] {
+      for table in TABLES {
         transaction
           .prepare_cached(&format!("DELETE FROM {table} WHERE path = ?"))?
           .execute([&photo])?;
@@ -522,7 +528,7 @@ impl FactsDb {
   pub fn move_photos(&self, change: &Move) -> Result<()> {
     let (start, end) = dirpath_range(change.from.as_str());
     let (to, _) = dirpath_range(change.to.as_str());
-    for table in ["photos", "rotations"] {
+    for table in TABLES {
       self.0.execute(
         &format!(
           "UPDATE OR REPLACE {table} SET path = ?3 || substr(path, length(?1) + 1) WHERE path >= ?1 AND path < ?2"

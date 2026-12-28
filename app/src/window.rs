@@ -4,6 +4,7 @@ mod dialog;
 mod export;
 mod grid;
 mod grouping;
+mod people;
 mod settings;
 
 use std::cell::Cell;
@@ -28,6 +29,7 @@ use crate::catalog::is_catalog;
 use crate::collections::{GalleryId, Named};
 use crate::drop_hint::DropHint;
 use crate::engine::Query;
+use crate::faces::FaceId;
 use crate::folders::Place;
 use crate::group::Layer;
 use crate::ignored::is_pattern;
@@ -80,6 +82,7 @@ actions!(
     ToggleSelect,
     ToggleStack,
     RemoveFromGallery,
+    NotThisPerson,
     Copy,
     CopyPath,
     ShowInFinder,
@@ -176,6 +179,10 @@ pub enum View {
   Search,
   Selects,
   Gallery(GalleryId),
+  /// No photos, but everyone who's in them.
+  People,
+  /// Whoever has this face.
+  Person(FaceId),
 }
 
 pub struct SearchWindow {
@@ -183,6 +190,9 @@ pub struct SearchWindow {
   input: Entity<InputState>,
   /// The field for a gallery's name, while saving Selects.
   naming: Option<Entity<InputState>>,
+  /// The same for a person's name.
+  naming_person: Option<people::Naming>,
+  people_scroll: ScrollHandle,
   /// What the export dialog is about, while it's open.
   exporting: Option<Named>,
   settings_open: bool,
@@ -261,6 +271,8 @@ impl SearchWindow {
       library,
       input,
       naming: None,
+      naming_person: None,
+      people_scroll: ScrollHandle::new(),
       exporting: None,
       settings_open: false,
       ignored_fields: Vec::new(),
@@ -309,6 +321,7 @@ impl SearchWindow {
   fn show(&mut self, view: View, cx: &mut Context<Self>) {
     self.view = view;
     self.naming = None;
+    self.naming_person = None;
     self.select(0, cx);
     // What was clicked in the sidebar stays where it is.
     self.locate = false;
@@ -806,6 +819,9 @@ impl SearchWindow {
     if let View::Gallery(_) = self.view {
       menu = menu.menu(format!("Remove {some}from Gallery"), Box::new(RemoveFromGallery));
     }
+    if let Some(name) = self.shown_person(cx).and_then(|person| person.name.as_deref()) {
+      menu = menu.menu(format!("Not {name}"), Box::new(NotThisPerson));
+    }
     let copy_path = if photos.len() == 1 { "Copy Path" } else { "Copy Paths" };
     menu
       .separator()
@@ -870,6 +886,7 @@ impl SearchWindow {
         }
       }))
       .on_action(cx.listener(|this, _: &RemoveFromGallery, window, cx| this.remove_from_gallery(window, cx)))
+      .on_action(cx.listener(|this, _: &NotThisPerson, window, cx| this.deny_person(window, cx)))
       .on_action(cx.listener(|this, _: &Copy, _, cx| {
         let photos = this.targets(cx);
         this.library.update(cx, |library, cx| library.copy(&photos, cx));
@@ -1088,8 +1105,8 @@ impl SearchWindow {
     if std::mem::take(&mut self.locate)
       && let Some(photo) = current
     {
-      // Search, Selects, and two headings are above the sources, besides the galleries.
-      let above = 4 + galleries.len();
+      // Search, Selects, people, and two headings are above the sources, besides the galleries.
+      let above = 5 + galleries.len();
       let rows = tree.iter().enumerate().rev();
       let located = rows.filter(|(_, row)| row.is_located && row.place.contains(&library.sources, &photo));
       if let Some((index, _)) = located.max_by_key(|(_, row)| row.depth) {
@@ -1097,6 +1114,7 @@ impl SearchWindow {
       }
     }
     let results = library.results().len();
+    let people = library.people.shown().count();
     let folders: Vec<_> = tree
       .into_iter()
       .enumerate()
@@ -1162,6 +1180,17 @@ impl SearchWindow {
       self.view == View::Search && self.shown_folder(cx).is_none(),
     )
     .on_click(cx.listener(|this, _, window, cx| this.show_folder(None, window, cx)));
+    let people = Self::sidebar_row(
+      "people".into(),
+      div().w(px(16.0)).flex_none(),
+      "people".into(),
+      (people > 0).then_some(people),
+      matches!(self.view, View::People | View::Person(_)),
+    )
+    .on_click(cx.listener(|this, _, window, cx| {
+      this.show(View::People, cx);
+      window.focus(&this.photos_focus, cx);
+    }));
     div()
       .w(px(SIDEBAR))
       .flex_none()
@@ -1190,6 +1219,7 @@ impl SearchWindow {
           .py(px(8.0))
           .child(search)
           .child(self.collection_row(None, "selects".into(), selects, cx))
+          .child(people)
           .child(
             heading("galleries").child(plus("new-gallery").tooltip(label("new gallery from selects")).on_click(
               cx.listener(|this, _, window, cx| {
@@ -1396,6 +1426,38 @@ impl SearchWindow {
             )))
         })
       }
+      (View::People, _) => header.child(title("people".into())),
+      (View::Person(face), _) => {
+        let person = self.library.read(cx).people.of(face);
+        let (name, count) = person.map_or((None, 0), |person| (person.name.clone(), person.photos.len()));
+        let exported = name.clone().unwrap_or_else(|| "person".into());
+        header
+          .child(Self::control(
+            button("back-to-people", "←")
+              .w(px(24.0))
+              .px_0()
+              .justify_center()
+              .tooltip(label("all people"))
+              .on_click(cx.listener(|this, _, _, cx| this.show(View::People, cx))),
+          ))
+          .child(
+            Self::control(self.person_name(face, name.as_deref(), window, cx))
+              .max_w(px(260.0))
+              .when(self.naming_person.is_some(), |field| field.w(px(200.0))),
+          )
+          .child(div().flex_1())
+          .when(count > 0, |header| {
+            header
+              .child(Self::control(self.grouping_button(window, cx)))
+              .child(Self::control(button("export", "export…").on_click(cx.listener(
+                move |this, _, window, cx| {
+                  let photos = this.shown_person(cx).map(|person| person.photos.clone());
+                  let (name, photos) = (exported.clone(), photos.unwrap_or_default());
+                  this.open_export(Named { name, photos }, window, cx);
+                },
+              ))))
+          })
+      }
       (View::Gallery(id), _) => {
         let gallery = self.library.read(cx).collections.gallery(id);
         header
@@ -1442,6 +1504,9 @@ impl SearchWindow {
       View::Search => line.child("no results"),
       View::Selects => line.child(check(true)).child("or").child(key("B")).child("on a photo"),
       View::Gallery(_) => line.child("empty"),
+      View::People if library.is_busy() => line.child("no faces found yet"),
+      View::People => line.child("no faces found"),
+      View::Person(_) => line.child("no photos"),
     }
   }
 
@@ -1820,7 +1885,7 @@ impl SearchWindow {
             .on_click(cx.listener(|this, _, _, cx| this.library.update(cx, |library, cx| library.retry(cx)))),
         )
       })
-      .child(self.slider(cx))
+      .when(self.view != View::People, |line| line.child(self.slider(cx)))
   }
 }
 
@@ -1924,7 +1989,10 @@ impl Render for SearchWindow {
       drop_hint.show(hint);
     }
 
-    let grid = self.grid(window, cx);
+    let grid = match self.view {
+      View::People => self.people_pane(window, cx),
+      _ => self.grid(window, cx).into_any_element(),
+    };
     let viewer = if self.viewing { self.viewer(cx) } else { None };
     div()
       .on_action(cx.listener(|this, _: &ToggleSearch, window, cx| {
@@ -3445,5 +3513,129 @@ mod tests {
       this.remove_ignored_field(&input, cx);
     });
     assert_eq!(state(cx), (true, strings(&[""]), vec![], 0));
+  }
+
+  /// Shows three people in the pane: 1 and 2 have the same face, and so do 3 and 4, and 5, 6 and 7.
+  fn show_people(window: &Entity<SearchWindow>, cx: &mut ::gpui::VisualTestContext) {
+    window.update(cx, |this, cx| {
+      this.show(View::People, cx);
+      find_people(this, cx);
+    });
+    cx.run_until_parked();
+  }
+
+  /// What the thread for that does.
+  fn find_people(this: &mut SearchWindow, cx: &mut Context<SearchWindow>) {
+    let faces = [1, 1, 2, 2, 3, 3, 3].into_iter().zip(1..);
+    let faces: Vec<_> = faces
+      .map(|(who, id)| crate::people::tests::face(id, photo(id).as_str(), who, 0.3))
+      .collect();
+    this.library.update(cx, |library, _| library.set_people(&faces));
+    cx.notify();
+  }
+
+  /// Everyone's names, and in how many photos they are.
+  fn names(window: &Entity<SearchWindow>, cx: &mut ::gpui::VisualTestContext) -> Vec<String> {
+    window.update(cx, find_people);
+    cx.run_until_parked();
+    window.read_with(cx, |this, cx| {
+      let people = this.library.read(cx).people.shown();
+      let names = people.map(|person| format!("{} {}", person.name.as_deref().unwrap_or("?"), person.photos.len()));
+      names.collect()
+    })
+  }
+
+  /// The middle of someone's name in the pane, if nobody has one yet.
+  fn name_of(index: usize) -> Point<Pixels> {
+    point(
+      px(SIDEBAR + 16.0 + 120.0 * index as f32 + 52.0),
+      px(TOP + 16.0 + 40.0 + 104.0 + 10.0),
+    )
+  }
+
+  #[::gpui::test]
+  fn people_get_names_that_others_have_too(cx: &mut ::gpui::TestAppContext) {
+    let (window, _directory, cx) = open(cx);
+    show_people(&window, cx);
+    assert_eq!(names(&window, cx), ["? 3", "? 2", "? 2"]);
+    cx.simulate_click(name_of(0), Default::default());
+    cx.simulate_input("Ann Lee");
+    // Tab goes on to the next.
+    cx.simulate_keystrokes("tab");
+    cx.simulate_input("Bob");
+    cx.simulate_keystrokes("enter");
+    assert_eq!(names(&window, cx), ["Ann Lee 3", "Bob 2", "? 2"]);
+    window.read_with(cx, |this, _| assert!(this.naming_person.is_none()));
+
+    // The beginning of a name is enough for someone who has it already.
+    let last = FaceId(3);
+    let naming = |keys: &str, face: FaceId, cx: &mut ::gpui::VisualTestContext| {
+      window.update_in(cx, |this, window, cx| this.start_naming(face, window, cx));
+      cx.run_until_parked();
+      cx.simulate_keystrokes(keys);
+    };
+    naming("l e enter", last, cx);
+    assert_eq!(names(&window, cx), ["Ann Lee 5", "Bob 2"]);
+    // Escape changes nothing, and an empty field takes the name away.
+    naming("x escape", last, cx);
+    assert_eq!(names(&window, cx), ["Ann Lee 5", "Bob 2"]);
+    naming("backspace enter", last, cx);
+    assert_eq!(names(&window, cx), ["Bob 2", "? 3", "? 2"]);
+    // Down goes on to what was typed: it's someone else.
+    naming("b o down enter", last, cx);
+    assert_eq!(names(&window, cx), ["Bob 2", "bo 2", "? 3"]);
+    let saved = window.read_with(cx, |this, cx| this.library.read(cx).people.shown().count());
+    assert_eq!(saved, 3);
+  }
+
+  #[::gpui::test]
+  fn two_people_with_names_are_only_made_one_after_asking(cx: &mut ::gpui::TestAppContext) {
+    let (window, _directory, cx) = open(cx);
+    show_people(&window, cx);
+    for (face, name) in [(5, "Ann"), (1, "Bob")] {
+      window.update_in(cx, |this, window, cx| this.start_naming(FaceId(face), window, cx));
+      cx.run_until_parked();
+      cx.simulate_input(name);
+      cx.simulate_keystrokes("enter");
+      names(&window, cx);
+    }
+    for (answer, expected) in [
+      ("Cancel", vec!["Ann 3", "Bob 2", "? 2"]),
+      ("Same Person", vec!["Ann 5", "? 2"]),
+    ] {
+      window.update_in(cx, |this, window, cx| this.start_naming(FaceId(1), window, cx));
+      cx.run_until_parked();
+      cx.simulate_input("ann");
+      cx.simulate_keystrokes("enter");
+      cx.simulate_prompt_answer(answer);
+      cx.run_until_parked();
+      assert_eq!(names(&window, cx), expected);
+    }
+  }
+
+  #[::gpui::test]
+  fn a_persons_photos_are_shown_and_can_be_someone_elses(cx: &mut ::gpui::TestAppContext) {
+    let (window, _directory, cx) = open(cx);
+    show_people(&window, cx);
+    // Their face, and then a name for them where their photos are.
+    cx.simulate_click(name_of(0) - point(px(0.0), px(50.0)), Default::default());
+    window.read_with(cx, |this, cx| {
+      assert_eq!(this.photos(cx), [&photo(5), &photo(6), &photo(7)])
+    });
+    cx.simulate_click(point(px(SIDEBAR + 60.0), px(TOP / 2.0)), Default::default());
+    cx.simulate_input("Ann");
+    cx.simulate_keystrokes("enter");
+    assert_eq!(names(&window, cx)[0], "Ann 3");
+    window.update_in(cx, |this, window, cx| {
+      this.select(0, cx);
+      window.focus(&this.photos_focus, cx);
+    });
+    cx.dispatch_action(NotThisPerson);
+    assert_eq!(names(&window, cx), ["Ann 2", "? 2", "? 2"]);
+    window.read_with(cx, |this, cx| assert_eq!(this.photos(cx), [&photo(6), &photo(7)]));
+    // Nothing is left of them.
+    cx.dispatch_action(SelectAll);
+    cx.dispatch_action(NotThisPerson);
+    window.read_with(cx, |this, _| assert_eq!(this.view, View::People));
   }
 }

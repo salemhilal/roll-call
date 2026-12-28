@@ -47,7 +47,8 @@ every folder, so a search spans them all or filters to one.
 Apple Photos library, which both say which files are theirs.
 
 **Changes to rclip**, kept small and offered upstream: WAL mode, a commit every few hundred
-images, a progress callback, cancellation, and skipping more than what gitignore patterns say.
+images, a progress callback, cancellation, skipping more than what gitignore patterns say, and running
+and downloading another model.
 
 ### Native features
 
@@ -178,6 +179,7 @@ if that's set. `roll-call bench` times searches.
 | Command-R | Shows the photo in Finder |
 | Command-[ and Command-] | Turn the photo left and right |
 | V, in the viewer | Shows a color photo in black and white, and back |
+| Return, Tab, Down and Up, while naming someone | Take the name, take it and go on to the next person, and choose another |
 
 Right-clicking a photo offers Selects, copying it or its path, and Finder. Right-clicking a gallery in the sidebar offers
 more like it, exporting it, and deleting it, after asking.
@@ -197,6 +199,22 @@ patterns such as `*_framed.*` or `exports`. A pattern fits a file or a folder an
 five minutes, or when the app next opens if it quit before that was done, so what's no longer ignored after that is
 indexed again. Selects and galleries keep their photos, which the index keeps too, and a folder added as a source
 inside an ignored one counts.
+
+"people" shows who's in the photos (`faces.rs`, `people.rs`). Vision finds the faces and where their eyes, noses and
+mouths are, but it has nothing public to tell whose they are. A model does that: SFace, 37 MB, which comes with OpenCV
+under the Apache License. It's right for 99.4% of the pairs in "Labeled Faces in the Wild". AuraFace, seven times the
+size, got 99.5% of the first 600 pairs, but took 84 ms for each face instead of 6. InsightFace's models aren't for
+commercial use. Photos are read at 1600 pixels: 400 of them had 155 faces that way and 156 at 2400, and took 14 s, which
+makes about 25 minutes for 43,000.
+
+Small and unclear faces are left out, so that people in the background don't fill the pane. That isn't for accuracy: the
+unclear ones among the labeled faces are told apart just as well.
+
+Faces are joined to people by how alike they are on average, the most alike first. The limit, 0.48, would rather have
+someone twice than two people as one, because a name puts the first right: the same name makes them one person. New faces
+are only compared with the groups there are, so people stay who they are. Names are in `people.json`, with the places of
+the faces that had them when they were given; everything else about faces is in `facts.sqlite3` and can be found again.
+It all stays on the Mac.
 
 Scans mostly don't say which way up they are, so the app finds out (`upright.rs`). The model looks at each one turned all
 four ways, and a scorer picks the upright one. If it's at least 80% sure, the photo is shown, compared and searched that

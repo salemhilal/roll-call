@@ -252,7 +252,7 @@ mod tests {
 
   #[test]
   fn says_which_damaged_file_keeps_it_from_opening() {
-    for name in ["folders.json", "collections.json", "turns.json"] {
+    for name in ["folders.json", "collections.json", "turns.json", "people.json"] {
       let directory = tempfile::tempdir().unwrap();
       std::fs::write(directory.path().join(name), "{").unwrap();
       let (searches, updates) = (std::sync::mpsc::channel().0, futures::channel::mpsc::unbounded().0);

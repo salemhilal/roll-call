@@ -22,7 +22,7 @@ use crate::folders::contains;
 use crate::ignored::Ignored;
 use crate::missing::is_missing;
 use crate::paths::{Photo, SourcePath, photos};
-use crate::{store, upkeep, upright};
+use crate::{faces, store, upkeep, upright};
 
 /// What the indexer tells the app.
 #[derive(Debug, Serialize, Deserialize)]
@@ -40,6 +40,11 @@ pub enum Message {
   },
   /// How many new photos have been looked at to see which way up they are.
   Rotations {
+    done: usize,
+    total: usize,
+  },
+  /// How many new photos have been looked at to find faces.
+  Faces {
     done: usize,
     total: usize,
   },
@@ -70,18 +75,19 @@ fn without(folder: &str, ignored: &Arc<Ignored>) -> Result<PathFilter> {
 
 /// Indexes a folder, or the photos of a Lightroom catalog. `options`: `--workers=N` sets the decoding threads, and
 /// `--facts` also works out what the filters need to know about each photo, so that searches don't have to.
-/// `--upright` finds out which way up photos are that don't say so.
+/// `--upright` finds out which way up photos are that don't say so, and `--faces` finds the faces in them.
 /// `--ignore=RULE`, any number of times, leaves out a folder inside, or what fits a pattern. What was indexed there
 /// before stays in the index.
 pub fn run(source: &SourcePath, options: &[&str]) -> Result<()> {
   let (mut workers, mut facts, mut ignored) = (4, false, Vec::new());
-  let mut rotations = false;
+  let (mut rotations, mut faces) = (false, false);
   for option in options {
     match option.split_once('=') {
       Some(("--workers", count)) => workers = count.parse()?,
       Some(("--ignore", rule)) => ignored.push(rule.to_string()),
       None if *option == "--facts" => facts = true,
       None if *option == "--upright" => rotations = true,
+      None if *option == "--faces" => faces = true,
       _ => bail!("unknown option {option}"),
     }
   }
@@ -200,7 +206,7 @@ pub fn run(source: &SourcePath, options: &[&str]) -> Result<()> {
     }
   }
 
-  if facts || rotations {
+  if facts || rotations || faces {
     let mut all = Vec::new();
     for folder in &folders {
       let mut inside = photos(engine.db.filepaths(folder)?);
@@ -208,8 +214,8 @@ pub fn run(source: &SourcePath, options: &[&str]) -> Result<()> {
       all.extend(inside);
     }
     all.retain(|photo| catalog.as_ref().is_none_or(|catalog| catalog.contains(photo)));
+    let turned = store::load(&engine::datadir()?.join("turns.json"))?;
     if rotations {
-      let turned = store::load(&engine::datadir()?.join("turns.json"))?;
       let progress = |done, total| send(&Message::Rotations { done, total });
       if !upright::find(&engine, &mut facts_db, &all, &turned, workers, &cancel, progress)? {
         send(&Message::Cancelled);
@@ -225,6 +231,23 @@ pub fn run(source: &SourcePath, options: &[&str]) -> Result<()> {
       facts_db.facts(some, workers, Enough::Everything)?;
       done += some.len();
       send(&Message::Facts { done, total: all.len() });
+    }
+    if faces {
+      // As they're shown.
+      let mut turns = facts_db.turns()?;
+      turns.extend(turned);
+      let progress = |done, total| send(&Message::Faces { done, total });
+      match faces::look(&mut facts_db, &all, &turns, workers, &cancel, progress) {
+        Ok(true) => {}
+        Ok(false) => {
+          send(&Message::Cancelled);
+          return Ok(());
+        }
+        // Everything else works without them, such as while there's no connection to download the model.
+        Err(error) => send(&Message::Warning {
+          message: format!("cannot look for faces: {error:#}"),
+        }),
+      }
     }
   }
   if let Some(error) = failed {

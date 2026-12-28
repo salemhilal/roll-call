@@ -1,7 +1,8 @@
 # Roll Call
 
 A Mac app that searches your photos by what they show, with [rclip](https://github.com/yurijmikhalevich/rclip). It
-searches folders, Lightroom catalogs and Apple Photos libraries, by words or by example, and everything runs on the Mac.
+searches folders, Lightroom catalogs and Apple Photos libraries, by words or by example, and tells who's in the photos.
+Everything runs on the Mac.
 
 [FEATURES.md](FEATURES.md) lists what it does, [PLAN.md](PLAN.md) says why it works the way it does and what's next, and
 [BUGLIST.md](BUGLIST.md) has what's known to be wrong.
@@ -9,7 +10,7 @@ searches folders, Lightroom catalogs and Apple Photos libraries, by words or by 
 ## Installing
 
 Download the zip from the latest release, open it, and move Roll Call to Applications. It needs macOS 14 or newer and
-Apple silicon. When it's first opened, it downloads about 960 MB of models.
+Apple silicon. When it's first opened, it downloads about 1 GB of models.
 
 For Apple Photos libraries, allow it in System Settings, Privacy & Security, Full Disk Access.
 

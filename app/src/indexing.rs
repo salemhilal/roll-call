@@ -121,7 +121,7 @@ impl Indexing {
     let mut child = Command::new("/usr/sbin/taskpolicy")
       .args(["-c", "utility"])
       .arg(std::env::current_exe()?)
-      .args(["index", source.as_str(), "--upright"])
+      .args(["index", source.as_str(), "--upright", "--faces"])
       .args(settings.needs_facts().then_some("--facts"))
       .args(settings.ignored.iter().map(|ignored| format!("--ignore={ignored}")))
       // It stops once this closes, which happens when the app quits, however it quits.

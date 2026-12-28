@@ -1,7 +1,7 @@
 #[cfg(target_os = "macos")]
 pub mod coreml;
 pub mod download;
-mod onnx;
+pub mod onnx;
 pub mod tokenizer;
 
 use std::borrow::Cow;

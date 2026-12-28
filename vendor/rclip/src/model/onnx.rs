@@ -97,7 +97,8 @@ impl OnnxModel {
     }
   }
 
-  /// Runs the model on a row-major input of the given shape and returns the flat output.
+  /// Runs the model on a row-major input of the given shape and returns the flat output. It has only one of each,
+  /// whatever they're called.
   pub fn run<T>(&self, shape: &[usize], input: Vec<T>) -> Result<Vec<f32>>
   where
     T: ort::value::PrimitiveTensorElementType + std::fmt::Debug + Clone + 'static,
@@ -106,11 +107,11 @@ impl OnnxModel {
     let tensor = Tensor::from_array((shape, input)).context("cannot create the model input")?;
     let mut session = self.session.lock().expect("the session lock is never poisoned");
     let outputs = match &mut *session {
-      AnySession::File(session) => session.run(ort::inputs!["input" => tensor]),
-      AnySession::Mapped(mapped) => mapped.session.run(ort::inputs!["input" => tensor]),
+      AnySession::File(session) => session.run(ort::inputs![tensor]),
+      AnySession::Mapped(mapped) => mapped.session.run(ort::inputs![tensor]),
     }
     .context("model inference failed")?;
-    let (_, features) = outputs["output"].try_extract_tensor::<f32>().context("unexpected model output")?;
+    let (_, features) = outputs[0].try_extract_tensor::<f32>().context("unexpected model output")?;
     Ok(features.to_vec())
   }
 }

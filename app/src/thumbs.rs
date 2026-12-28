@@ -58,7 +58,7 @@ pub fn is_color(image: &RenderImage) -> bool {
   samples.filter(is_colored).take(enough).count() == enough
 }
 
-fn rotated(pixels: image::RgbaImage, turns: Turns) -> image::RgbaImage {
+pub fn rotated(pixels: image::RgbaImage, turns: Turns) -> image::RgbaImage {
   match turns {
     Turns::Zero => pixels,
     Turns::Once => image::imageops::rotate90(&pixels),

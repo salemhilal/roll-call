@@ -32,6 +32,8 @@ pub enum About {
   SavingSettings,
   SavingRotation,
   SavingFolders,
+  SavingNames,
+  FindingPeople,
   /// Something that was asked for and can't be done.
   Asked,
 }
@@ -49,6 +51,8 @@ impl About {
       About::SavingSettings => format!("Couldn't save the settings: {error:#}"),
       About::SavingRotation => format!("Couldn't save the rotation: {error:#}"),
       About::SavingFolders => format!("Couldn't save the folders: {error:#}"),
+      About::SavingNames => format!("Couldn't save the names: {error:#}"),
+      About::FindingPeople => format!("Couldn't tell who's in the photos: {error:#}"),
     }
   }
 }

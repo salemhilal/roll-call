@@ -174,6 +174,8 @@ impl SearchWindow {
     match self.view {
       View::Search => library.results(),
       View::Selects => &library.collections.selects,
+      View::People => &[],
+      View::Person(face) => library.people.of(face).map_or(&[], |person| &person.photos),
       View::Gallery(id) => library.collections.gallery(id).map_or(&[], |gallery| &gallery.photos),
     }
   }

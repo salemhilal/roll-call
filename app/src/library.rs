@@ -27,7 +27,9 @@ use crate::newest::Requests;
 use crate::numbers::{CopyNumber, GroupingNumber, SearchNumber, TurnNumber};
 use crate::order::{self, Order};
 use crate::paths::{Move, Photo, PhotoPath, SourcePath};
+use crate::people::{self, Names, People, Person, Portrait};
 use crate::photo_cache::{PhotoCache, Size};
+use crate::portraits::Portraits;
 use crate::status::{About, Activity, Status};
 use crate::thumbs::{self, Shape};
 use crate::turns::Turns;
@@ -43,6 +45,8 @@ const IGNORED_KEPT: Duration = Duration::from_secs(5 * 60);
 /// Photos that someone turned teach the scorer once they've turned none for this long.
 const LEARNED_AFTER: Duration = Duration::from_secs(60);
 const COPIES: &str = "roll-call-copied-";
+/// How often to tell who's in the photos while the indexer looks for faces.
+const PEOPLE_EVERY: Duration = Duration::from_secs(60);
 pub const UP_TO_DATE: &str = "index up to date";
 /// The most photos a search can be set to find.
 const MOST_RESULTS: usize = 20_000;
@@ -159,6 +163,15 @@ pub struct Collection {
   turns: Arc<HashMap<PhotoPath, Turns>>,
 }
 
+/// What it takes to tell who's in the photos.
+pub struct Census {
+  names: Names,
+  sources: Vec<Source>,
+  /// Photos in these folders, or that are ignored, can't be shown.
+  missing: Vec<String>,
+  ignored: Vec<String>,
+}
+
 /// What's known about photos, for grouping them.
 struct Known<'a> {
   db: &'a Db,
@@ -250,6 +263,7 @@ pub enum Update {
   Copied(Copied),
   /// The photos that turned out to be on their side or upside down, and how far to turn them.
   Upright(HashMap<PhotoPath, Turns>),
+  People(Result<People, String>),
   /// Photos in this folder or catalog did.
   Changed(SourcePath),
   Watching(Result<(), String>),
@@ -322,6 +336,13 @@ pub struct Library {
   grouping_number: GroupingNumber,
   /// To the thread that groups those.
   groups: Option<mpsc::Sender<Collection>>,
+  pub people: People,
+  names: Names,
+  names_file: PathBuf,
+  /// To the thread that tells who's in the photos, and when that was last asked for.
+  censuses: Option<mpsc::Sender<Census>>,
+  counted: Option<Instant>,
+  portraits: Portraits,
   pub updates: UnboundedSender<Update>,
 }
 
@@ -388,6 +409,27 @@ fn grouping_thread(collections: Requests<Collection>, updates: UnboundedSender<U
       Err(error) => Err(format!("{error:#}")),
     };
     let _ = updates.unbounded_send(Update::Grouped(number, grouped));
+  }
+}
+
+/// Tells who's in the photos, as the newest census has it. It's the only one that groups faces.
+fn people_thread(censuses: Requests<Census>, updates: UnboundedSender<Update>) {
+  while let Some(census) = censuses.next() {
+    let people = (|| -> anyhow::Result<People> {
+      let mut facts = FactsDb::open(&engine::facts_file()?)?;
+      let ignored = Ignored::new(&census.ignored);
+      let is_shown = |photo: &Photo| {
+        let is_missing = census.missing.iter().any(|folder| folders::contains(folder, photo));
+        !is_missing && !folders::is_ignored(photo, &ignored, &census.sources)
+      };
+      let (people, changes) = people::sort_out(&facts.faces()?, &census.names, is_shown);
+      facts.group_faces(&changes)?;
+      Ok(people)
+    })();
+    // Names were given in the meantime, which this doesn't have.
+    if !censuses.is_outdated() {
+      let _ = updates.unbounded_send(Update::People(people.map_err(|error| format!("{error:#}"))));
+    }
   }
 }
 
@@ -672,6 +714,11 @@ impl Library {
     library.groups = Some(groups);
     let grouped = updates.clone();
     std::thread::spawn(move || grouping_thread(Requests::new(collections), grouped));
+    let (censuses, taken) = mpsc::channel();
+    library.censuses = Some(censuses);
+    let counted = updates.clone();
+    std::thread::spawn(move || people_thread(Requests::new(taken), counted));
+    library.find_people();
     library.watcher = Some(Watch::start(engine::datadir()?, updates.clone()));
     library.watch();
     let found = updates.clone();
@@ -707,6 +754,7 @@ impl Library {
     settings.row_height = settings.row_height.clamp(*ROW_HEIGHTS.start(), *ROW_HEIGHTS.end());
     let folders: Vec<SourcePath> = store::load(&folders_file)?;
     let turns_file = datadir.join("turns.json");
+    let names_file = datadir.join("people.json");
     Ok(Library {
       sources: folders.iter().map(Source::added).collect(),
       folders,
@@ -744,6 +792,12 @@ impl Library {
       grouped: Grouped::default(),
       grouping_number: GroupingNumber::default(),
       groups: None,
+      people: People::default(),
+      names: store::load(&names_file)?,
+      names_file,
+      censuses: None,
+      counted: None,
+      portraits: Portraits::default(),
       updates,
     })
   }
@@ -833,6 +887,52 @@ impl Library {
   /// The results and the place of each, if they're grouped.
   pub fn grouped_results(&self) -> Option<(&[PhotoPath], &[Place])> {
     self.found.places()
+  }
+
+  /// Has it found out who's in the photos, as far as is known by now.
+  fn find_people(&mut self) {
+    self.counted = Some(Instant::now());
+    if let Some(censuses) = &self.censuses {
+      let missing = self.missing.values().flat_map(|missing| missing.folders.clone());
+      let _ = censuses.send(Census {
+        names: self.names.clone(),
+        sources: self.sources.clone(),
+        missing: missing.collect(),
+        ignored: self.settings.ignored.clone(),
+      });
+    }
+  }
+
+  /// Changes the names and saves them.
+  fn edit_names(&mut self, cx: &mut Context<Self>, edit: impl FnOnce(&mut Names)) {
+    edit(&mut self.names);
+    let saved = store::save(&self.names, &self.names_file);
+    self.status.note(About::SavingNames, saved);
+    self.find_people();
+    cx.notify();
+  }
+
+  /// Says who the person is. That may be someone there is already, or nobody known without a name.
+  pub fn name_person(&mut self, person: &Person, name: &str, cx: &mut Context<Self>) {
+    self.edit_names(cx, |names| names.name(person, name));
+  }
+
+  /// Says that the person's faces in these photos are someone else's.
+  pub fn deny_person(&mut self, person: &Person, photos: &HashSet<PhotoPath>, cx: &mut Context<Self>) {
+    self.edit_names(cx, |names| names.deny(person, photos));
+  }
+
+  /// The face as the window shows it, once it has been read.
+  pub fn portrait(&mut self, face: &Portrait, cx: &mut Context<Self>) -> Option<Arc<RenderImage>> {
+    let turns = self.turns(&face.photo);
+    self
+      .portraits
+      .image(face, turns, |library: &mut Self| &mut library.portraits, cx)
+  }
+
+  #[cfg(test)]
+  pub fn set_people(&mut self, faces: &[crate::faces::Face]) {
+    self.people = people::sort_out(faces, &self.names, |_| true).0;
   }
 
   /// Has Selects or a gallery grouped the way results are, unless it is already.
@@ -1013,6 +1113,7 @@ impl Library {
 
   pub fn begin_frame(&mut self) {
     self.photos.begin_frame();
+    self.portraits.begin_frame();
   }
 
   /// Width and height as shown, once they've been read.
@@ -1326,6 +1427,7 @@ impl Library {
           self.status.settle(&About::Reading(path.clone()));
           let mut kept = self.collected();
           // The search may be for photos like those that a gallery had.
+          kept.extend(self.names.photos().cloned());
           kept.extend(self.query.like.iter().flat_map(|like| like.photos.iter().cloned()));
           let kept: Vec<PhotoPath> = kept.into_iter().collect();
           if let Some(source) = self.sources.iter_mut().find(|source| *source.path() == path) {
@@ -1333,6 +1435,7 @@ impl Library {
             *source = Source::Catalog(catalog);
             if !now.is_empty() {
               self.edit_collections(cx, |collections| collections.replace(&now));
+              self.edit_names(cx, |names| names.replace(&now));
               if let Some(like) = &mut self.query.like {
                 like.replace(&now);
               }
@@ -1381,6 +1484,11 @@ impl Library {
           }
         }
       }
+      Update::People(Ok(people)) => {
+        self.status.settle(&About::FindingPeople);
+        self.people = people;
+      }
+      Update::People(Err(error)) => self.status.fail(About::FindingPeople, error),
       Update::Upright(turns) => self.set_found_turns(turns, cx),
       Update::Changed(source) => {
         self.find_edited(&source);
@@ -1405,6 +1513,7 @@ impl Library {
         self.indexing.end_change();
         self.status.activity = Activity::Nothing;
         self.status.note(About::CleaningUp, forgotten);
+        self.find_people();
         self.index_next();
       }
       Update::Power => {
@@ -1423,6 +1532,12 @@ impl Library {
       }
       Update::Index(Message::Rotations { done, total }) => {
         self.status.activity = Activity::Busy(format!("checking rotation {done}/{total}"));
+      }
+      Update::Index(Message::Faces { done, total }) => {
+        self.status.activity = Activity::Busy(format!("finding faces {done}/{total}"));
+        if self.counted.is_none_or(|counted| counted.elapsed() > PEOPLE_EVERY) {
+          self.find_people();
+        }
       }
       Update::Index(Message::Warning { message }) => eprintln!("{message}"),
       Update::Index(Message::Done) => {
@@ -1446,6 +1561,7 @@ impl Library {
         self.index_next();
         // Photos may be known now that weren't.
         self.grouped.layers.clear();
+        self.find_people();
         self.search(self.query.clone(), cx);
       }
     }
@@ -1636,10 +1752,12 @@ impl Library {
       .collect();
     if !back.is_empty() {
       self.photos.retry();
+      self.portraits.retry();
     }
     for source in back {
       self.recheck(source);
     }
+    self.find_people();
     self.search(self.query.clone(), cx);
   }
 
@@ -1730,6 +1848,7 @@ impl Library {
       self.indexing.interrupt();
     }
     self.watch();
+    self.find_people();
     self.search(self.query.clone(), cx);
   }
 
@@ -1741,6 +1860,7 @@ impl Library {
     for source in self.ignored_in(rule) {
       self.recheck(source);
     }
+    self.find_people();
     self.search(self.query.clone(), cx);
   }
 
@@ -1781,6 +1901,7 @@ impl Library {
       .map(|(folder, at)| (change.now(folder), at))
       .collect();
     self.collections.move_photos(change);
+    self.names.move_photos(change);
     if let Some(like) = &mut self.query.like {
       like.move_photos(change);
     }
@@ -1797,7 +1918,10 @@ impl Library {
     let saved = store::save(&self.folders, &self.folders_file)
       .and_then(|()| store::save(&self.settings, &self.settings_file))
       .and_then(|()| store::save(&self.collections, &self.collections_file))
-      .and_then(|()| store::save(&self.turns, &self.turns_file));
+      .and_then(|()| store::save(&self.turns, &self.turns_file))
+      .and_then(|()| store::save(&self.names, &self.names_file));
+    self.find_people();
+    self.portraits.retry();
     self.watch();
     // Also those inside it that were added by themselves.
     let new = old.iter().filter_map(|path| change.moved(path.as_str()));

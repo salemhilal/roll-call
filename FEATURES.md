@@ -95,6 +95,20 @@ A line covers what it says, not everything around it. Change this file in the sa
   - One can be deleted, after asking, even if it changes meanwhile: `escape_and_deleting_a_gallery_leave_the_keys_working`, `a_gallery_stays_the_same_one_when_another_is_deleted`
 - Photos can be dragged to either: `dragging_a_photo_adds_it_to_selects_and_galleries`, `dragging_a_selected_photo_takes_the_others_along`, `adds_a_photo_once_and_moves_selects_into_a_gallery`, `the_drag_label_stays_in_the_window`
 
+## People
+
+- Finds the faces in photos while indexing, the way the photos are turned: `faces_are_kept_until_the_photo_changes`, `areas_turn_with_the_photo`, `aligns_a_turned_and_scaled_face`; finding them, **by hand**
+- Tells which faces are the same person's: `faces_that_are_alike_are_one_person`, `tells_people_apart`\*, `groups_people`\*
+- "people" in the sidebar shows a face of each: those with names, and below them everyone else who's in two photos or more: `people_without_names_come_below_a_line`, `a_portrait_is_a_square_around_the_face`; how they look, **by hand**
+- Clicking a name changes it, there or above someone's photos: `people_get_names_that_others_have_too`, `a_persons_photos_are_shown_and_can_be_someone_elses`
+  - It suggests the names there are, of the people who look the most alike first: `suggests_names_that_fit_with_the_most_alike_first`
+  - The same name makes different faces one person, after asking if both had names: `the_same_name_makes_different_faces_one_person`, `two_people_with_names_are_only_made_one_after_asking`
+  - Tab goes on to the next person without a name: `people_get_names_that_others_have_too`
+  - People with different names are never taken for one: `people_with_different_names_stay_apart`
+- Clicking a face shows all of the person's photos, which can be grouped and exported: `a_persons_photos_are_shown_and_can_be_someone_elses`; exporting, **by hand**
+- "Not …" in a photo's menu takes out someone else's face for good: `a_face_that_isnt_theirs_stays_out`, `a_persons_photos_are_shown_and_can_be_someone_elses`
+- Names stay when a source moves: `names_stay_with_photos_that_are_elsewhere_now`
+
 ## Taking photos elsewhere
 
 - Copying
@@ -148,14 +162,14 @@ A line covers what it says, not everything around it. Change this file in the sa
   - Or if it couldn't be opened before: `tries_a_photo_again_that_couldnt_be_opened`
   - One that can't be read doesn't hold up the others: `one_that_cant_be_read_doesnt_hold_up_the_others`
 - iCloud files that aren't downloaded are skipped, not downloaded: **by hand**
-- The models are downloaded the first time, about 960 MB: **by hand**
+- The models are downloaded the first time, about 1 GB: **by hand**
   - If that fails, the line at the bottom says why, and "try again" or an update tries again: `tries_again_to_open_the_engine_when_asked_to`; the button, **by hand**
 
 ## The app itself
 
 - Runs while its window is open, and quits when that's closed: **by hand**
   - Asks first if photos are still being exported: `quitting_during_an_export_is_asked_about`; from the Dock or when logging out, **by hand**
-- Remembers settings, sources, collections and rotations between runs: `saves_and_loads_and_refuses_a_damaged_file`, `kept_turns_are_numbers_and_any_number_is_understood`, `a_borrowed_photo_finds_the_same_one`
+- Remembers settings, sources, collections, names and rotations between runs: `saves_and_loads_and_refuses_a_damaged_file`, `kept_turns_are_numbers_and_any_number_is_understood`, `a_borrowed_photo_finds_the_same_one`
   - Opens with a damaged settings file, and sets that aside: `opens_with_damaged_settings_and_keeps_them`
   - Doesn't open if another of those is damaged, and leaves it as it is. A dialog says which: `says_which_damaged_file_keeps_it_from_opening`; the dialog itself, **by hand**
 - Keeps the data from before it was called Roll Call: `data_from_before_the_app_was_renamed_is_kept`
