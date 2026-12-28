@@ -9,21 +9,12 @@ pub fn choice(id: &'static str, label: &'static str, chosen: bool) -> Stateful<D
 
 /// A line of the dialog, with its name before what's added to it.
 pub fn row(name: &'static str) -> Div {
-  named_row(name, 84.0)
-}
-
-fn named_row(name: &'static str, width: f32) -> Div {
   div()
     .h(px(24.0))
     .flex()
     .items_center()
     .gap(px(6.0))
-    .child(div().w(px(width)).flex_none().text_color(rgb(DIM)).child(name))
-}
-
-/// The same, for longer names.
-pub fn wide_row(name: &'static str) -> Div {
-  named_row(name, 122.0)
+    .child(div().w(px(84.0)).flex_none().text_color(rgb(DIM)).child(name))
 }
 
 /// The buttons at the bottom, after something to know.

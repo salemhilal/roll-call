@@ -1,6 +1,6 @@
 //! The settings dialog: when the sources are checked for changes, and what's ignored in them.
 
-use super::dialog::{choice, last_row, wide_row};
+use super::dialog::{choice, last_row};
 use super::*;
 use crate::ignored;
 
@@ -11,9 +11,6 @@ const CHECKS: [(&str, Option<u32>); 4] = [
   ("daily", Some(24)),
   ("only at launch", None),
 ];
-
-/// What can be typed, while nothing's wrong with it.
-const PATTERNS: &str = "a folder, or a pattern for names in any folder, like *_framed.* or exports";
 
 /// A field with a folder or pattern to ignore.
 pub(super) struct IgnoredField {
@@ -42,6 +39,34 @@ fn from_home(path: &str) -> String {
   }
 }
 
+/// A line with what's set, and how at the right.
+fn setting(name: &'static str) -> Div {
+  div()
+    .h(px(24.0))
+    .flex()
+    .items_center()
+    .gap(px(6.0))
+    .child(div().flex_1().text_color(rgb(DIM)).child(name))
+}
+
+/// One that's on or off. All of it can be clicked.
+fn toggle(name: &'static str, on: bool) -> Stateful<Div> {
+  setting(name)
+    .id(name)
+    .hover(|line| line.bg(rgb(HOVER)))
+    .child(check(on))
+}
+
+/// Something to type, in the middle of a sentence.
+fn example(text: &'static str) -> Div {
+  div()
+    .flex_none()
+    .px(px(4.0))
+    .bg(rgb(LINE))
+    .text_color(rgb(INK))
+    .child(text)
+}
+
 impl SearchWindow {
   pub fn open_settings(&mut self, window: &mut Window, cx: &mut Context<Self>) {
     self.exporting = None;
@@ -60,7 +85,7 @@ impl SearchWindow {
   pub(super) fn add_ignored_field(&mut self, rule: Option<String>, window: &mut Window, cx: &mut Context<Self>) {
     let input = cx.new(|cx| {
       InputState::new(window, cx)
-        .placeholder("folder or pattern")
+        .placeholder("Folder path or pattern")
         .default_value(rule.as_deref().map(from_home).unwrap_or_default())
     });
     cx.subscribe_in(&input, window, |this, input, event: &InputEvent, _, cx| match event {
@@ -221,60 +246,49 @@ impl SearchWindow {
     let library = self.library.read(cx);
     let settings = library.settings();
     let (pause, watch, check_hours) = (settings.pause_in_low_power, settings.watch, settings.check_hours);
-    let note = if library.is_busy() {
-      library.status()
+    let (name, note) = if library.is_busy() {
+      ("Right now:", library.status())
     } else {
       let checked = library.checked().and_then(|checked| checked.elapsed().ok());
-      checked.map_or("not yet".into(), ago)
+      ("Last full analysis:", checked.map_or("not yet".into(), ago))
     };
-    let heading = |text: &'static str| div().flex_1().child(text);
-    let watching = wide_row("when photos change").children(
-      [("check right away", true), ("wait for the next check", false)].map(|(label, on)| {
-        choice(label, label, watch == on).on_click(cx.listener(move |this, _, _, cx| {
-          this.library.update(cx, |library, cx| library.set_watch(on, cx));
-        }))
-      }),
-    );
-    let checks = wide_row("check everything").children(CHECKS.map(|(label, hours)| {
+    let watching = toggle("Analyze photos when they change", watch).on_click(cx.listener(move |this, _, _, cx| {
+      this.library.update(cx, |library, cx| library.set_watch(!watch, cx));
+    }));
+    let checks = setting("Re-analyze everything").children(CHECKS.map(|(label, hours)| {
       choice(label, label, check_hours == hours).on_click(cx.listener(move |this, _, _, cx| {
         this
           .library
           .update(cx, |library, cx| library.set_check_hours(hours, cx));
       }))
     }));
-    let power = wide_row("in low power mode").children([("pause", true), ("keep going", false)].map(|(label, on)| {
-      choice(label, label, pause == on).on_click(cx.listener(move |this, _, _, cx| {
-        this
-          .library
-          .update(cx, |library, cx| library.set_pause_in_low_power(on, cx));
-      }))
+    let power = toggle("Pause analysis in low power mode", pause).on_click(cx.listener(move |this, _, _, cx| {
+      this
+        .library
+        .update(cx, |library, cx| library.set_pause_in_low_power(!pause, cx));
     }));
-    let checked = wide_row("last checked")
+    let checked = div()
+      .h(px(24.0))
+      .flex()
+      .items_center()
+      .gap(px(12.0))
+      .child(div().flex_none().text_color(rgb(DIM)).child(name))
       .child(div().flex_1().min_w_0().truncate().child(note))
       .child(
-        button("update-now", "check now").on_click(cx.listener(|this, _, _, cx| {
+        button("update-now", "analyze now").on_click(cx.listener(|this, _, _, cx| {
           this.library.update(cx, |library, cx| library.update_index(cx));
         })),
       );
-    let ignored = div()
-      .flex()
-      .items_center()
-      .pt(px(8.0))
-      .child(heading("folders and files to leave out"))
-      .child(
-        div()
-          .id("add-ignored")
-          .px(px(6.0))
-          .text_color(rgb(DIM))
-          .hover(|plus| plus.text_color(rgb(BLUE)))
-          .child("+")
-          .tooltip(label("leave out something else"))
-          .on_click(cx.listener(|this, _, window, cx| {
-            this.add_ignored_field(None, window, cx);
-            this.focus_ignored(this.ignored_fields.len() - 1, window, cx);
-            this.ignored_scroll.scroll_to_bottom();
-          })),
-      );
+    let problem = self.ignored_fields.iter().find_map(|field| field.problem.clone());
+    let hint = div().h(px(16.0)).flex().gap(px(6.0)).text_color(rgb(DIM));
+    let hint = match problem {
+      Some(problem) => hint.child(div().min_w_0().truncate().text_color(rgb(AMBER)).child(problem)),
+      None => hint
+        .child("Select a folder, or use a pattern like")
+        .child(example("*_framed.*"))
+        .child("or")
+        .child(example("exports")),
+    };
     let fields: Vec<Div> = self
       .ignored_fields
       .iter()
@@ -284,18 +298,27 @@ impl SearchWindow {
     let list = div()
       .id("ignored-list")
       .track_scroll(&self.ignored_scroll)
-      // As high with few of them, so that the dialog doesn't jump. A cut off one shows that there are more.
-      .h(px(94.0))
+      // A cut off one shows that there are more.
+      .max_h(px(94.0))
       .flex()
       .flex_col()
       .gap(px(4.0))
       .overflow_y_scroll()
       .children(fields);
-    let problem = self.ignored_fields.iter().find_map(|field| field.problem.clone());
-    let hint = div()
-      .truncate()
-      .text_color(rgb(if problem.is_some() { AMBER } else { DIM }))
-      .child(problem.unwrap_or_else(|| PATTERNS.into()));
+    let add = button("add-ignored", "+ Add an ignore rule").on_click(cx.listener(|this, _, window, cx| {
+      this.add_ignored_field(None, window, cx);
+      this.focus_ignored(this.ignored_fields.len() - 1, window, cx);
+      this.ignored_scroll.scroll_to_bottom();
+    }));
+    // As high with few of them, so that the dialog doesn't jump.
+    let ignored = div()
+      .h(px(126.0))
+      .flex()
+      .flex_col()
+      .items_start()
+      .gap(px(8.0))
+      .child(list.w_full())
+      .child(add);
     let buttons = last_row(String::new()).child(button("close-settings", "done").border_color(rgb(BLUE)).on_click(
       cx.listener(|this, _, window, cx| {
         window.focus(&this.dialog_focus, cx);
@@ -303,14 +326,17 @@ impl SearchWindow {
       }),
     ));
     let lines = vec![
-      heading("looking for new, changed and deleted photos").into_any_element(),
+      div().child("When should photos get re-analyzed?").into_any_element(),
       watching.into_any_element(),
       checks.into_any_element(),
       power.into_any_element(),
       checked.into_any_element(),
-      ignored.into_any_element(),
+      div()
+        .pt(px(8.0))
+        .child("What folders or files should be ignored?")
+        .into_any_element(),
       hint.into_any_element(),
-      list.into_any_element(),
+      ignored.into_any_element(),
       buttons.into_any_element(),
     ];
     Some(self.dialog(520.0, lines, Self::close_settings, cx))
