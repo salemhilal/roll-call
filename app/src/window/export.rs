@@ -107,6 +107,6 @@ impl SearchWindow {
       div().h(px(24.0)).children(sizes).into_any_element(),
       buttons.into_any_element(),
     ];
-    Some(self.dialog(lines, Self::export, cx))
+    Some(self.dialog(380.0, lines, Self::export, cx))
   }
 }

@@ -17,6 +17,7 @@ use crate::engine::{self, Engine, Query};
 use crate::facts::{Enough, Facts, FactsDb, Picker, Version};
 use crate::folders::{self, Source};
 use crate::group::{self, Example, Found, LAYERS, Layer, Likeness, Place};
+use crate::ignored::{self, Ignored};
 use crate::indexer::Message;
 use crate::indexing::{Indexing, Step};
 use crate::missing;
@@ -37,7 +38,7 @@ use crate::{export, store, upkeep};
 const MENTIONED: Duration = Duration::from_secs(10);
 /// What an earlier run left of photos copied to the clipboard may still be pasted for this long.
 const COPIES_KEPT: Duration = Duration::from_secs(24 * 3600);
-/// How long what's known about an ignored folder is kept, in case that's undone.
+/// How long what's known about ignored photos is kept, in case that's undone.
 const IGNORED_KEPT: Duration = Duration::from_secs(5 * 60);
 /// Photos that someone turned teach the scorer once they've turned none for this long.
 const LEARNED_AFTER: Duration = Duration::from_secs(60);
@@ -61,7 +62,7 @@ pub struct Settings {
   pub row_height: f32,
   /// The added folders and catalogs that searches skip.
   pub unchecked: Vec<SourcePath>,
-  /// Folders in the added ones that are neither indexed nor searched.
+  /// Folders in the added ones, and patterns, that are neither indexed nor searched.
   pub ignored: Vec<String>,
   /// When those were ignored whose photos are still in the index.
   pub ignored_at: BTreeMap<String, SystemTime>,
@@ -116,7 +117,7 @@ impl Settings {
     self.hide_blank || self.hide_duplicates || by_facts
   }
 
-  /// The ignored folders that it's too late to undo that for.
+  /// What's ignored that it's too late to undo that for.
   pub fn to_purge(&self) -> Vec<String> {
     let ignored = self.ignored.iter();
     ignored
@@ -407,10 +408,11 @@ fn search(
   let ranked = if filtering { request.limit * 3 } else { request.limit };
   let is_missing = |photo: &Photo| request.missing.iter().any(|folder| folders::contains(folder, photo));
   let sources = [&request.checked[..], &request.unchecked[..]].concat();
+  let ignored = Ignored::new(&request.ignored);
   let wanted = |photo: &Photo| {
     folders::is_wanted(photo, &request.checked, &request.unchecked)
       && !is_missing(photo)
-      && !folders::is_ignored(photo, &request.ignored, &sources)
+      && !folders::is_ignored(photo, &ignored, &sources)
   };
   let scores = engine.search(&request.query, &wanted, ranked)?;
   let mut ranked: Vec<PhotoPath> = scores.iter().map(|(photo, _)| photo.clone()).collect();
@@ -1688,28 +1690,40 @@ impl Library {
     self.search(self.query.clone(), cx);
   }
 
-  /// Leaves a folder out of its sources: it's neither indexed nor searched. What's known about its photos is
+  /// What keeps this folder or pattern from being ignored, if anything does.
+  pub fn why_not_ignore(&self, rule: &str) -> Option<String> {
+    if ignored::is_pattern(rule) {
+      ignored::problem(rule)
+    } else if self.folders.iter().any(|source| *source == *rule) {
+      Some(format!("{rule} is a source itself: uncheck or remove it"))
+    } else if !self.sources.iter().any(|source| source.has_folder(rule)) {
+      Some(format!("{rule} isn't in any source"))
+    } else {
+      None
+    }
+  }
+
+  /// The sources that may have photos that this folder or pattern ignores.
+  fn ignored_in(&self, rule: &str) -> Vec<SourcePath> {
+    let sources = self.sources.iter();
+    let around = sources.filter(|source| ignored::is_pattern(rule) || source.has_folder(rule));
+    around.map(|source| source.path().clone()).collect()
+  }
+
+  /// Leaves out a folder, or what fits a pattern: it's neither indexed nor searched. What's known about its photos is
   /// forgotten in a while.
-  pub fn ignore(&mut self, folder: String, cx: &mut Context<Self>) {
-    let is_source = self.folders.iter().any(|source| *source == *folder);
-    if is_source || !self.sources.iter().any(|source| source.has_folder(&folder)) {
-      let why = if is_source {
-        format!("{folder} is a source itself: uncheck or remove it")
-      } else {
-        format!("{folder} isn't in any source")
-      };
+  pub fn ignore(&mut self, rule: String, cx: &mut Context<Self>) {
+    if let Some(why) = self.why_not_ignore(&rule) {
       return self.refuse(why, cx);
     }
-    if self.settings.ignored.contains(&folder) {
+    if self.settings.ignored.contains(&rule) {
       return;
     }
     // The indexer goes on without it.
-    let is_indexing = self.indexing.checking().is_some_and(|path| {
-      let source = self.sources.iter().find(|source| source.path() == path);
-      source.is_some_and(|source| source.has_folder(&folder))
-    });
-    self.settings.ignored_at.insert(folder.clone(), SystemTime::now());
-    self.settings.ignored.push(folder);
+    let around = self.ignored_in(&rule);
+    let is_indexing = self.indexing.checking().is_some_and(|source| around.contains(source));
+    self.settings.ignored_at.insert(rule.clone(), SystemTime::now());
+    self.settings.ignored.push(rule);
     self.settings.ignored.sort();
     self.save_settings();
     if is_indexing {
@@ -1719,13 +1733,12 @@ impl Library {
     self.search(self.query.clone(), cx);
   }
 
-  pub fn stop_ignoring(&mut self, folder: &str, cx: &mut Context<Self>) {
-    self.settings.ignored.retain(|other| other != folder);
-    self.settings.ignored_at.remove(folder);
+  pub fn stop_ignoring(&mut self, rule: &str, cx: &mut Context<Self>) {
+    self.settings.ignored.retain(|other| other != rule);
+    self.settings.ignored_at.remove(rule);
     self.save_settings();
     self.watch();
-    let around = self.sources.iter().filter(|source| source.has_folder(folder));
-    for source in around.map(|source| source.path().clone()).collect::<Vec<_>>() {
+    for source in self.ignored_in(rule) {
       self.recheck(source);
     }
     self.search(self.query.clone(), cx);
@@ -2241,7 +2254,7 @@ mod tests {
   }
 
   #[::gpui::test]
-  fn ignored_folders_are_left_out(cx: &mut ::gpui::TestAppContext) {
+  fn whats_ignored_is_left_out(cx: &mut ::gpui::TestAppContext) {
     let directory = tempfile::tempdir().unwrap();
     std::fs::write(directory.path().join("folders.json"), r#"["/a", "/b", "/a/3/own"]"#).unwrap();
     let load = || Library::load(directory.path(), mpsc::channel().0, unbounded().0).unwrap();
@@ -2264,6 +2277,13 @@ mod tests {
       assert_eq!(library.indexing.queue(), ["/a"]);
       library.stop_ignoring("/b/4", cx);
       assert_eq!(library.indexing.queue(), ["/a", "/b"]);
+      // A pattern can be about any source.
+      library.indexing.clear();
+      library.ignore("*".into(), cx);
+      library.ignore("*_framed.*".into(), cx);
+      assert_eq!(library.settings.ignored, ["*_framed.*", "/a/1", "/a/3", "/a/5", "/b/2"]);
+      library.stop_ignoring("*_framed.*", cx);
+      assert_eq!(library.indexing.queue(), ["/a", "/b", "/a/3/own"]);
       // Adding one, or removing what it's in, is the end of that.
       library.add_folders(vec!["/a/1".into()], cx);
       library.remove(&"/b".into(), cx);

@@ -47,7 +47,7 @@ every folder, so a search spans them all or filters to one.
 Apple Photos library, which both say which files are theirs.
 
 **Changes to rclip**, kept small and offered upstream: WAL mode, a commit every few hundred
-images, a progress callback, and cancellation.
+images, a progress callback, cancellation, and skipping more than what gitignore patterns say.
 
 ### Native features
 
@@ -190,10 +190,12 @@ cells each (`saliency.rs`). The last two are scaled so that a percentage is abou
 0.03 s for 500 photos, 0.6 s for 2,500 and 6 s for 10,000, which show ungrouped until then. Selects and galleries are grouped by the same layers, in the order their photos were
 added (a thread of its own does it, so that searches don't wait). They stay lists in that order.
 
-"Ignore" in a folder's menu leaves it out of indexing and searches; the settings list the ignored folders and have more
-added. What's known about their photos is forgotten after five minutes, or when the app next opens if it quit before
-that was done, so a folder that's no longer ignored after that is indexed again. Selects and galleries keep their photos
-from them, which the index keeps too, and a folder added as a source inside an ignored one counts.
+"Ignore" in a folder's menu leaves it out of indexing and searches. The settings list what's ignored: folders, and
+patterns such as `*_framed.*` or `exports`. A pattern fits a file or a folder anywhere, unless it starts with a slash:
+`*` is anything in a name, and `**/` any folders (`ignored.rs`). What's known about ignored photos is forgotten after
+five minutes, or when the app next opens if it quit before that was done, so what's no longer ignored after that is
+indexed again. Selects and galleries keep their photos, which the index keeps too, and a folder added as a source
+inside an ignored one counts.
 
 Scans mostly don't say which way up they are, so the app finds out (`upright.rs`). The model looks at each one turned all
 four ways, and a scorer picks the upright one. If it's at least 80% sure, the photo is shown, compared and searched that

@@ -25,7 +25,7 @@ A line covers what it says, not everything around it. Change this file in the sa
     - From Apple Photos, and other apps that promise files: `promised_photos_are_searched_for_and_kept_until_another_search`, `is_done_once_all_files_are_there`, `nothing_promised_is_an_error`, `finds_the_promises_of_images`\*; **by hand** for the drag itself
     - Anything that isn't a photo is ignored: `dropped_photos_are_searched_for`
     - While they're over it, the window is blurred under blue and says what dropping them does: **by hand**
-  - The example shows as a badge in the search field. Words narrow it, and × or Backspace removes it: `a_gallery_search_is_a_badge_that_words_narrow`; ×, **by hand**
+  - The example shows as a badge in the search field. Words narrow it, and × or Backspace removes it: `a_gallery_search_is_a_badge_that_words_narrow`; ×, and that a long name is cut off, **by hand**
 - Which photos are found
   - Only those in checked sources: `searches_only_in_what_is_checked`, `searches_what_is_checked`
   - The best 500, or another number from the menu: `the_menu_sets_how_searches_work`
@@ -112,8 +112,10 @@ A line covers what it says, not everything around it. Change this file in the sa
 
 - Folders
   - Adding one, with all the folders inside it: **by hand**
-  - Ignoring a folder inside one leaves it out: `ignored_folders_are_left_out`, `skips_only_the_ignored_folders_whatever_their_names`, `folders_added_inside_ignored_ones_count`
-  - What's known about an ignored folder is forgotten after five minutes, except photos in Selects and galleries: `an_ignored_folder_is_forgotten_unless_thats_undone_soon`, `forgets_ignored_folders_but_not_whats_kept_or_added_in_them`
+  - Ignoring a folder inside one leaves it out: `whats_ignored_is_left_out`, `skips_only_whats_ignored`, `folders_added_inside_ignored_ones_count`, `folders_are_taken_literally_and_sources_arent_ignored`
+  - So does ignoring a pattern, such as `*_framed.*`, wherever it fits: `patterns_fit_files_and_folders_anywhere`, `finds_nothing_ignored_on_disk`
+  - The settings list what's ignored, in fields to type in: `the_settings_dialog_ignores_folders_and_patterns`, `tidies_what_was_typed`; choosing a folder in an empty one, **by hand**
+  - What's known about ignored photos is forgotten after five minutes, except those in Selects and galleries: `an_ignored_folder_is_forgotten_unless_thats_undone_soon`, `forgets_whats_ignored_but_not_whats_kept_or_added_in_it`
 - Lightroom Classic catalogs
   - Read from a copy, even while Lightroom is open: `reads_an_open_catalog_without_touching_it`, `refuses_what_is_not_a_catalog`
   - Only the catalog's own photos are found: `a_catalog_shows_only_its_own_photos_under_its_own_folders`
@@ -157,7 +159,7 @@ A line covers what it says, not everything around it. Change this file in the sa
   - Doesn't open if another of those is damaged, and leaves it as it is. A dialog says which: `says_which_damaged_file_keeps_it_from_opening`; the dialog itself, **by hand**
 - Keeps the data from before it was called Roll Call: `data_from_before_the_app_was_renamed_is_kept`
 - Improves its older database without losing anything: `rebuilds_the_wasteful_table_without_losing_anything`
-- Has its icon in the Dock: **by hand**
+- Has its icon in the Dock, and its name in the menu bar, also when it runs without a bundle: **by hand**
 - "About Roll Call" says which version it is and what it's made with: **by hand**
 - Comes as a signed and notarized app with its licenses, built for each release: the release workflow checks the signature
   and that Apple accepted it; opening the download, **by hand**

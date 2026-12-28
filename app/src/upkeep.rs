@@ -11,6 +11,7 @@ use rclip::db::Db;
 use crate::engine;
 use crate::facts::FactsDb;
 use crate::folders::{Source, contains, is_ignored};
+use crate::ignored::{Ignored, is_pattern};
 use crate::missing::is_missing;
 use crate::paths::{Move, Photo, PhotoPath, SourcePath, photos};
 use crate::photos_library::is_library;
@@ -98,23 +99,31 @@ fn forget(db: &Db, facts: &mut FactsDb, folders: &HashSet<String>, keep: &HashSe
   Ok(())
 }
 
-/// Forgets the photos in these ignored folders, other than those to keep. The indexer mustn't be running.
-pub fn forget_ignored(ignored: &[String], sources: &[Source], keep: &HashSet<PhotoPath>) -> Result<()> {
+/// Forgets the photos that these rules ignore, other than those to keep. The indexer mustn't be running.
+pub fn forget_ignored(rules: &[String], sources: &[Source], keep: &HashSet<PhotoPath>) -> Result<()> {
   let mut facts = FactsDb::open(&engine::facts_file()?)?;
-  forget_in(&engine::open_index()?, &mut facts, ignored, sources, keep)
+  forget_in(&engine::open_index()?, &mut facts, rules, sources, keep)
 }
 
 fn forget_in(
   db: &Db,
   facts: &mut FactsDb,
-  ignored: &[String],
+  rules: &[String],
   sources: &[Source],
   keep: &HashSet<PhotoPath>,
 ) -> Result<()> {
+  let ignored = Ignored::new(rules);
+  // What fits a pattern can be anywhere.
+  let everywhere = ["/".to_string()];
+  let folders = if rules.iter().any(|rule| is_pattern(rule)) {
+    &everywhere
+  } else {
+    rules
+  };
   let mut has_forgotten = false;
-  for folder in ignored {
+  for folder in folders {
     let photos = all_photos(db, folder)?;
-    let is_known = |photo: &PhotoPath| keep.contains(photo) || !is_ignored(photo, ignored, sources);
+    let is_known = |photo: &PhotoPath| keep.contains(photo) || !is_ignored(photo, &ignored, sources);
     let (known, others): (HashSet<PhotoPath>, HashSet<PhotoPath>) = photos.into_iter().partition(is_known);
     for photo in &others {
       db.forget(photo.as_str())?;
@@ -316,7 +325,7 @@ mod tests {
   }
 
   #[test]
-  fn forgets_ignored_folders_but_not_whats_kept_or_added_in_them() {
+  fn forgets_whats_ignored_but_not_whats_kept_or_added_in_it() {
     let mut kept = Kept::new(&[
       "a/1.jpg",
       "a/in/2.jpg",
@@ -335,5 +344,9 @@ mod tests {
       kept.known(),
       ["a/1.jpg", "a/in 2/5.jpg", "a/in/3.jpg", "a/in/own/4.jpg"]
     );
+    // With a pattern, wherever they are.
+    let patterns = ["1.*".into(), "own".into(), "3.jpg".into()];
+    forget_in(&kept.db, &mut kept.facts, &patterns, &sources, &keep).unwrap();
+    assert_eq!(kept.known(), ["a/in 2/5.jpg", "a/in/3.jpg", "a/in/own/4.jpg"]);
   }
 }

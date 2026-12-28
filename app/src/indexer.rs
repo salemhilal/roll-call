@@ -4,6 +4,7 @@
 //! It stops when its stdin closes, so it never outlives the app.
 
 use std::io::{Read, Write};
+use std::path::Path;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
@@ -17,7 +18,8 @@ use serde::{Deserialize, Serialize};
 use crate::catalog::{Catalog, is_catalog};
 use crate::engine::{self, Engine};
 use crate::facts::{Enough, FactsDb};
-use crate::folders::{contains, holds};
+use crate::folders::contains;
+use crate::ignored::Ignored;
 use crate::missing::is_missing;
 use crate::paths::{Photo, SourcePath, photos};
 use crate::{store, upkeep, upright};
@@ -56,40 +58,35 @@ fn send(message: &Message) {
   }
 }
 
-/// What to skip in the folder: what rclip always does, and the ignored folders in it.
-fn without(folder: &str, ignored: &[String]) -> Result<PathFilter> {
-  let inside = ignored.iter().filter(|other| contains(folder, other));
-  let patterns = inside.map(|other| {
-    let mut pattern = String::new();
-    for character in other[folder.trim_end_matches('/').len()..].chars() {
-      match character {
-        '[' | ']' | '{' | '}' | '*' | '?' => pattern.extend(['\\', character]),
-        // rclip takes these for a mistake.
-        '\\' => pattern.push('?'),
-        _ => pattern.push(character),
-      }
-    }
-    pattern + "/"
-  });
-  PathFilter::new(&patterns.collect::<Vec<_>>())
+/// What to skip in the folder: what rclip always does, and what's ignored in it.
+fn without(folder: &str, ignored: &Arc<Ignored>) -> Result<PathFilter> {
+  let (folder, ignored) = (folder.to_string(), Arc::clone(ignored));
+  let also = move |path: &Path| {
+    let path = Path::new(&folder).join(path);
+    path.to_str().is_some_and(|path| ignored.covers(path, &folder))
+  };
+  Ok(PathFilter::new(&[])?.and(Arc::new(also)))
 }
 
 /// Indexes a folder, or the photos of a Lightroom catalog. `options`: `--workers=N` sets the decoding threads, and
 /// `--facts` also works out what the filters need to know about each photo, so that searches don't have to.
 /// `--upright` finds out which way up photos are that don't say so.
-/// `--ignore=FOLDER`, any number of times, leaves out a folder inside. What was indexed there before stays in the index.
+/// `--ignore=RULE`, any number of times, leaves out a folder inside, or what fits a pattern. What was indexed there
+/// before stays in the index.
 pub fn run(source: &SourcePath, options: &[&str]) -> Result<()> {
   let (mut workers, mut facts, mut ignored) = (4, false, Vec::new());
   let mut rotations = false;
   for option in options {
     match option.split_once('=') {
       Some(("--workers", count)) => workers = count.parse()?,
-      Some(("--ignore", folder)) => ignored.push(folder.to_string()),
+      Some(("--ignore", rule)) => ignored.push(rule.to_string()),
       None if *option == "--facts" => facts = true,
       None if *option == "--upright" => rotations = true,
       _ => bail!("unknown option {option}"),
     }
   }
+
+  let ignored = Arc::new(Ignored::new(&ignored));
 
   let cancel = Arc::new(AtomicBool::new(false));
   let stop = Arc::clone(&cancel);
@@ -109,7 +106,7 @@ pub fn run(source: &SourcePath, options: &[&str]) -> Result<()> {
   };
   if catalog.is_some() {
     // A folder that was added itself isn't ignored, whatever it's in.
-    folders.retain(|folder| !ignored.iter().any(|other| other == folder || holds(other, folder)));
+    folders.retain(|folder| !ignored.covers(folder, ""));
     if folders.is_empty() {
       send(&Message::Done);
       return Ok(());
@@ -206,9 +203,8 @@ pub fn run(source: &SourcePath, options: &[&str]) -> Result<()> {
   if facts || rotations {
     let mut all = Vec::new();
     for folder in &folders {
-      let ignored: Vec<_> = ignored.iter().filter(|other| contains(folder, other)).collect();
       let mut inside = photos(engine.db.filepaths(folder)?);
-      inside.retain(|photo| !ignored.iter().any(|folder| contains(folder, photo)));
+      inside.retain(|photo| !ignored.covers(photo.as_str(), folder));
       all.extend(inside);
     }
     all.retain(|photo| catalog.as_ref().is_none_or(|catalog| catalog.contains(photo)));
@@ -243,9 +239,11 @@ mod tests {
   use super::*;
 
   #[test]
-  fn skips_only_the_ignored_folders_whatever_their_names() {
-    let names = ["a", "[b] {c,d}", "what? *", "#1", "!no", "back\\slash", "end "];
-    let ignored: Vec<String> = names.iter().map(|name| format!("/pics/in/{name}")).collect();
+  fn skips_only_whats_ignored() {
+    let names = ["a", "[b] {c,d}", "#1", "!no", "back\\slash", "end "];
+    let mut rules: Vec<String> = names.iter().map(|name| format!("/pics/in/{name}")).collect();
+    rules.push("*_framed.*".into());
+    let ignored = Arc::new(Ignored::new(&rules));
     for root in ["/pics", "/pics/in", "/"] {
       let filter = without(root, &ignored).unwrap();
       for name in names {
@@ -254,6 +252,7 @@ mod tests {
           "{name}"
         );
       }
+      assert!(filter.is_excluded("/pics/in/c/x_framed.jpg", root));
       for photo in [
         "/pics/a/x.jpg",
         "/pics/in/x.jpg",
@@ -270,5 +269,32 @@ mod tests {
         .unwrap()
         .is_excluded("/pics/in/a/b/x.jpg", "/pics/in/a/b")
     );
+  }
+
+  #[test]
+  fn finds_nothing_ignored_on_disk() {
+    let directory = tempfile::tempdir().unwrap();
+    let root = directory.path().to_str().unwrap();
+    for photo in [
+      "1.jpg",
+      "1_framed.jpg",
+      "exports/2.jpg",
+      "in/3.jpg",
+      "in/3_FRAMED.JPG",
+      "out/4.jpg",
+    ] {
+      let path = directory.path().join(photo);
+      std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+      std::fs::write(path, "x").unwrap();
+    }
+    let rules = ["**/*_framed.*".into(), "exports".into(), format!("{root}/out")];
+    let filter = without(root, &Arc::new(Ignored::new(&rules))).unwrap();
+    let mut found = Vec::new();
+    rclip::walk::walk(root, &filter, |entry| {
+      found.push(entry.unwrap().path[root.len()..].to_string());
+      true
+    });
+    found.sort();
+    assert_eq!(found, ["/1.jpg", "/in/3.jpg"]);
   }
 }

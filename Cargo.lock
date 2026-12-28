@@ -6481,6 +6481,7 @@ dependencies = [
  "anyhow",
  "block2 0.6.2",
  "futures",
+ "globset",
  "gpui-kit",
  "gpui-pre",
  "image",

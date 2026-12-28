@@ -10,6 +10,7 @@ mod export;
 mod facts;
 mod folders;
 mod group;
+mod ignored;
 mod indexer;
 mod indexing;
 mod layout;

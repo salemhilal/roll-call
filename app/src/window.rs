@@ -30,6 +30,7 @@ use crate::drop_hint::DropHint;
 use crate::engine::Query;
 use crate::folders::Place;
 use crate::group::Layer;
+use crate::ignored::is_pattern;
 use crate::layout::Layout;
 use crate::library::{ExportStatus, Library, ROW_HEIGHTS, Settings, Update};
 use crate::numbers::DropNumber;
@@ -182,6 +183,9 @@ pub struct SearchWindow {
   /// What the export dialog is about, while it's open.
   exporting: Option<Named>,
   settings_open: bool,
+  /// What's ignored, while the settings are open.
+  ignored_fields: Vec<settings::IgnoredField>,
+  ignored_scroll: ScrollHandle,
   /// Whether it asks about an export right now.
   asks_to_quit: bool,
   dialog_focus: FocusHandle,
@@ -254,6 +258,8 @@ impl SearchWindow {
       naming: None,
       exporting: None,
       settings_open: false,
+      ignored_fields: Vec::new(),
+      ignored_scroll: ScrollHandle::new(),
       asks_to_quit: false,
       dialog_focus: cx.focus_handle(),
       photos_focus: cx.focus_handle(),
@@ -565,8 +571,8 @@ impl SearchWindow {
     }
     let source = library.sources.iter().find(|source| *source.path() == place.source);
     let mut ignored = library.settings().ignored.iter();
-    if is_source && source.is_some_and(|source| ignored.any(|folder| source.has_folder(folder))) {
-      menu = menu.menu("Ignored Folders…", Box::new(ShowIgnored));
+    if is_source && source.is_some_and(|source| ignored.any(|rule| is_pattern(rule) || source.has_folder(rule))) {
+      menu = menu.menu("What's Ignored…", Box::new(ShowIgnored));
     }
     if can_locate {
       menu = menu.menu("Locate…", Box::new(LocateSource(place.source.clone())));
@@ -1263,6 +1269,7 @@ impl SearchWindow {
         .border_1()
         .border_color(rgb(BLUE))
         .bg(rgb(BLUE_BACK))
+        .tooltip(label(format!("photos like {}", like.name)))
         .child(div().min_w_0().truncate().child(format!("like:{}", like.name)))
         .child(
           div()
@@ -1990,7 +1997,7 @@ impl Render for SearchWindow {
       .children(viewer)
       .children(self.grouping_panel(window, cx))
       .children(self.export_dialog(cx))
-      .children(self.settings_dialog(cx))
+      .children(self.settings_dialog(window, cx))
   }
 }
 
@@ -3291,18 +3298,15 @@ mod tests {
     let (window, directory, cx) = open(cx);
     window.update_in(cx, |this, window, cx| this.open_settings(window, cx));
     cx.run_until_parked();
-    // The dialog is 380 wide, in the middle. Its first two choices are "update" and "hourly".
+    // From the middle, where the dialog is: "wait for the next check", and "hourly".
     let middle = cx.update(|window, _| window.viewport_size() / 2.0);
-    for y in [-59.0, -25.0] {
-      cx.simulate_click(
-        point(middle.width - px(60.0), middle.height + px(y)),
-        Default::default(),
-      );
+    for (x, y) in [(86.0, -139.0), (-87.0, -105.0)] {
+      cx.simulate_click(point(middle.width + px(x), middle.height + px(y)), Default::default());
     }
     window.read_with(cx, |this, cx| {
       assert!(this.settings_open);
       let settings = this.library.read(cx).settings();
-      assert_eq!((settings.watch, settings.check_hours), (true, Some(1)));
+      assert_eq!((settings.watch, settings.check_hours), (false, Some(1)));
     });
     assert!(
       std::fs::read_to_string(directory.path().join("settings.json"))
@@ -3314,5 +3318,70 @@ mod tests {
       assert!(!this.settings_open);
       assert_eq!(this.library.read(cx).collections.selects.len(), 1);
     });
+  }
+
+  #[::gpui::test]
+  fn the_settings_dialog_ignores_folders_and_patterns(cx: &mut ::gpui::TestAppContext) {
+    let (window, _directory, cx) = open(cx);
+    window.update_in(cx, |this, window, cx| {
+      // Only fields of an active window are left.
+      window.activate_window();
+      this.open_settings(window, cx);
+    });
+    // What there is now: whether the dialog is open, what's in its fields, what's ignored, and what's wrong.
+    let state = |cx: &mut ::gpui::VisualTestContext| {
+      cx.run_until_parked();
+      window.read_with(cx, |this, cx| {
+        let (fields, problems) = this.ignored_state(cx);
+        let ignored = this.library.read(cx).settings().ignored.clone();
+        (this.settings_open, fields, ignored, problems)
+      })
+    };
+    let focus = |index: usize, cx: &mut ::gpui::VisualTestContext| {
+      window.update_in(cx, |this, window, cx| this.focus_ignored(index, window, cx));
+      cx.run_until_parked();
+    };
+    let strings = |texts: &[&str]| texts.iter().map(|text| text.to_string()).collect::<Vec<_>>();
+    // There's an empty one to begin with.
+    assert_eq!(state(cx), (true, strings(&[""]), vec![], 0));
+    focus(0, cx);
+    cx.simulate_input("*_framed.*");
+    assert_eq!(state(cx), (true, strings(&["*_framed.*"]), vec![], 0));
+    cx.simulate_keystrokes("enter");
+    let framed = strings(&["*_framed.*"]);
+    assert_eq!(state(cx), (true, framed.clone(), framed.clone(), 0));
+    // Leaving a field is enough. What can't be ignored stays there, and keeps the dialog open.
+    window.update_in(cx, |this, window, cx| this.add_ignored_field(None, window, cx));
+    focus(1, cx);
+    cx.simulate_input("/nowhere");
+    focus(0, cx);
+    let both = strings(&["*_framed.*", "/nowhere"]);
+    assert_eq!(state(cx), (true, both.clone(), framed.clone(), 1));
+    window.update_in(cx, |this, window, cx| {
+      window.focus(&this.dialog_focus, cx);
+      this.close_settings(window, cx);
+    });
+    assert_eq!(state(cx), (true, both, framed, 1));
+    focus(1, cx);
+    cx.simulate_keystrokes("cmd-a");
+    cx.simulate_input("/photos/in/");
+    window.update_in(cx, |this, window, cx| {
+      window.focus(&this.dialog_focus, cx);
+      this.close_settings(window, cx);
+    });
+    assert_eq!(state(cx), (false, vec![], strings(&["*_framed.*", "/photos/in"]), 0));
+    // An empty field ignores nothing, and neither does one that's removed.
+    window.update_in(cx, |this, window, cx| this.open_settings(window, cx));
+    focus(0, cx);
+    cx.simulate_keystrokes("cmd-a backspace enter");
+    assert_eq!(
+      state(cx),
+      (true, strings(&["", "/photos/in"]), strings(&["/photos/in"]), 0)
+    );
+    window.update(cx, |this, cx| {
+      let input = this.ignored_fields[1].input.clone();
+      this.remove_ignored_field(&input, cx);
+    });
+    assert_eq!(state(cx), (true, strings(&[""]), vec![], 0));
   }
 }

@@ -42,10 +42,20 @@ pub const DEFAULT_EXCLUDES: &[&str] = &[
   "appdata_*/",
 ];
 
-#[derive(Clone, Debug)]
+#[derive(Clone)]
 pub struct PathFilter {
   /// Matches paths relative to the searched directory.
   excludes: Gitignore,
+  also: Option<Also>,
+}
+
+/// Whether to skip a path relative to the searched directory, or a directory around it, too.
+pub type Also = Arc<dyn Fn(&Path) -> bool + Send + Sync>;
+
+impl std::fmt::Debug for PathFilter {
+  fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+    formatter.debug_struct("PathFilter").field("excludes", &self.excludes).finish_non_exhaustive()
+  }
 }
 
 impl PathFilter {
@@ -77,12 +87,21 @@ impl PathFilter {
     for pattern in DEFAULT_EXCLUDES.iter().copied().chain(excludes.iter().map(String::as_str)) {
       builder.add_line(None, pattern).with_context(|| format!("invalid --exclude pattern {pattern:?}"))?;
     }
-    Ok(PathFilter { excludes: builder.build().context("invalid --exclude patterns")? })
+    Ok(PathFilter { excludes: builder.build().context("invalid --exclude patterns")?, also: None })
+  }
+
+  /// The same, but also skipping what `also` says.
+  pub fn and(self, also: Also) -> Self {
+    PathFilter { also: Some(also), ..self }
+  }
+
+  fn skips_also(&self, relative: &Path) -> bool {
+    self.also.as_ref().is_some_and(|also| also(relative))
   }
 
   /// Whether the walk skips `relative`, a path relative to the walk root whose parent directories it entered.
   fn skips(&self, relative: &str, is_dir: bool) -> bool {
-    self.excludes.matched(relative, is_dir).is_ignore()
+    self.excludes.matched(relative, is_dir).is_ignore() || self.skips_also(Path::new(relative))
   }
 
   /// Whether an indexed file under `directory` is excluded, so search and browsing hide what indexing skips.
@@ -91,6 +110,7 @@ impl PathFilter {
     let relative = Path::new(relative_path(filepath, directory));
     relative.ancestors().skip(1).any(|dir| !dir.as_os_str().is_empty() && self.excludes.matched(dir, true).is_ignore())
       || self.excludes.matched(relative, false).is_ignore()
+      || self.skips_also(relative)
   }
 }
 

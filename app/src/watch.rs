@@ -12,6 +12,7 @@ use notify::{Event, EventKind, FsEventWatcher, RecursiveMode, Watcher};
 use rclip::walk::{PathFilter, is_image};
 
 use crate::folders::Source;
+use crate::ignored::{Ignored, is_pattern};
 use crate::library::Update;
 use crate::paths::SourcePath;
 use crate::photos_library::is_library;
@@ -29,7 +30,7 @@ const APART: Duration = Duration::from_secs(60);
 const LOOK: Duration = Duration::from_secs(30);
 
 enum Message {
-  /// What there is from now on, which folders are ignored, and whether to watch for changes in it.
+  /// What there is from now on, what's ignored, and whether to watch for changes in it.
   Watch(Vec<Source>, Vec<String>, bool),
   /// Look which are there right away.
   Look,
@@ -53,7 +54,7 @@ impl Watch {
   }
 
   /// Reports which of these are missing from now on and, with `changes`, when photos in them change,
-  /// other than in the ignored folders.
+  /// other than of what's ignored.
   pub fn set(&self, sources: Vec<Source>, ignored: Vec<String>, changes: bool) {
     let _ = self.0.send(Message::Watch(sources, ignored, changes));
   }
@@ -220,7 +221,7 @@ fn run(
   let Ok(filter) = PathFilter::new(&[]) else { return };
   let real = |path: &Path| std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
   let own = real(own);
-  let mut ignored: Vec<PathBuf> = Vec::new();
+  let mut ignored = Ignored::default();
   let (mut sources, mut changes, mut watched) = (Vec::new(), false, BTreeSet::new());
   let mut missed = None;
   // It works for as long as it's kept.
@@ -231,7 +232,15 @@ fn run(
     let next = pending.next().map_or(look, |due| due.min(look));
     match messages.recv_timeout(next.saturating_duration_since(Instant::now())) {
       Ok(Message::Watch(new, new_ignored, new_changes)) => {
-        ignored = new_ignored.iter().map(|folder| real(Path::new(folder))).collect();
+        let as_events_have_it = |rule: &String| {
+          if is_pattern(rule) {
+            rule.clone()
+          } else {
+            real(Path::new(rule)).to_string_lossy().into_owned()
+          }
+        };
+        let rules: Vec<String> = new_ignored.iter().map(as_events_have_it).collect();
+        ignored = Ignored::new(&rules);
         (sources, changes) = (new, new_changes);
         look = Instant::now();
       }
@@ -244,11 +253,9 @@ fn run(
             // Some events were lost.
             Some(QUIET)
           } else {
-            // Unless the place is in an ignored folder itself.
             let is_ignored = |path: &Path| {
-              ignored
-                .iter()
-                .any(|other| path.starts_with(other) && !place.path.starts_with(other))
+              let place = path.starts_with(&place.path).then(|| place.path.to_str()).flatten();
+              place.is_some_and(|place| path.to_str().is_some_and(|path| ignored.covers(path, place)))
             };
             let paths = event.paths.iter();
             let paths = paths.filter(|path| !path.starts_with(&own) && !is_ignored(path));

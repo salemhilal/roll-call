@@ -5,6 +5,7 @@ use std::path::Path;
 use std::sync::Arc;
 
 use crate::catalog::{Catalog, is_catalog};
+use crate::ignored::Ignored;
 use crate::paths::{Photo, PhotoPath, SourcePath};
 use crate::photos_library::is_library;
 
@@ -286,15 +287,19 @@ pub fn nearest_shown(place: &Place, sources: &[Source], results: &[PhotoPath]) -
   Some(place)
 }
 
-/// Whether the photo is in an ignored folder. Folders added inside one of those aren't ignored.
-pub fn is_ignored(photo: &Photo, ignored: &[String], sources: &[Source]) -> bool {
-  let around = ignored.iter().filter(|folder| holds(folder, photo));
-  let Some(innermost) = around.map(String::len).max() else {
-    return false;
-  };
-  !sources.iter().any(
-    |source| matches!(source, Source::Folder(path) if path.as_str().len() > innermost && holds(path.as_str(), photo)),
-  )
+/// Whether the photo is ignored. Folders added inside an ignored one aren't.
+pub fn is_ignored(photo: &Photo, ignored: &Ignored, sources: &[Source]) -> bool {
+  // Few are.
+  ignored.covers(photo.as_str(), "") && {
+    let folders = sources.iter().filter_map(|source| match source {
+      Source::Folder(path) if holds(path.as_str(), photo) => Some(path.as_str()),
+      _ => None,
+    });
+    ignored.covers(
+      photo.as_str(),
+      folders.max_by_key(|path| path.len()).unwrap_or_default(),
+    )
+  }
 }
 
 /// Whether searches should find the photo: if the innermost added folder around it is checked, or a checked catalog
@@ -335,7 +340,7 @@ mod tests {
 
   #[test]
   fn folders_added_inside_ignored_ones_count() {
-    let ignored = ["/pics/a", "/pics/a/b/c"].map(String::from);
+    let ignored = Ignored::new(&["/pics/a", "/pics/a/b/c", "b"].map(String::from));
     let sources = [folder("/pics"), folder("/pics/a/b")];
     let is_ignored = |photo| is_ignored(Photo::new(photo), &ignored, &sources);
     assert!(is_ignored("/pics/a/x.jpg") && is_ignored("/pics/a/b/c/x.jpg"));
@@ -477,7 +482,7 @@ mod tests {
     assert!(!is_wanted(&results[0], around, std::slice::from_ref(&library)));
     // One in the trash isn't anywhere.
     assert!(!is_wanted(&photo('D'), &added, &[]));
-    assert!(!is_ignored(&results[0], &[outside.into()], &added));
+    assert!(!is_ignored(&results[0], &Ignored::new(&[outside.into()]), &added));
   }
 
   #[test]
