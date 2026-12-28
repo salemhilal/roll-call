@@ -68,7 +68,7 @@ images, a progress callback, and cancellation.
 | Folder picker | GPUI | Low |
 | Reveal in Finder | `NSWorkspace` | Low: works |
 | Folder watching | FSEvents, through `notify` | Low: works |
-| App icon | `app/icon`, set when the app starts, because only a bundle would have it from its files. Once there's a bundle, it can have the same `AppIcon.icns` | Low: works |
+| App icon | `app/icon`, set when the app starts, because without a bundle it wouldn't have it from its files. The bundle has the same `AppIcon.icns` | Low: works |
 | Full-size viewer | GPUI. It replaced Quick Look, which renders RAW files its own way, briefly shows the previous photo, and keeps its own selection | Low: works |
 | Dragging files out | GPUI's `external_drag_payload` | Low: GPUI does it, but not yet tried by hand |
 | Apple Photos | Like a Lightroom catalog: SQLite reads a copy of the library's database, and photos are read from the files in the library, edited ones in their edited version. If an original is only in iCloud, its smaller version here is used. Hidden, deleted and shared photos are left out, and are never indexed. Photos are shown by month and under the names they were taken with. New photos are noticed right away, and deleted ones with the next check | Medium: the app needs Full Disk Access once it's launched by itself, and Apple could change the format |
@@ -110,7 +110,7 @@ images, a progress callback, and cancellation.
 3. **Background.** Folder watching, scheduling, and pausing in Low Power Mode (done).
 4. **Polish.** Find similar, combined queries ("beach + sunset - people"), exclusions, a
    global hotkey.
-5. **Release.** Signing, notarization, updates, license notices.
+5. **Release.** Signing, notarization and license notices (done, see [README.md](README.md)), and updates.
 6. **Apple Photos** (done).
 
 ## Limits
@@ -120,8 +120,10 @@ images, a progress callback, and cancellation.
 - A folder doesn't include an Apple Photos library that's in it. That's a source of its own.
 - A search always returns something, even with no real match, so the interface says "results"
   rather than "matches".
-- License notices to ship: rclip and the models (MIT), ONNX Runtime, and LibRaw (CDDL 1.0,
-  which requires saying where to get its source).
+- The app ships the licenses of everything in it (`scripts/bundle.sh`). `cargo about` collects those of the Rust packages.
+  Those of the C and C++ code inside them are in `app/bundle/licenses`, and have to be looked at when ONNX Runtime,
+  libjpeg-turbo or zlib is updated. LibRaw is used under the CDDL 1.0, which requires saying where to get its source.
+  The models (MIT) are downloaded with theirs.
 
 ## Spike results
 

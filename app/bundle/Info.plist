@@ -1,0 +1,47 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<!-- scripts/bundle.sh fills in the version and the build. -->
+<plist version="1.0">
+<dict>
+  <key>CFBundleDevelopmentRegion</key>
+  <string>en</string>
+  <key>CFBundleDisplayName</key>
+  <string>Photo Search</string>
+  <key>CFBundleName</key>
+  <string>Photo Search</string>
+  <key>CFBundleExecutable</key>
+  <string>rclip-mac</string>
+  <key>CFBundleIdentifier</key>
+  <string>io.salem.rclip-mac</string>
+  <key>CFBundleShortVersionString</key>
+  <string>__VERSION__</string>
+  <key>CFBundleVersion</key>
+  <string>__BUILD__</string>
+  <key>CFBundleInfoDictionaryVersion</key>
+  <string>6.0</string>
+  <key>CFBundlePackageType</key>
+  <string>APPL</string>
+  <key>CFBundleIconFile</key>
+  <string>AppIcon</string>
+  <key>LSApplicationCategoryType</key>
+  <string>public.app-category.photography</string>
+  <!-- As in .cargo/config.toml. -->
+  <key>LSMinimumSystemVersion</key>
+  <string>14.0</string>
+  <key>NSHighResolutionCapable</key>
+  <true/>
+  <key>NSHumanReadableCopyright</key>
+  <string>© 2026 Salem Hilal</string>
+  <!-- What macOS shows when it asks whether the app may read these. -->
+  <key>NSDesktopFolderUsageDescription</key>
+  <string>To search the photos in the folders that you add.</string>
+  <key>NSDocumentsFolderUsageDescription</key>
+  <string>To search the photos in the folders that you add.</string>
+  <key>NSDownloadsFolderUsageDescription</key>
+  <string>To search the photos in the folders that you add.</string>
+  <key>NSRemovableVolumesUsageDescription</key>
+  <string>To search the photos in the folders that you add.</string>
+  <key>NSNetworkVolumesUsageDescription</key>
+  <string>To search the photos in the folders that you add.</string>
+</dict>
+</plist>

@@ -44,6 +44,12 @@ pub fn set_icon() -> Result<()> {
   Ok(())
 }
 
+/// Shows the version and the credits, which macOS takes from the bundle.
+pub fn show_about() {
+  let Some(mtm) = MainThreadMarker::new() else { return };
+  NSApplication::sharedApplication(mtm).orderFrontStandardAboutPanel(None);
+}
+
 /// Says why the app can't open, and waits until that's been read. It can also show the file that it's about in Finder.
 /// The app mustn't be borrowed, because it goes on meanwhile.
 pub fn explain_quitting(why: &str, file: Option<&Path>) {

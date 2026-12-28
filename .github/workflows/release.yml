@@ -1,0 +1,154 @@
+# Builds the app for each new release: signed with the Developer ID, notarized by Apple, and attached to the release as
+# a zip.
+#
+# Publish a release on GitHub with a new tag like v0.2.0, or push such a tag, which makes the release too. The version
+# comes from the tag. If something fails, nothing is attached: fix it, and run the failed jobs again.
+#
+# Actions, Release, Run workflow is a rehearsal. It does the same, but leaves the zip with the run. Without the secrets
+# (see README.md) the rehearsal's app is only signed for the Mac that built it, and a release fails.
+
+name: Release
+
+on:
+  push:
+    tags: ['v*']
+  workflow_dispatch:
+
+concurrency:
+  group: release-${{ github.ref }}
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  test:
+    runs-on: macos-26
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v7
+      - uses: Swatinem/rust-cache@v2
+        with:
+          cache-on-failure: true
+      - run: cargo fmt -p rclip-mac --check
+      - run: cargo clippy --locked --profile quick -p rclip-mac --all-targets -- -D warnings
+      - run: cargo test --locked --profile quick -p rclip-mac
+
+  build:
+    runs-on: macos-26
+    timeout-minutes: 90
+    env:
+      ASC_KEY_ID: ${{ secrets.ASC_KEY_ID }}
+      ASC_ISSUER_ID: ${{ secrets.ASC_ISSUER_ID }}
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Find the version
+        env:
+          IS_RELEASE: ${{ github.ref_type == 'tag' }}
+          CERT_P12: ${{ secrets.DEVELOPER_ID_CERT_P12 }}
+          ASC_KEY_P8: ${{ secrets.ASC_KEY_P8 }}
+        run: |
+          if [ "$IS_RELEASE" = true ]; then
+            version="${GITHUB_REF_NAME#v}"
+            if ! [[ "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+              echo "::error::$GITHUB_REF_NAME isn't a tag like v0.2.0"; exit 1
+            fi
+            if [ -z "$CERT_P12" ] || [ -z "$ASC_KEY_P8" ]; then
+              echo "::error::the secrets for signing are missing: see README.md"; exit 1
+            fi
+            echo "VERSION=$version" >> "$GITHUB_ENV"
+          fi
+          echo "BUILD=$GITHUB_RUN_NUMBER" >> "$GITHUB_ENV"
+
+      - uses: Swatinem/rust-cache@v2
+      - uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-about@0.9.3
+
+      - name: Get the signing certificate and the key for notarizing
+        env:
+          CERT_P12: ${{ secrets.DEVELOPER_ID_CERT_P12 }}
+          CERT_PASSWORD: ${{ secrets.DEVELOPER_ID_CERT_PASSWORD }}
+          ASC_KEY_P8: ${{ secrets.ASC_KEY_P8 }}
+        run: |
+          if [ -z "$CERT_P12" ] || [ -z "$ASC_KEY_P8" ]; then
+            echo "::warning::no secrets for signing, so this app only runs on the Mac that built it"; exit 0
+          fi
+          keychain="$RUNNER_TEMP/signing.keychain-db"
+          password="$(uuidgen)"
+          security create-keychain -p "$password" "$keychain"
+          security set-keychain-settings -lut 21600 "$keychain"
+          security unlock-keychain -p "$password" "$keychain"
+          base64 --decode <<< "$CERT_P12" > "$RUNNER_TEMP/cert.p12"
+          security import "$RUNNER_TEMP/cert.p12" -k "$keychain" -P "$CERT_PASSWORD" -T /usr/bin/codesign -f pkcs12
+          rm "$RUNNER_TEMP/cert.p12"
+          # Lets codesign use it without asking.
+          security set-key-partition-list -S apple-tool:,apple:,codesign: -s -k "$password" "$keychain" > /dev/null
+          security list-keychains -d user -s "$keychain" login.keychain-db
+          base64 --decode <<< "$ASC_KEY_P8" > "$RUNNER_TEMP/notary.p8"
+          echo "SIGN_IDENTITY=Developer ID Application" >> "$GITHUB_ENV"
+
+      - name: Build
+        run: |
+          app="$(scripts/bundle.sh)"
+          echo "APP=$app" >> "$GITHUB_ENV"
+
+      - name: Notarize
+        if: env.SIGN_IDENTITY != ''
+        run: |
+          key=(--key "$RUNNER_TEMP/notary.p8" --key-id "$ASC_KEY_ID" --issuer "$ASC_ISSUER_ID")
+          ditto -c -k --keepParent "$APP" "$RUNNER_TEMP/notarize.zip"
+          # It also succeeds when Apple turns the app down.
+          result="$(xcrun notarytool submit "$RUNNER_TEMP/notarize.zip" "${key[@]}" --wait --timeout 45m --output-format json)"
+          echo "$result"
+          if [ "$(jq -r .status <<< "$result")" != Accepted ]; then
+            xcrun notarytool log "$(jq -r .id <<< "$result")" "${key[@]}"
+            exit 1
+          fi
+          xcrun stapler staple "$APP"
+          # As the Mac of someone who downloads it judges it.
+          spctl --assess --type execute --verbose=4 "$APP"
+
+      - name: Zip
+        run: |
+          version="$(plutil -extract CFBundleShortVersionString raw "$APP/Contents/Info.plist")"
+          mkdir dist
+          ditto -c -k --keepParent "$APP" "dist/Photo-Search-$version.zip"
+          shasum -a 256 dist/*
+      - uses: actions/upload-artifact@v7
+        with:
+          name: app
+          path: dist/
+          if-no-files-found: error
+
+      - name: Remove the certificate and the key
+        if: always()
+        run: |
+          security delete-keychain "$RUNNER_TEMP/signing.keychain-db" || true
+          rm -f "$RUNNER_TEMP/notary.p8" "$RUNNER_TEMP/cert.p12"
+
+  publish:
+    if: github.ref_type == 'tag'
+    needs: [test, build]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    env:
+      GH_TOKEN: ${{ github.token }}
+      GH_REPO: ${{ github.repository }}
+    steps:
+      - uses: actions/download-artifact@v8
+        with:
+          name: app
+          path: dist
+      - name: Attach the app to the release
+        run: |
+          if gh release view "$GITHUB_REF_NAME" > /dev/null 2>&1; then
+            gh release upload "$GITHUB_REF_NAME" dist/*.zip --clobber
+          else
+            gh release create "$GITHUB_REF_NAME" dist/*.zip --title "Photo Search ${GITHUB_REF_NAME#v}" --generate-notes \
+              --verify-tag
+          fi

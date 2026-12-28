@@ -13,7 +13,7 @@ use crate::window::{
 };
 use crate::{native, promises, store, style};
 
-actions!(rclip_mac, [Quit, CloseWindow, ShowSettings, UpdateIndex]);
+actions!(rclip_mac, [About, Quit, CloseWindow, ShowSettings, UpdateIndex]);
 
 fn open_window(library: Entity<Library>, cx: &mut App) {
   let options = WindowOptions {
@@ -161,6 +161,7 @@ pub fn run() {
       KeyBinding::new("cmd-,", ShowSettings, None),
     ]);
     cx.bind_keys(window::key_bindings());
+    cx.on_action(|_: &About, _| native::show_about());
     cx.on_action(|_: &Quit, cx| cx.quit());
     cx.on_action(|_: &CloseWindow, cx| {
       if cx.active_window().is_some() {
@@ -177,6 +178,8 @@ pub fn run() {
     // The only list of the keys. GPUI adds them, and turns off what can't be done at the moment.
     cx.set_menus(vec![
       Menu::new("Photo search").items([
+        MenuItem::action("About Photo Search", About),
+        MenuItem::separator(),
         MenuItem::action("Settings…", ShowSettings),
         MenuItem::action("Update Index Now", UpdateIndex),
         MenuItem::separator(),

@@ -157,10 +157,13 @@ A line covers what it says, not everything around it. Change this file in the sa
   - Doesn't open if another of those is damaged, and leaves it as it is. A dialog says which: `says_which_damaged_file_keeps_it_from_opening`; the dialog itself, **by hand**
 - Improves its older database without losing anything: `rebuilds_the_wasteful_table_without_losing_anything`
 - Has its icon in the Dock: **by hand**
+- "About Photo Search" says which version it is and what it's made with: **by hand**
+- Comes as a signed and notarized app with its licenses, built for each release: the release workflow checks the signature
+  and that Apple accepted it; opening the download, **by hand**
 
 ## Not yet
 
-- A signed and notarized app to download, with updates and license notices
+- Updating itself
 - A global hotkey
 - Leaving things out of a search ("beach, but no people")
 - Albums from Apple Photos in the sidebar
