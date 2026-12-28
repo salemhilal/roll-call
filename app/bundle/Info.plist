@@ -6,13 +6,13 @@
   <key>CFBundleDevelopmentRegion</key>
   <string>en</string>
   <key>CFBundleDisplayName</key>
-  <string>Photo Search</string>
+  <string>Roll Call</string>
   <key>CFBundleName</key>
-  <string>Photo Search</string>
+  <string>Roll Call</string>
   <key>CFBundleExecutable</key>
-  <string>rclip-mac</string>
+  <string>roll-call</string>
   <key>CFBundleIdentifier</key>
-  <string>io.salem.rclip-mac</string>
+  <string>io.salem.roll-call</string>
   <key>CFBundleShortVersionString</key>
   <string>__VERSION__</string>
   <key>CFBundleVersion</key>

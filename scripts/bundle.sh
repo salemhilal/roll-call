@@ -1,5 +1,5 @@
 #!/bin/sh
-# Builds "Photo Search.app", with its icon and licenses, and prints where it is.
+# Builds "Roll Call.app", with its icon and licenses, and prints where it is.
 #
 #   scripts/bundle.sh                                    signed only for this Mac
 #   SIGN_IDENTITY="Developer ID Application" …           signed for others, as releases are
@@ -15,17 +15,17 @@ build=${BUILD:-0}
 profile=${PROFILE:-release}
 identity=${SIGN_IDENTITY:--}
 out="target/$profile"
-app="$out/Photo Search.app"
+app="$out/Roll Call.app"
 
 cargo about --version > /dev/null 2>&1 || {
   echo "cargo-about is missing: cargo install cargo-about --locked --features cli" >&2
   exit 1
 }
-cargo build --locked --profile "$profile" -p rclip-mac >&2
+cargo build --locked --profile "$profile" -p roll-call >&2
 
 rm -rf "$app"
 mkdir -p "$app/Contents/MacOS" "$app/Contents/Resources/Licenses"
-cp "$out/rclip-mac" "$app/Contents/MacOS/"
+cp "$out/roll-call" "$app/Contents/MacOS/"
 sed -e "s/__VERSION__/$version/" -e "s/__BUILD__/$build/" app/bundle/Info.plist > "$app/Contents/Info.plist"
 cp app/icon/AppIcon.icns app/bundle/Credits.html "$app/Contents/Resources/"
 

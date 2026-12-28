@@ -13,12 +13,12 @@ use crate::window::{
 };
 use crate::{native, promises, store, style};
 
-actions!(rclip_mac, [About, Quit, CloseWindow, ShowSettings, UpdateIndex]);
+actions!(roll_call, [About, Quit, CloseWindow, ShowSettings, UpdateIndex]);
 
 fn open_window(library: Entity<Library>, cx: &mut App) {
   let options = WindowOptions {
     titlebar: Some(TitlebarOptions {
-      title: Some("Photo search".into()),
+      title: Some("Roll Call".into()),
       appears_transparent: true,
       traffic_light_position: Some(window::TRAFFIC_LIGHTS),
     }),
@@ -177,8 +177,8 @@ pub fn run() {
     });
     // The only list of the keys. GPUI adds them, and turns off what can't be done at the moment.
     cx.set_menus(vec![
-      Menu::new("Photo search").items([
-        MenuItem::action("About Photo Search", About),
+      Menu::new("Roll Call").items([
+        MenuItem::action("About Roll Call", About),
         MenuItem::separator(),
         MenuItem::action("Settings…", ShowSettings),
         MenuItem::action("Update Index Now", UpdateIndex),
@@ -225,7 +225,7 @@ pub fn run() {
         return;
       }
     };
-    if let Ok(query) = std::env::var("RCLIP_MAC_QUERY") {
+    if let Ok(query) = std::env::var("ROLL_CALL_QUERY") {
       library.update(cx, |library, _| library.query.text = query);
     }
     cx.on_action(|_: &ShowSettings, cx| {
@@ -238,7 +238,7 @@ pub fn run() {
       eprintln!("quitting won't wait for exports: {error:#}");
     }
     open_window(library, cx);
-    if std::env::var_os("RCLIP_MAC_DEMO").is_some() {
+    if std::env::var_os("ROLL_CALL_DEMO").is_some() {
       demo(cx);
     }
   });

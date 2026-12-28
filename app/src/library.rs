@@ -41,7 +41,7 @@ const COPIES_KEPT: Duration = Duration::from_secs(24 * 3600);
 const IGNORED_KEPT: Duration = Duration::from_secs(5 * 60);
 /// Photos that someone turned teach the scorer once they've turned none for this long.
 const LEARNED_AFTER: Duration = Duration::from_secs(60);
-const COPIES: &str = "rclip-mac-copied-";
+const COPIES: &str = "roll-call-copied-";
 pub const UP_TO_DATE: &str = "index up to date";
 /// The most photos a search can be set to find.
 const MOST_RESULTS: usize = 20_000;
@@ -2024,7 +2024,7 @@ mod tests {
     assert_eq!(thread.join().unwrap(), Some(()));
   }
 
-  /// `RCLIP_MAC_DATADIR=… cargo test -- --ignored the_threads_answer`, with an index of a few photos.
+  /// `ROLL_CALL_DATADIR=… cargo test -- --ignored the_threads_answer`, with an index of a few photos.
   #[test]
   #[ignore = "needs the models and an index"]
   fn the_threads_answer_the_newest_request() {
@@ -2121,7 +2121,7 @@ mod tests {
   #[test]
   fn removes_only_old_copies() {
     let directory = tempfile::tempdir().unwrap();
-    for name in ["rclip-mac-copied-x", "other"] {
+    for name in ["roll-call-copied-x", "other"] {
       std::fs::create_dir(directory.path().join(name)).unwrap();
       std::fs::write(directory.path().join(name).join("a.jpg"), "").unwrap();
     }

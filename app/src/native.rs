@@ -56,7 +56,7 @@ pub fn explain_quitting(why: &str, file: Option<&Path>) {
   let Some(mtm) = MainThreadMarker::new() else { return };
   let alert = NSAlert::new(mtm);
   alert.setAlertStyle(NSAlertStyle::Critical);
-  alert.setMessageText(&NSString::from_str("Photo search can't open"));
+  alert.setMessageText(&NSString::from_str("Roll Call can't open"));
   alert.setInformativeText(&NSString::from_str(why));
   alert.addButtonWithTitle(&NSString::from_str("Quit"));
   if file.is_some() {
@@ -138,7 +138,7 @@ pub fn open_folder(path: &str) {
 /// The clipboard. Tests have their own, so that they leave the user's alone.
 pub fn clipboard() -> Retained<NSPasteboard> {
   if cfg!(test) {
-    NSPasteboard::pasteboardWithName(&NSString::from_str("io.salem.rclip-mac.test"))
+    NSPasteboard::pasteboardWithName(&NSString::from_str("io.salem.roll-call.test"))
   } else {
     NSPasteboard::generalPasteboard()
   }

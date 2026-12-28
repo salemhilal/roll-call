@@ -514,12 +514,12 @@ mod tests {
     assert!(facts.turns().unwrap().is_empty());
   }
 
-  /// Makes `upright.bin` from photos that are upright, and says how the scorer does on others. `RCLIP_MAC_DATADIR` is
+  /// Makes `upright.bin` from photos that are upright, and says how the scorer does on others. `ROLL_CALL_DATADIR` is
   /// a folder with the models, not the app's own, and with the lists `cameras.txt`, `scans.txt` (upright by their tags) and `turned.txt` (as "turns, tab, path").
   #[test]
   #[ignore = "measures"]
   fn trains() {
-    let folder = std::path::PathBuf::from(std::env::var("RCLIP_MAC_DATADIR").unwrap());
+    let folder = std::path::PathBuf::from(std::env::var("ROLL_CALL_DATADIR").unwrap());
     let mut facts = FactsDb::open(&folder.join("facts.sqlite3")).unwrap();
     let lists = ["cameras.txt", "scans.txt", "turned.txt"].map(|name| std::fs::read_to_string(folder.join(name)));
     let lists: Vec<String> = lists.into_iter().map(Result::unwrap).collect();
@@ -588,13 +588,13 @@ mod tests {
     std::fs::write(folder.join("upright.bin"), bytes).unwrap();
   }
 
-  /// Prints which of the photos listed in the file `RCLIP_MAC_LIST` would be turned, and how far. `RCLIP_MAC_DATADIR`
+  /// Prints which of the photos listed in the file `ROLL_CALL_LIST` would be turned, and how far. `ROLL_CALL_DATADIR`
   /// is a folder with the models, not the app's own.
   #[test]
   #[ignore = "measures"]
   fn would_turn() {
-    let folder = std::path::PathBuf::from(std::env::var("RCLIP_MAC_DATADIR").unwrap());
-    let list = std::fs::read_to_string(std::env::var("RCLIP_MAC_LIST").unwrap()).unwrap();
+    let folder = std::path::PathBuf::from(std::env::var("ROLL_CALL_DATADIR").unwrap());
+    let list = std::fs::read_to_string(std::env::var("ROLL_CALL_LIST").unwrap()).unwrap();
     let photos: Vec<PhotoPath> = list.lines().map(PhotoPath::from).collect();
     let mut facts = FactsDb::open(&folder.join("facts.sqlite3")).unwrap();
     let engine = Engine::open().unwrap();

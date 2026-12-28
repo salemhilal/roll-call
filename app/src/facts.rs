@@ -743,11 +743,11 @@ pub mod tests {
     assert!(!light_table(&|x, y| (100..125).contains(&x) && (100..125).contains(&y)).is_blank());
   }
 
-  /// Prints which of the photos listed in the file `RCLIP_MAC_LIST` are blank.
+  /// Prints which of the photos listed in the file `ROLL_CALL_LIST` are blank.
   #[test]
   #[ignore = "measures"]
   fn blank() {
-    let list = std::fs::read_to_string(std::env::var("RCLIP_MAC_LIST").unwrap()).unwrap();
+    let list = std::fs::read_to_string(std::env::var("ROLL_CALL_LIST").unwrap()).unwrap();
     for photo in list.lines() {
       let facts = Facts::read(Path::new(photo));
       let facts = facts.map(|facts| (facts.is_blank(), facts.brightest, facts.darkest));

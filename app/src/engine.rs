@@ -18,16 +18,28 @@ use crate::collections::Named;
 use crate::paths::{Photo, PhotoPath};
 use crate::threads;
 
-/// The app's own data directory, apart from the rclip command's. `RCLIP_MAC_DATADIR` overrides it for tests.
+/// The app's own data directory, apart from the rclip command's. `ROLL_CALL_DATADIR` overrides it for tests.
 pub fn datadir() -> Result<PathBuf> {
-  let datadir = match std::env::var_os("RCLIP_MAC_DATADIR") {
+  let datadir = match std::env::var_os("ROLL_CALL_DATADIR") {
     Some(datadir) => PathBuf::from(datadir),
-    None => std::env::home_dir()
-      .context("no home directory")?
-      .join("Library/Application Support/io.salem.rclip-mac"),
+    None if cfg!(test) => bail!("tests don't use the app's own data: set ROLL_CALL_DATADIR"),
+    None => {
+      let support = std::env::home_dir()
+        .context("no home directory")?
+        .join("Library/Application Support");
+      renamed(&support.join("io.salem.rclip-mac"), support.join("io.salem.roll-call"))?
+    }
   };
   std::fs::create_dir_all(&datadir).with_context(|| format!("cannot create {}", datadir.display()))?;
   Ok(datadir)
+}
+
+/// The data directory, which had another name before the app was called Roll Call.
+fn renamed(old: &Path, new: PathBuf) -> Result<PathBuf> {
+  if old.is_dir() && !new.exists() {
+    std::fs::rename(old, &new).with_context(|| format!("cannot rename {}", old.display()))?;
+  }
+  Ok(new)
 }
 
 /// Whether the models have been downloaded.
@@ -221,7 +233,22 @@ fn add(sum: &mut [f64], features: impl Iterator<Item = f64>) {
 mod tests {
   use super::*;
 
-  /// `RCLIP_MAC_DATADIR=… LIKE=<photo> cargo test -- --ignored like_a_file`, with an index that has the photo.
+  #[test]
+  fn data_from_before_the_app_was_renamed_is_kept() {
+    let support = tempfile::tempdir().unwrap();
+    let (old, new) = (support.path().join("old"), support.path().join("new"));
+    std::fs::create_dir(&old).unwrap();
+    std::fs::write(old.join("turns.json"), "{}").unwrap();
+    assert_eq!(renamed(&old, new.clone()).unwrap(), new);
+    assert!(new.join("turns.json").is_file() && !old.exists());
+
+    // Never over what's there already.
+    std::fs::create_dir(&old).unwrap();
+    renamed(&old, new.clone()).unwrap();
+    assert!(new.join("turns.json").is_file() && old.is_dir());
+  }
+
+  /// `ROLL_CALL_DATADIR=… LIKE=<photo> cargo test -- --ignored like_a_file`, with an index that has the photo.
   #[test]
   #[ignore = "needs the models and an index"]
   fn finds_photos_like_a_file_that_isnt_indexed() {

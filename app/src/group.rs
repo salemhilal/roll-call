@@ -463,11 +463,11 @@ mod tests {
     assert_eq!(changed.changed(&[]), Found::default());
   }
 
-  /// Works out `SCALE` from copies of an index and its facts in the folder `RCLIP_MAC_SIM`, reading its photos.
+  /// Works out `SCALE` from copies of an index and its facts in the folder `ROLL_CALL_SIM`, reading its photos.
   #[test]
   #[ignore = "measures"]
   fn scale() {
-    let folder = std::path::PathBuf::from(std::env::var("RCLIP_MAC_SIM").unwrap());
+    let folder = std::path::PathBuf::from(std::env::var("ROLL_CALL_SIM").unwrap());
     let db = rclip::db::Db::open(&folder.join("db.sqlite3"), rclip::db::VectorCacheReset::Forbid).unwrap();
     let mut facts = crate::facts::FactsDb::open(&folder.join("facts.sqlite3")).unwrap();
     let all = db.filepaths("/").unwrap();
@@ -511,7 +511,7 @@ mod tests {
   #[test]
   #[ignore = "measures"]
   fn time() {
-    let folder = std::path::PathBuf::from(std::env::var("RCLIP_MAC_SIM").unwrap());
+    let folder = std::path::PathBuf::from(std::env::var("ROLL_CALL_SIM").unwrap());
     let db = rclip::db::Db::open(&folder.join("db.sqlite3"), rclip::db::VectorCacheReset::Forbid).unwrap();
     let all = db.filepaths("/").unwrap();
     for count in [500, 2500, 10_000] {

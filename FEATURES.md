@@ -155,9 +155,10 @@ A line covers what it says, not everything around it. Change this file in the sa
 - Remembers settings, sources, collections and rotations between runs: `saves_and_loads_and_refuses_a_damaged_file`, `kept_turns_are_numbers_and_any_number_is_understood`, `a_borrowed_photo_finds_the_same_one`
   - Opens with a damaged settings file, and sets that aside: `opens_with_damaged_settings_and_keeps_them`
   - Doesn't open if another of those is damaged, and leaves it as it is. A dialog says which: `says_which_damaged_file_keeps_it_from_opening`; the dialog itself, **by hand**
+- Keeps the data from before it was called Roll Call: `data_from_before_the_app_was_renamed_is_kept`
 - Improves its older database without losing anything: `rebuilds_the_wasteful_table_without_losing_anything`
 - Has its icon in the Dock: **by hand**
-- "About Photo Search" says which version it is and what it's made with: **by hand**
+- "About Roll Call" says which version it is and what it's made with: **by hand**
 - Comes as a signed and notarized app with its licenses, built for each release: the release workflow checks the signature
   and that Apple accepted it; opening the download, **by hand**
 

@@ -1,4 +1,4 @@
-# Photo Search
+# Roll Call
 
 A Mac app that searches your photos by what they show, with [rclip](https://github.com/yurijmikhalevich/rclip). It
 searches folders, Lightroom catalogs and Apple Photos libraries, by words or by example, and everything runs on the Mac.
@@ -8,7 +8,7 @@ searches folders, Lightroom catalogs and Apple Photos libraries, by words or by 
 
 ## Installing
 
-Download the zip from the latest release, open it, and move Photo Search to Applications. It needs macOS 14 or newer and
+Download the zip from the latest release, open it, and move Roll Call to Applications. It needs macOS 14 or newer and
 Apple silicon. When it's first opened, it downloads about 960 MB of models.
 
 For Apple Photos libraries, allow it in System Settings, Privacy & Security, Full Disk Access.
@@ -21,8 +21,8 @@ It needs Xcode, CMake, and Rust through [rustup](https://rustup.rs), which gets 
 
 ```bash
 cargo run --profile quick             # runs it
-cargo test --profile quick -p rclip-mac
-scripts/bundle.sh                     # builds Photo Search.app
+cargo test --profile quick -p roll-call
+scripts/bundle.sh                     # builds Roll Call.app
 ```
 
 ## Releasing

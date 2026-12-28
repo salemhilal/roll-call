@@ -4,8 +4,8 @@
 # Publish a release on GitHub with a new tag like v0.2.0, or push such a tag, which makes the release too. The version
 # comes from the tag. If something fails, nothing is attached: fix it, and run the failed jobs again.
 #
-# Actions, Release, Run workflow is a rehearsal. It does the same, but leaves the zip with the run. Without the secrets
-# (see README.md) the rehearsal's app is only signed for the Mac that built it, and a release fails.
+# Actions, Release, Run workflow is a rehearsal. It does the same, but leaves the zip with the run. Without all of the
+# secrets (see README.md) the rehearsal's app is only signed for the Mac that built it, and a release fails.
 
 name: Release
 
@@ -32,9 +32,9 @@ jobs:
       - uses: Swatinem/rust-cache@v2
         with:
           cache-on-failure: true
-      - run: cargo fmt -p rclip-mac --check
-      - run: cargo clippy --locked --profile quick -p rclip-mac --all-targets -- -D warnings
-      - run: cargo test --locked --profile quick -p rclip-mac
+      - run: cargo fmt -p roll-call --check
+      - run: cargo clippy --locked --profile quick -p roll-call --all-targets -- -D warnings
+      - run: cargo test --locked --profile quick -p roll-call
 
   build:
     runs-on: macos-26
@@ -45,21 +45,25 @@ jobs:
     steps:
       - uses: actions/checkout@v7
 
-      - name: Find the version
+      - name: Find the version, and whether it can be signed
         env:
           IS_RELEASE: ${{ github.ref_type == 'tag' }}
-          CERT_P12: ${{ secrets.DEVELOPER_ID_CERT_P12 }}
-          ASC_KEY_P8: ${{ secrets.ASC_KEY_P8 }}
+          CAN_SIGN: ${{ secrets.DEVELOPER_ID_CERT_P12 != '' && secrets.DEVELOPER_ID_CERT_PASSWORD != '' &&
+            secrets.ASC_KEY_P8 != '' && secrets.ASC_KEY_ID != '' && secrets.ASC_ISSUER_ID != '' }}
         run: |
           if [ "$IS_RELEASE" = true ]; then
             version="${GITHUB_REF_NAME#v}"
             if ! [[ "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
               echo "::error::$GITHUB_REF_NAME isn't a tag like v0.2.0"; exit 1
             fi
-            if [ -z "$CERT_P12" ] || [ -z "$ASC_KEY_P8" ]; then
-              echo "::error::the secrets for signing are missing: see README.md"; exit 1
-            fi
             echo "VERSION=$version" >> "$GITHUB_ENV"
+          fi
+          if [ "$CAN_SIGN" = true ]; then
+            echo "SIGN_IDENTITY=Developer ID Application" >> "$GITHUB_ENV"
+          elif [ "$IS_RELEASE" = true ]; then
+            echo "::error::not all secrets for signing are there: see README.md"; exit 1
+          else
+            echo "::warning::not all secrets for signing are there, so this app is only for trying"
           fi
           echo "BUILD=$GITHUB_RUN_NUMBER" >> "$GITHUB_ENV"
 
@@ -69,14 +73,12 @@ jobs:
           tool: cargo-about@0.9.3
 
       - name: Get the signing certificate and the key for notarizing
+        if: env.SIGN_IDENTITY != ''
         env:
           CERT_P12: ${{ secrets.DEVELOPER_ID_CERT_P12 }}
           CERT_PASSWORD: ${{ secrets.DEVELOPER_ID_CERT_PASSWORD }}
           ASC_KEY_P8: ${{ secrets.ASC_KEY_P8 }}
         run: |
-          if [ -z "$CERT_P12" ] || [ -z "$ASC_KEY_P8" ]; then
-            echo "::warning::no secrets for signing, so this app only runs on the Mac that built it"; exit 0
-          fi
           keychain="$RUNNER_TEMP/signing.keychain-db"
           password="$(uuidgen)"
           security create-keychain -p "$password" "$keychain"
@@ -89,7 +91,6 @@ jobs:
           security set-key-partition-list -S apple-tool:,apple:,codesign: -s -k "$password" "$keychain" > /dev/null
           security list-keychains -d user -s "$keychain" login.keychain-db
           base64 --decode <<< "$ASC_KEY_P8" > "$RUNNER_TEMP/notary.p8"
-          echo "SIGN_IDENTITY=Developer ID Application" >> "$GITHUB_ENV"
 
       - name: Build
         run: |
@@ -116,7 +117,7 @@ jobs:
         run: |
           version="$(plutil -extract CFBundleShortVersionString raw "$APP/Contents/Info.plist")"
           mkdir dist
-          ditto -c -k --keepParent "$APP" "dist/Photo-Search-$version.zip"
+          ditto -c -k --keepParent "$APP" "dist/Roll-Call-$version.zip"
           shasum -a 256 dist/*
       - uses: actions/upload-artifact@v7
         with:
@@ -149,6 +150,6 @@ jobs:
           if gh release view "$GITHUB_REF_NAME" > /dev/null 2>&1; then
             gh release upload "$GITHUB_REF_NAME" dist/*.zip --clobber
           else
-            gh release create "$GITHUB_REF_NAME" dist/*.zip --title "Photo Search ${GITHUB_REF_NAME#v}" --generate-notes \
+            gh release create "$GITHUB_REF_NAME" dist/*.zip --title "Roll Call ${GITHUB_REF_NAME#v}" --generate-notes \
               --verify-tag
           fi

@@ -160,8 +160,8 @@ indexing under load from other apps.
 cargo run --profile quick
 ```
 
-Its data is in `~/Library/Application Support/io.salem.rclip-mac`, or in `RCLIP_MAC_DATADIR`
-if that's set. `rclip-mac bench` times searches.
+Its data is in `~/Library/Application Support/io.salem.roll-call`, or in `ROLL_CALL_DATADIR`
+if that's set. `roll-call bench` times searches.
 
 | Key | Does |
 | --- | --- |
@@ -222,4 +222,4 @@ which keeps the photo under the pointer in place; both are saved in `settings.js
 many photos a search finds. Any
 other number can be set as `results` in that file.
 
-`cargo test --profile quick -p rclip-mac` runs the app's tests, with simulated windows and keys.
+`cargo test --profile quick -p roll-call` runs the app's tests, with simulated windows and keys.
