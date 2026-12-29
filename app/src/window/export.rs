@@ -97,7 +97,7 @@ impl SearchWindow {
       )
       .child(
         button("start-export", "export…")
-          .border_color(rgb(BLUE))
+          .border_color(rgb(INK))
           .on_click(cx.listener(|this, _, window, cx| this.export(window, cx))),
       );
     let lines = vec![

@@ -40,7 +40,9 @@ use crate::order::Order;
 use crate::paths::{Move, Photo, PhotoPath, SourcePath};
 use crate::photos_library::{self, is_library};
 use crate::promises::Promised;
-use crate::style::{self, AMBER, BACK, BLUE, BLUE_BACK, DIM, EDGE, HOVER, INK, LINE, PANEL, TEXT, button, check, key};
+use crate::style::{
+  self, AMBER, BACK, BLUE, BLUE_BACK, DIM, EDGE, HOVER, INK, LINE, ON_BACK, PANEL, TEXT, button, check, key, switch,
+};
 use crate::turns::Turns;
 use crate::{folders, native, thumbs, upkeep};
 
@@ -1160,7 +1162,7 @@ impl SearchWindow {
       .items_center()
       .justify_center()
       .hover(|button| button.bg(rgb(HOVER)))
-      .child(icon("icons/list-tree.svg").text_color(rgb(if condensed { BLUE } else { DIM })))
+      .child(icon("icons/list-tree.svg").text_color(rgb(if condensed { INK } else { DIM })))
       .tooltip(label(if condensed {
         "show all folders"
       } else {
@@ -1313,7 +1315,8 @@ impl SearchWindow {
             .id("no-like")
             .flex_none()
             .px(px(6.0))
-            .hover(|cross| cross.text_color(rgb(BLUE)))
+            .text_color(rgb(DIM))
+            .hover(|cross| cross.text_color(rgb(INK)))
             .child("×")
             .on_click(cx.listener(|this, _, window, cx| {
               this.search_like(None, window, cx);
@@ -1614,7 +1617,7 @@ impl SearchWindow {
           .children(self.stack_position(cx).map(|stack| {
             Self::control(
               button("stack", format!("{} {stack}", if is_inside { "↑" } else { "↓" }))
-                .when(is_inside, |button| button.text_color(rgb(BLUE)))
+                .when(is_inside, |button| button.border_color(rgb(INK)))
                 .tooltip(if is_inside {
                   tip("back to all photos", &SelectUp)
                 } else {
@@ -1921,18 +1924,13 @@ fn tip(text: &'static str, action: &dyn Action) -> impl Fn(&mut Window, &mut App
   }
 }
 
-/// A button that's on or off.
-fn switch(id: &'static str, label: &'static str, on: bool) -> Stateful<Div> {
-  button(id, label).flex_row_reverse().child(check(on))
-}
-
-/// The same with an icon, and what it does in a tooltip.
+/// A button that's on or off, with an icon, and what it does in a tooltip.
 fn icon_switch(id: &'static str, path: &'static str, text: &'static str, on: bool) -> Stateful<Div> {
   button(id, "")
     .px(px(5.0))
     .gap(px(0.0))
-    .when(on, |button| button.border_color(rgb(BLUE)).bg(rgb(BLUE_BACK)))
-    .child(icon(path).text_color(rgb(if on { BLUE } else { DIM })))
+    .when(on, |button| button.border_color(rgb(INK)).bg(rgb(ON_BACK)))
+    .child(icon(path).text_color(rgb(if on { INK } else { DIM })))
     .tooltip(label(format!("{text}: {}", if on { "on" } else { "off" })))
 }
 

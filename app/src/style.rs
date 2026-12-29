@@ -1,5 +1,6 @@
 //! How the window looks: one size of a monospaced font, thin lines, and few colors. Blue is what's selected, checked
-//! or focused, amber is work in progress or a problem, and the rest is gray, so that the photos stand out.
+//! or focused, amber is work in progress or a problem, and the rest is gray, so that the photos stand out. Buttons are
+//! gray too, and white when they're on.
 
 use std::borrow::Cow;
 
@@ -18,6 +19,8 @@ const BOX: u32 = 0x626b76;
 pub const INK: u32 = 0xd3d7dc;
 pub const DIM: u32 = 0x868e98;
 pub const BLUE: u32 = 0x4d8dff;
+/// Behind a button that's on.
+pub const ON_BACK: u32 = LINE;
 /// Behind what's selected.
 pub const BLUE_BACK: u32 = 0x14213a;
 pub const AMBER: u32 = 0xe0a84a;
@@ -47,12 +50,16 @@ pub fn init(cx: &mut App) {
 
 /// The box of a checkbox. What's around it is clicked.
 pub fn check(checked: bool) -> Div {
+  check_in(BLUE, checked)
+}
+
+fn check_in(color: u32, checked: bool) -> Div {
   div()
     .flex_none()
     .size(px(11.0))
     .border_1()
-    .border_color(rgb(if checked { BLUE } else { BOX }))
-    .when(checked, |check| check.bg(rgb(BLUE)).child(tick(px(9.0))))
+    .border_color(rgb(if checked { color } else { BOX }))
+    .when(checked, |check| check.bg(rgb(color)).child(tick(px(9.0))))
 }
 
 pub fn tick(size: Pixels) -> impl IntoElement {
@@ -84,8 +91,13 @@ pub fn button(id: &'static str, label: impl Into<SharedString>) -> Stateful<Div>
     .border_1()
     .border_color(rgb(EDGE))
     .hover(|button| button.bg(rgb(HOVER)))
-    .active(|button| button.border_color(rgb(BLUE)))
+    .active(|button| button.border_color(rgb(INK)))
     .child(label.into())
+}
+
+/// A button that's on or off, with a box that says so.
+pub fn switch(id: &'static str, label: &'static str, on: bool) -> Stateful<Div> {
+  button(id, label).flex_row_reverse().child(check_in(INK, on))
 }
 
 /// A key to press.

@@ -234,8 +234,8 @@ what the rectangle touches; with Command as well, it adds to what was selected. 
 all of them, and the viewer moves among them.
 
 The window uses one size of Iosevka, a monospaced font that's in `app/fonts` without its ligatures and rarer letters.
-Blue is only for what's selected, checked or focused, and amber for work in progress and problems: `style.rs` has them
-all. Photos that change place glide there in 160 ms and new ones fade in, unless macOS is set to reduce motion.
+Blue is only for what's selected, checked or focused, and amber for work in progress and problems. Buttons are gray, and
+white when they're on. `style.rs` has all the colors. Photos that change place glide there in 160 ms and new ones fade in, unless macOS is set to reduce motion.
 
 Photos can be dragged to Selects or a gallery in the sidebar. The checkbox beside an added folder
 sets whether searches look in it, even when it's inside another one that's checked. The slider sets how tall photos are, and so does pinching,

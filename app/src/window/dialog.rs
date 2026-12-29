@@ -4,7 +4,7 @@ use super::*;
 
 /// One of several choices, of which one is chosen.
 pub fn choice(id: &'static str, label: &'static str, chosen: bool) -> Stateful<Div> {
-  button(id, label).when(chosen, |button| button.border_color(rgb(BLUE)).bg(rgb(BLUE_BACK)))
+  button(id, label).when(chosen, |button| button.border_color(rgb(INK)).bg(rgb(ON_BACK)))
 }
 
 /// A line of the dialog, with its name before what's added to it.

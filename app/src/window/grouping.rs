@@ -66,8 +66,8 @@ impl SearchWindow {
     let place = self.grouping.button.clone();
     button("group", text)
       .relative()
-      .when(is_on, |button| button.border_color(rgb(BLUE)))
-      .when(self.grouping.is_open, |button| button.bg(rgb(BLUE_BACK)))
+      .when(is_on, |button| button.border_color(rgb(INK)))
+      .when(self.grouping.is_open, |button| button.bg(rgb(ON_BACK)))
       .child(
         canvas(move |bounds, _, _| place.set(bounds), |_, _, _, _| {})
           .absolute()
@@ -242,7 +242,7 @@ impl SearchWindow {
         .px(px(9.0))
         .map(|kind| {
           if is_this {
-            kind.bg(rgb(BLUE_BACK))
+            kind.bg(rgb(ON_BACK))
           } else {
             kind.text_color(rgb(DIM)).hover(|kind| kind.text_color(rgb(INK)))
           }
@@ -272,7 +272,7 @@ impl SearchWindow {
       .flex_none()
       .px(px(4.0))
       .text_color(rgb(DIM))
-      .hover(|cross| cross.text_color(rgb(BLUE)))
+      .hover(|cross| cross.text_color(rgb(INK)))
       .child("×")
       .tooltip(label("remove"))
       .on_click(cx.listener(move |this, _, _, cx| {
@@ -351,7 +351,8 @@ impl SearchWindow {
         .h_full()
         .flex()
         .items_center()
-        .hover(|link| link.text_color(rgb(BLUE)))
+        .text_color(rgb(DIM))
+        .hover(|link| link.text_color(rgb(INK)))
         .child(text)
     };
     let below = self.grouping.button.get();
@@ -381,12 +382,10 @@ impl SearchWindow {
             add.child(link("add-layer", "+ add layer").on_click(cx.listener(|this, _, _, cx| this.add_layer(cx))))
           }))
           .child(
-            link("stop-grouping", "stop grouping")
-              .text_color(rgb(DIM))
-              .on_click(cx.listener(|this, _, window, cx| {
-                this.change_search(cx, |settings| settings.layers.clear());
-                this.close_grouping(window, cx);
-              })),
+            link("stop-grouping", "stop grouping").on_click(cx.listener(|this, _, window, cx| {
+              this.change_search(cx, |settings| settings.layers.clear());
+              this.close_grouping(window, cx);
+            })),
           ),
       );
     Some(

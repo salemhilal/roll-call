@@ -208,7 +208,7 @@ impl SearchWindow {
       .flex_none()
       .px(px(6.0))
       .text_color(rgb(DIM))
-      .hover(|cross| cross.text_color(rgb(BLUE)))
+      .hover(|cross| cross.text_color(rgb(INK)))
       .child("×")
       .tooltip(label("stop ignoring"))
       .on_click(cx.listener({
@@ -320,7 +320,7 @@ impl SearchWindow {
       .gap(px(8.0))
       .child(list.w_full())
       .child(add);
-    let buttons = last_row(String::new()).child(button("close-settings", "done").border_color(rgb(BLUE)).on_click(
+    let buttons = last_row(String::new()).child(button("close-settings", "done").border_color(rgb(INK)).on_click(
       cx.listener(|this, _, window, cx| {
         window.focus(&this.dialog_focus, cx);
         this.close_settings(window, cx);
